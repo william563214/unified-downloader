@@ -36,6 +36,7 @@ GUI 透過 `tauri-plugin-shell` 啟動 `udl` sidecar，解析 stdout 的 JSON-li
 |------|------|------|
 | Gofile | ✅ | ltsdw/gofile-downloader（訪客 token，公開連結） |
 | Bunkr | ✅ | Lysagxra/BunkrDownloader（相簿／單檔） |
+| Filester | ✅ | 原生 clean-room（`filester.me` 單檔／資料夾；公開 ticket API） |
 | Iwara | ✅ v0.6-B | Moeary/IwaraTool（瀏覽／訂閱／登入／私有片；見 `docs/iwara-browse.md`） |
 | Bilibili | ✅ v0.7-B | ScottSloan/Bili23-Downloader（解析／登入／帳號清單／CDN；見 `docs/bilibili.md`） |
 | MEGA | ✅ 內建＋外部備援 | 內建協定客戶端；可選 megatools／MEGAcmd 子行程 |

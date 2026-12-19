@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Filester 原生 extractor（`filester.me` 單檔／資料夾、公開 ticket API、分頁去重）；GUI／NOTICE／README；closes #49
 - yt-dlp 通用備援：Unlicense 僅子行程（禁止 import）；router 順序 native → gallery-dl → yt-dlp → Direct（圖站仍優先 gallery-dl）
 - Managed yt-dlp binary（Mac arm64／Win x64）＋ SHA2-256SUMS 驗證＋設定頁更新檢查；GUI 畫質／僅音訊；MCP `resolve_url` 顯示 yt-dlp（closes #44）
 - 文件：`docs/yt-dlp.md`、NOTICE／README／ROADMAP；保留 commit `8973412` 設計靈感說明

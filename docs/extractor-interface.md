@@ -1,6 +1,6 @@
 # Extractor 介面（給後續代理）
 
-本文件說明如何為 `udl` 新增站點模組。已實作 **Gofile**、**Bunkr**、**Iwara**、**Bilibili**、**MEGA（外部工具）**。
+本文件說明如何為 `udl` 新增站點模組。已實作 **Gofile**、**Bunkr**、**Filester**、**Iwara**、**Bilibili**、**MEGA（外部工具）**。
 
 ## 設計原則
 
@@ -81,6 +81,7 @@ class my_extractor(extractor):
 |------|------|--------|------|
 | gofile | `gofile.py` | implemented | ltsdw/gofile-downloader GPL-3.0 |
 | bunkr | `bunkr.py` | implemented | Lysagxra/BunkrDownloader GPL-3.0 |
+| filester | `filester.py` | implemented | clean-room（Filester 公開 ticket API；協議亦見於 PaaaulZ/CyberdropBunkrDownloader GPL-3.0） |
 | iwara | `iwara.py` + `iwara_xversion.py` | implemented | Moeary/IwaraTool MIT |
 | bilibili | `bilibili/` | implemented | ScottSloan/Bili23-Downloader GPL-3.0 |
 | mega | `mega/`＋`external/mega.py` | implemented／external | 內建協定；可選 megatools／MEGAcmd |

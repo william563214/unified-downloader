@@ -32,6 +32,8 @@ export function siteTone(site: string | null | undefined): string {
       return "tone-gofile";
     case "bunkr":
       return "tone-bunkr";
+    case "filester":
+      return "tone-filester";
     case "iwara":
       return "tone-iwara";
     case "bilibili":

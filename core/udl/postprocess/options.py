@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 # lowercase constants per project convention
-known_sites = ("gofile", "bunkr", "iwara", "bilibili", "mega")
+known_sites = ("gofile", "bunkr", "filester", "iwara", "bilibili", "mega")
 cover_naming = Literal["poster", "folder"]
 
 

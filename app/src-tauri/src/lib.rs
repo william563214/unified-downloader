@@ -333,6 +333,7 @@ fn default_site_flags() -> HashMap<String, bool> {
     for site in [
         "gofile",
         "bunkr",
+        "filester",
         "iwara",
         "bilibili",
         "mega",
@@ -349,6 +350,7 @@ fn sites_cli_list(flags: &HashMap<String, bool>) -> String {
     let sites = [
         "gofile",
         "bunkr",
+        "filester",
         "iwara",
         "bilibili",
         "mega",

@@ -23,7 +23,7 @@ v0.10 起 `udl.network` 採 yt-dlp 風格的 **RequestHandler** 抽象（Unlicen
 | 每主機上限 | 8 | adaptive 永不超過此值 |
 | 全域連線預算 | 24 | 行程內活躍下載共用的連線總預算 |
 | 自適應並發 | 開啟 | per-host AIMD；429／503／重置／逾時時降壓；學到的上限寫入 SQLite |
-| 站點也用分段 | 關閉 | 純 HTTP 檔案的站點 extractor；Gofile／Bunkr／Iwara／MEGA **永遠排除** |
+| 站點也用分段 | 關閉 | 純 HTTP 檔案的站點 extractor；Gofile／Bunkr／Filester／Iwara／MEGA **永遠排除** |
 | 片段後端 | `native` | HLS／DASH／HTTP 分段列表：`native`／`aria2c`／`ffmpeg`（見 `docs/fragment-download.md`） |
 | 並行片段數 | 1 | native 後端同時下載的片段數（上限 32） |
 | Bilibili CDN 主機 | 空 | 逗號分隔偏好 CDN hostname；改寫 playurl netloc |
@@ -97,7 +97,7 @@ uv run udl secrets set proxy.custom 'your-password'
 | 來源 | 預設 |
 |------|------|
 | `direct` 通用直連 extractor | 跟隨「多連線分段」開關 |
-| 其他站點（Gofile／Bunkr／Iwara／MEGA） | **永不**分段（簽章／Cookie／外部工具） |
+| 其他站點（Gofile／Bunkr／Filester／Iwara／MEGA） | **永不**分段（簽章／Cookie／外部工具） |
 | 其他站點（例如未來產出純 HTTP 檔的 extractor） | 需另開「站點也用分段」 |
 
 CLI：
