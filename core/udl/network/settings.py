@@ -60,7 +60,7 @@ class network_settings:
     # per-host AIMD adaptive concurrency (reduce on 429/503/reset/timeout)
     adaptive_concurrency: bool = True
     # when True also use segmented for site extractors that yield plain HTTP
-    # (gofile bunkr iwara mega always excluded)
+    # (gofile bunkr filester iwara mega always excluded)
     segmented_for_sites: bool = False
     # fragment backend for HLS/DASH/HTTP segment lists: native | aria2c | ffmpeg
     # (aria2 JSON-RPC above remains the optional whole-file backend)

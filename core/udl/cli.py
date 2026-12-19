@@ -232,7 +232,7 @@ def _add_network_args(parser: argparse.ArgumentParser, *, download: bool = False
             action="store_true",
             help=(
                 "also use segmented downloads for site extractors that yield plain "
-                "HTTP file URLs (gofile bunkr iwara mega excluded)"
+                "HTTP file URLs (gofile bunkr filester iwara mega excluded)"
             ),
         )
         parser.add_argument(

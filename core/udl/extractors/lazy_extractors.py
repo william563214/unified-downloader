@@ -33,6 +33,18 @@ class bunkr_extractor(lazy_load_extractor):
     )
 
 
+class filester_extractor(lazy_load_extractor):
+    _module = 'udl.extractors.filester'
+    site = 'filester'
+    label = 'Filester'
+    status = 'implemented'
+    kind_hint = 'folder|file'
+    _VALID_URL = (
+        '(?i)https?://(?:www\\.)?filester\\.me/d/[A-Za-z0-9_-]+(?:[/?#]|$)',
+        '(?i)https?://(?:www\\.)?filester\\.me/f/[A-Za-z0-9_-]+(?:[/?#]|$)',
+    )
+
+
 class iwara_extractor(lazy_load_extractor):
     _module = 'udl.extractors.iwara'
     site = 'iwara'
@@ -110,6 +122,7 @@ class direct_extractor(lazy_load_extractor):
 extractors: list[type[extractor]] = [
     gofile_extractor,
     bunkr_extractor,
+    filester_extractor,
     iwara_extractor,
     bilibili_extractor,
     mega_extractor,
@@ -122,6 +135,7 @@ __all__ = [
     'extractors',
     'gofile_extractor',
     'bunkr_extractor',
+    'filester_extractor',
     'iwara_extractor',
     'bilibili_extractor',
     'mega_extractor',

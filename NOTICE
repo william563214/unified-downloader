@@ -21,6 +21,20 @@ upstream copyright and were adapted under compatible licenses.
   (`glb-apisign.cdn.cr/sign`), download API (`dl.bunkr.cr/api/_001_v2`).
   Domains rotate; keep FALLBACK_DOMAIN and URL patterns maintainable.
 
+### Filester — `core/udl/extractors/filester.py`
+- Implementation: **clean-room** against Filester public HTML and ticket APIs
+  (`POST /v2/api/public/download`, fallback `POST /v2/api/public/view`).
+  Direct media URLs are built from returned `server` / `file` / `token`
+  (matching the site's own `/js/file_dl.js` `buildMediaUrl` behaviour).
+- Protocol also documented in: https://github.com/PaaaulZ/CyberdropBunkrDownloader
+  (GPL-3.0) which resolves tickets via `/v2/api/public/view` — credit for
+  documenting the public ticket surface only; **no source copied**.
+- Explicitly **not** used: https://github.com/sintaxx/filester-downloader
+  (unlicensed). Do not copy that tree.
+- Scope: `filester.me` / `www.filester.me` single-file (`/d/<slug>`) and
+  folder (`/f/<folder_id>`) pages with pagination; public links only.
+  No paywall/quota/DRM bypass. Cloudflare / curl_cffi stay opt-in / off.
+
 ### Iwara — `core/udl/extractors/iwara.py`, `iwara_xversion.py`, `iwara_browse.py`, `iwara_filters.py`, `iwara_auth.py`
 - Upstream: https://github.com/Moeary/IwaraTool
 - License: MIT
@@ -96,7 +110,7 @@ upstream copyright and were adapted under compatible licenses.
   `packaging/gallery-dl/LICENSE.gallery-dl` and `SOURCE.txt` (upstream URL +
   commit). Users may instead install gallery-dl themselves
   (`pip`/`uv`/`brew`) and set Settings → gallery-dl path or `UDL_GALLERY_DL`.
-- Router priority: after native Gofile/Bunkr/Iwara/Bilibili/MEGA, before
+- Router priority: after native Gofile/Bunkr/Filester/Iwara/Bilibili/MEGA, before
   yt-dlp and generic `direct`. Matching uses gallery-dl’s own URL recognition
   (`-E`). Gallery/image hosts stay on gallery-dl; yt-dlp covers the video
   long tail (see yt-dlp section below and `docs/yt-dlp.md`).

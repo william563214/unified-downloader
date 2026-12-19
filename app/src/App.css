@@ -311,6 +311,12 @@ input:focus {
   border-color: #e0c4a8;
 }
 
+.tone-filester {
+  background: #f7f0df;
+  color: #7a5a12;
+  border-color: #e2d3a4;
+}
+
 .tone-iwara {
   background: #e8eef8;
   color: #2f4d7a;

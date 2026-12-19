@@ -26,6 +26,7 @@ export function detectSite(url: string): { site: string; label: string } | null 
     const host = new URL(url).hostname.toLowerCase();
     if (host.includes("gofile.io")) return { site: "gofile", label: "Gofile" };
     if (host.includes("bunkr") || host.includes("bunkr.")) return { site: "bunkr", label: "Bunkr" };
+    if (host.includes("filester.me")) return { site: "filester", label: "Filester" };
     if (host.includes("iwara.tv")) return { site: "iwara", label: "Iwara" };
     if (
       host.includes("bilibili.com") ||
@@ -42,6 +43,7 @@ export function detectSite(url: string): { site: string; label: string } | null 
   } catch {
     if (u.includes("gofile")) return { site: "gofile", label: "Gofile" };
     if (u.includes("bunkr")) return { site: "bunkr", label: "Bunkr" };
+    if (u.includes("filester")) return { site: "filester", label: "Filester" };
     if (u.includes("iwara")) return { site: "iwara", label: "Iwara" };
     if (u.includes("bilibili") || u.includes("b23.tv")) return { site: "bilibili", label: "Bilibili" };
     if (u.includes("mega.")) return { site: "mega", label: "MEGA" };

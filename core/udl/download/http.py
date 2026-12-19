@@ -48,7 +48,7 @@ default_workers = 3
 
 # sites that must not use multi-connection segmented downloads
 # (auth cookies signed URLs or non-HTTP backends)
-segmented_excluded_sites = frozenset({"gofile", "bunkr", "iwara", "mega"})
+segmented_excluded_sites = frozenset({"gofile", "bunkr", "filester", "iwara", "mega"})
 
 
 @dataclass
@@ -178,7 +178,7 @@ def effective_connections(opts: download_options, url: str | None = None) -> int
 def should_use_segmented(opts: download_options, *, site: str | None = None) -> bool:
     """decide whether multi-connection segmented download is allowed.
 
-    - denylist sites (gofile bunkr iwara mega) never use segmented
+    - denylist sites (gofile bunkr filester iwara mega) never use segmented
     - opts.segmented True/False forces on/off (still respects denylist)
     - otherwise follow network.segmented_enabled
     - non-direct sites also need network.segmented_for_sites

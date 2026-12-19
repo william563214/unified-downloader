@@ -2280,6 +2280,7 @@ export default function App() {
                 <option value="">全部</option>
                 <option value="gofile">Gofile</option>
                 <option value="bunkr">Bunkr</option>
+                <option value="filester">Filester</option>
                 <option value="iwara">Iwara</option>
                 <option value="bilibili">Bilibili</option>
                 <option value="mega">MEGA</option>
@@ -4222,7 +4223,7 @@ export default function App() {
             )}
             <h4>多連線分段下載</h4>
             <p className="hint">
-              IDM 風格動態分段（連線完成後切分最大剩餘區塊）；不支援 Range 時自動單連線。Gofile／Bunkr／Iwara／MEGA 不使用。aria2 啟用且可連線時仍優先 aria2。自適應並發僅在站點回推（429／503／重置／逾時）時降壓，永不超過下方上限，不用來規避限速。
+              IDM 風格動態分段（連線完成後切分最大剩餘區塊）；不支援 Range 時自動單連線。Gofile／Bunkr／Filester／Iwara／MEGA 不使用。aria2 啟用且可連線時仍優先 aria2。自適應並發僅在站點回推（429／503／重置／逾時）時降壓，永不超過下方上限，不用來規避限速。
             </p>
             <div className="settings-grid">
               <label className="field compact">
@@ -4331,7 +4332,7 @@ export default function App() {
                   setSettingsDirty(true);
                 }}
               />
-              <span>站點 extractor 的純 HTTP 檔案也使用分段（排除 Gofile／Bunkr／Iwara／MEGA）</span>
+              <span>站點 extractor 的純 HTTP 檔案也使用分段（排除 Gofile／Bunkr／Filester／Iwara／MEGA）</span>
             </label>
             <h4>片段下載後端（HLS／DASH）</h4>
             <p className="hint">

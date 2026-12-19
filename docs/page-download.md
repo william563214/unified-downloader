@@ -44,7 +44,7 @@ udl page URL --no-head   # 略過 HEAD 大小探測
 | `video` / `audio` / `source` | 媒體標籤 |
 | `img` | `<img>`（需 `--images`／GUI「包含圖片」） |
 
-站點比對沿用 router：Gofile／Bunkr／Iwara／Bilibili／MEGA（及 v0.9-A 通用直連）。
+站點比對沿用 router：Gofile／Bunkr／Filester／Iwara／Bilibili／MEGA（及 v0.9-A 通用直連）。
 
 ## 篩選
 

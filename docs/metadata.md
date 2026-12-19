@@ -8,7 +8,7 @@
 
 | 欄位 | 型別 | 說明 |
 |------|------|------|
-| `site` | string | 穩定站點 id（`gofile`／`bunkr`／`iwara`／`bilibili`／`mega`） |
+| `site` | string | 穩定站點 id（`gofile`／`bunkr`／`filester`／`iwara`／`bilibili`／`mega`） |
 | `item_id` | string? | 站內主鍵（content id、BV、handle、video id…） |
 | `canonical_url` | string? | 正規化後的內容 URL |
 | `title` | string? | 標題 |

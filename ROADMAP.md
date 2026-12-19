@@ -7,6 +7,7 @@
 - [x] CLI：`udl resolve`、`udl get -o DIR --json`
 - [x] Gofile extractor（訪客 token、公開連結）
 - [x] Bunkr extractor（相簿＋單檔、簽章 API）
+- [x] Filester extractor（clean-room；單檔／資料夾＋公開 ticket API；[#49](https://github.com/william563214/unified-downloader/issues/49)）
 - [x] Iwara / Bilibili registry 槽位＋介面文件
 - [x] Tauri v2 + React/TS GUI（sidecar、貼網址、進度、取消、開資料夾）
 - [x] PyInstaller sidecar＋GitHub Actions（macOS arm64、Windows x64，未簽章）
@@ -53,7 +54,7 @@
 
 ### foundation（metadata／history／queue）
 
-- [x] 統一 `item_metadata` 模型；所有既有 extractor（Gofile／Bunkr／Iwara／Bilibili／MEGA）填入可取得欄位
+- [x] 統一 `item_metadata` 模型；所有既有 extractor（Gofile／Bunkr／Filester／Iwara／Bilibili／MEGA）填入可取得欄位
 - [x] JSON-lines 事件攜帶 `metadata`；新增 `duplicate` 事件（見 `docs/metadata.md`、`docs/events.md`）
 - [x] 核心擁有 SQLite（app data dir）＋ schema migrations：歷史 job／file（路徑、狀態、時間、hash／size）
 - [x] CLI：`udl history list|show|delete`、`udl queue list|show|delete|set-status`
@@ -218,7 +219,7 @@
 - [x] 接入統一 metadata／歷史／去重／命名規則／佇列續傳（續傳時驗證 ETag／Last-Modified；變更則重下）
 - [x] 共用 HTTP 層 IDM 風格動態分段（`udl.download.segmented`；與 MEGA 的 `udl.download.segment` 規劃器並存）：最多 N 連線（預設 8、可設定、per-host 上限）；連線完成後切分最大剩餘區塊；分段狀態可持久化以重啟續傳；無 Range 則單連線
 - [x] 尊重 `udl.network` 全域限速與代理；aria2 仍為可選後端
-- [x] 可選讓產出純 HTTP 檔案的站點 extractor 也走分段（Gofile／Bunkr／Iwara／MEGA 排除）
+- [x] 可選讓產出純 HTTP 檔案的站點 extractor 也走分段（Gofile／Bunkr／Filester／Iwara／MEGA 排除）
 - [x] `progress` 事件帶 per-segment；GUI：連線數設定、任務詳情分段進度條
 - [x] `docs/networking.md` 更新
 

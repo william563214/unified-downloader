@@ -6,6 +6,7 @@ export type ProxyMode = "none" | "system" | "custom";
 export type SiteId =
   | "gofile"
   | "bunkr"
+  | "filester"
   | "iwara"
   | "bilibili"
   | "mega"
@@ -16,6 +17,7 @@ export type SiteId =
 export const site_ids: SiteId[] = [
   "gofile",
   "bunkr",
+  "filester",
   "iwara",
   "bilibili",
   "mega",
@@ -226,6 +228,7 @@ export type ZipPasswordEntry = {
 export const default_site_flags = (): Record<SiteId, boolean> => ({
   gofile: true,
   bunkr: true,
+  filester: true,
   iwara: true,
   bilibili: true,
   mega: true,
