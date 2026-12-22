@@ -25,7 +25,13 @@ from udl.store.db import connect
 from udl.store.duplicates import duplicate_mode, resolve_duplicate
 from udl.store.hashutil import hash_file_for_history
 from udl.store.history import record_file_done, record_job_finished, record_job_started
-from udl.store.queue import queue_job, save_queue_job, update_queue_status
+from udl.store.queue import (
+    load_queue_job,
+    queue_job,
+    requested_stop,
+    save_queue_job,
+    update_queue_status,
+)
 
 
 def open_store(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -123,6 +129,10 @@ def prepare_download(
     if meta.title is None:
         meta.title = result.title
 
+    # keep what was stored at enqueue time (named queue, request options)
+    existing = load_queue_job(conn, job_id)
+    if requested_stop(conn, job_id):
+        raise InterruptedError("stopped before start")
     save_queue_job(
         conn,
         queue_job(
@@ -138,8 +148,10 @@ def prepare_download(
             workers=workers,
             ffmpeg=ffmpeg,
             on_duplicate=on_duplicate,
+            **({"queue_name": existing.queue_name} if existing else {}),
             metadata=meta.to_dict(omit_empty=True),
             options={
+                **(existing.options if existing else {}),
                 "name_template": name_template or cfg.name_template,
             },
         ),
@@ -266,6 +278,7 @@ def finalize_download(
     ok: int,
     failed: int,
     cancelled: bool = False,
+    interrupted: bool = False,
     error_message: str | None = None,
     skip_indexes: set[int] | None = None,
     file_dest_overrides: dict[int, Path] | None = None,
@@ -362,6 +375,9 @@ def finalize_download(
         failed=failed,
         error_message=error_message,
     )
+    if cancelled:
+        # keep "paused"; a host shutdown goes back to "queued" so it resumes
+        status = requested_stop(conn, job_id) or ("queued" if interrupted else status)
     update_queue_status(
         conn,
         job_id,

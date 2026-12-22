@@ -73,6 +73,8 @@ export type JobRow = {
   failed?: number;
   status: JobStatus;
   message?: string;
+  /** paused / cancelled here, but its process has not exited yet */
+  stopping?: boolean;
 };
 
 export type QueueFilter =
@@ -83,6 +85,7 @@ export type QueueFilter =
   | "failed"
   | "done";
 
-export function newClientId(): string {
-  return `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+/** doubles as the queue DB id, so it must be unique across restarts */
+export function newJobId(): string {
+  return crypto.randomUUID();
 }

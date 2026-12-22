@@ -1,3 +1,5 @@
+import type { QueueEntry } from "./settings";
+
 export type AfterCompletion = "none" | "notify" | "quit" | "sleep" | "shutdown";
 export type RepeatMode = "repeat" | "once";
 export type DaySpec = "daily" | "weekdays" | "weekend" | number[];
@@ -62,6 +64,7 @@ export type SchedulerStatus = {
   global_speed_limit_bps: number | null;
   global_speed_limit: string | null;
   default_queue: string;
+  jobs?: QueueEntry[];
 };
 
 export type ScheduleListPayload = {

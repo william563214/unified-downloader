@@ -209,13 +209,13 @@ Job 結束：
 ### `cancel`
 
 ```json
-{"ev":"cancel","job":"<job-id>"}
+{"ev":"cancel","job":"<job-id>","status":"cancelled|paused"}
 ```
 
 ## GUI 注意
 
 - 一行一個 JSON；忽略空行與非 JSON 行（寫入日誌即可）
-- 取消：對 sidecar 行程送 SIGTERM／結束 stdin；核心監聽 SIGINT／SIGTERM 設 cancel flag
+- 暫停／取消：`udl queue set-status <id>[,<id>…] paused|cancelled`；執行中的 `udl get` 每 0.5 秒讀取自己的佇列狀態並停止。SIGINT 視為取消；SIGTERM（程式結束）會把任務改回 `queued`，下次啟動續傳
 - 結束碼：`0` 全成功、`1` 有失敗、`2` 不支援、`130` 取消
 - Bilibili：先 `resolve` 再 `probe`，把選中的 `--quality`／`--part` 傳給 `get`
 - 歷史／佇列：`udl history …`、`udl queue …`（SQLite 在 app data dir）

@@ -200,14 +200,14 @@ export function QueueDashboard({
                       </button>
                     )}
                     {job.status === "paused" && (
-                      <button type="button" className="ghost" onClick={() => onResume(job)}>
+                      <button type="button" className="ghost" disabled={job.stopping} onClick={() => onResume(job)}>
                         繼續
                       </button>
                     )}
                     {(job.status === "error" ||
                       job.status === "cancelled" ||
                       job.status === "paused") && (
-                      <button type="button" className="ghost" onClick={() => onRetry(job)}>
+                      <button type="button" className="ghost" disabled={job.stopping} onClick={() => onRetry(job)}>
                         重試
                       </button>
                     )}

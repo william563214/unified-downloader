@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from udl.scheduler import evaluate_scheduler, export_scheduler_config
+from udl.store.queue import list_queue
 from udl.store.schedule import (
     after_actions,
     delete_named_queue,
@@ -123,6 +124,11 @@ def add_schedule_parser(queue_sub: argparse._SubParsersAction) -> None:
         "--speed-limit",
         default=None,
         help="optional base speed limit to combine with profiles",
+    )
+    p_status.add_argument(
+        "--jobs",
+        action="store_true",
+        help="include the most recently updated queue jobs",
     )
 
     p_export = sched_sub.add_parser("export", help="dump queues profiles quota status")
@@ -319,7 +325,13 @@ def cmd_queue_schedule(conn, args: argparse.Namespace) -> int:
             conn,
             base_speed_limit=getattr(args, "speed_limit", None),
         )
-        _print(status.to_dict(), as_json)
+        payload = status.to_dict()
+        if getattr(args, "jobs", False):
+            payload["jobs"] = [
+                {k: v for k, v in job.to_dict().items() if k != "metadata"}
+                for job in list_queue(conn, limit=1000)
+            ]
+        _print(payload, as_json)
         return 0
 
     if cmd == "export":

@@ -399,8 +399,9 @@ class emitter:
             payload["code"] = code
         self.emit(ev_error, **payload)
 
-    def cancel(self, *, job: str) -> None:
-        self.emit(ev_cancel, job=job)
+    def cancel(self, *, job: str, status: str | None = None) -> None:
+        payload = {"status": status} if status else {}
+        self.emit(ev_cancel, job=job, **payload)
 
     def resolve(
         self,
