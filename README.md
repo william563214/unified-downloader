@@ -55,7 +55,7 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 - 公開內容匿名可抓；帳號：`udl iwara login|logout|whoami`（憑證進 OS keychain）。`--token` 可覆寫 session
 - **不**預設開 Cloudflare 繞過。需要時：`udl get … --cloudflare-bypass`（需 `uv sync --extra iwara` 或安裝 cloudscraper），GUI 有對應核取方塊且預設關閉
 - `X-Version` salt 在 `core/udl/extractors/iwara_xversion.py`；全部失敗會拋清楚錯誤
-- **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara／首頁／訂閱」＋設定帳號區。詳見 `docs/iwara-browse.md`
+- **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara」（瀏覽／首頁／訂閱）＋設定帳號區。詳見 `docs/iwara-browse.md`
 
 ### Bilibili 備註（v0.7-B）
 
