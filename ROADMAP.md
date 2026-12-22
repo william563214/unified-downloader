@@ -1,5 +1,15 @@
 # ROADMAP — 整合下載器
 
+## 建議下一步（2026-12-22 審視）
+
+先驗證與發布，再加新功能。目前 v0.4.0 與 v0.7.0 的 Release 都仍是草稿，`main` 已含 v0.8–v0.10 的功能，但版號仍為 0.7.0。
+
+1. [ ] 暫停新增站點，直到下列項目完成
+2. [ ] 核心自動化測試：下載續傳、去重、命名規則、ZIP 解壓安全（目前 CI 只有 lint、前端建置與 CLI 冒煙檢查）
+3. [ ] 更新手動測試清單 [#15](https://github.com/william563214/unified-downloader/issues/15) 與 [`docs/TESTING.md`](docs/TESTING.md)，補上排程、MCP、yt-dlp、快捷鍵、片段下載、Filester，並實測
+4. [ ] 統一版號並正式發布 v0.10.0
+5. [ ] 瀏覽器擴充功能（見「規劃中」）
+
 ## v0.1
 
 - [x] GPL-3.0-or-later + NOTICE（上游 commit）
@@ -11,7 +21,7 @@
 - [x] Iwara / Bilibili registry 槽位＋介面文件
 - [x] Tauri v2 + React/TS GUI（sidecar、貼網址、進度、取消、開資料夾）
 - [x] PyInstaller sidecar＋GitHub Actions（macOS arm64、Windows x64，未簽章）
-- [ ] 自動化測試（刻意延後）
+- [ ] 自動化測試（原刻意延後；已改列「建議下一步」）
 
 ## v0.2 — Iwara
 
@@ -156,7 +166,7 @@
 
 - [x] 版本號統一 0.7.0（Python／Tauri／npm／Cargo）
 - [x] PyInstaller sidecar：keyring 平台後端、qrcode／Pillow、v0.7 模組
-- [ ] GitHub Actions `release-artifacts`：未簽章 macOS arm64 `.dmg`＋Windows x64 NSIS
+- [x] GitHub Actions `release-artifacts`：未簽章 macOS arm64 `.dmg`＋Windows x64 NSIS（已產出；Release 仍為草稿，未正式發布）
 
 ### v0.7.0 手動測試與已知風險修復
 
@@ -260,7 +270,7 @@
 - [x] 分類規則 hook 預留（接 [#27](https://github.com/william563214/unified-downloader/issues/27)）；文件 `docs/auto-extract.md`
 - [x] 有序 ZIP 密碼表（[#32](https://github.com/william563214/unified-downloader/issues/32)）：僅存 `udl.secrets`；依序試密；成功可置頂；per-job list／single／off；修復中心一次性密碼＋可選加入清單
 
-### v0.10 — 跨站基礎設施（進行中）
+### v0.10 — 跨站基礎設施（功能已合入，待驗證與發布）
 
 - [x] Extractor 註冊表＋lazy 載入（`_VALID_URL`／`make_lazy_extractors`；參考 yt-dlp Unlicense commit `8973412`；[#23](https://github.com/william563214/unified-downloader/issues/23)）
 - [x] RequestHandler 網路抽象（[#24](https://github.com/william563214/unified-downloader/issues/24)）：`udl.network` 套件化（urllib／requests／可選 curl_cffi／websockets）；proxy、UA、限速集中；curl_cffi 指紋模擬選用預設關（同 Cloudflare）；見 NOTICE／`docs/networking.md`
@@ -270,7 +280,7 @@
   - [x] `udl.download.external`：aria2c／ffmpeg 子行程同一介面；缺二進位回退 native
   - [x] 未加密 m3u8 media playlist 解析；加密／DRM 標記清楚拒絕
   - [x] CLI／GUI：`--external-downloader`、`--concurrent-fragments`；`docs/fragment-download.md`
-  - [ ] 站點 extractor 全面改接片段基底（後續；Bilibili DASH 仍用既有分軌＋FFmpeg 合併）
+  - [ ] 站點 extractor 改接片段基底（後續；**目前尚無站點呼叫此引擎**，Bilibili DASH 仍用既有分軌＋FFmpeg 合併）
 - [x] Per-host 自適應連線並發（AIMD；[#45](https://github.com/william563214/unified-downloader/issues/45)）
   - 靈感：[OpenSelena/omniget](https://github.com/OpenSelena/omniget) `adaptive_concurrency`
   - 健康回應加法遞增；429／503／連線重置／逾時乘法減半；尊重 `Retry-After`；指數退避＋jitter
@@ -295,7 +305,7 @@
 - [x] GUI：設定「啟用 MCP 伺服器」（預設關）＋可複製 Claude Desktop／Cursor JSON
 - [x] README MCP 客戶端設定說明
 
-### yt-dlp 通用備援（子行程）［#44］(https://github.com/william563214/unified-downloader/issues/44)
+### yt-dlp 通用備援（子行程）（[#44](https://github.com/william563214/unified-downloader/issues/44)）
 
 靈感：[OpenSelena/omniget](https://github.com/OpenSelena/omniget)（GPL-3.0）managed yt-dlp 備援概念；本專案以子行程整合 Unlicense 的 yt-dlp（不 import／vendor）。
 
@@ -307,10 +317,12 @@
 - [x] 安全：不自動帶 keychain 憑證；無付費牆／DRM 繞過；impersonation 預設關
 - [x] 文件：`docs/yt-dlp.md`、NOTICE／README／本 ROADMAP
 
-### 規劃中（非本 PR）
+### 規劃中
 
-- [ ] **瀏覽器擴充功能**（Chrome／Edge MV3）：重用 [william563214/download_classify](https://github.com/william563214/download_classify) — 右鍵選單、下載接管、native messaging／localhost＋token；規則格式已與本機共用
+- [ ] **瀏覽器擴充功能**（Chrome／Edge MV3）：重用 [william563214/download_classify](https://github.com/william563214/download_classify) — 右鍵選單、下載接管、native messaging／localhost＋token；規則格式已與本機共用（尚無 issue）
+  - 與 [intelligent-dam #86](https://github.com/william563214/intelligent-dam/issues/86) 一鍵加入需求重疊，建議共用同一個擴充
   - **不做**：DRM／加密串流繞過、系統級下載攔截（system-wide download hooking）
+- [ ] 量測 Python core 效能與安裝檔大小，再決定是否局部移至 Rust（[#28](https://github.com/william563214/unified-downloader/issues/28)；暫不執行）
 
 ## 不做／延後
 
