@@ -143,6 +143,7 @@ uv run udl get URL -o ./out --concurrent-fragments 4
 
 router 在站點 extractor 都未匹配時，落到 `direct`：
 
+- 純檔案連結即使被 gallery-dl（`directlink`）或 yt-dlp（`generic` 直連）辨識，仍走 `direct`，以使用多連線分段
 - 探測：HEAD，失敗再 Range GET `bytes=0-0`
 - 檔名：`Content-Disposition` → URL path → `host.bin`
 - 寫入統一 `item_metadata`（`item_id=direct-<sha256前綴>`），走歷史／去重／命名／規則／佇列

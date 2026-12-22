@@ -313,7 +313,7 @@ def matches(url: str) -> bool:
                 "--no-playlist",
                 "--no-warnings",
                 "--print",
-                "%(extractor)s",
+                "%(extractor)s %(direct)s",
                 text,
             ],
             capture_output=True,
@@ -331,6 +331,8 @@ def matches(url: str) -> bool:
         and bool((proc.stdout or "").strip())
         and "Unsupported URL" not in out
         and "ERROR:" not in (proc.stderr or "")
+        # a plain file, not a page or stream: leave it to the direct extractor
+        and (proc.stdout or "").strip() != "generic True"
     )
     _match_cache[cache_key] = ok
     return ok

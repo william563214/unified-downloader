@@ -363,8 +363,16 @@ def list_extractors(override: str | Path | None = None) -> list[dict[str, str]]:
     return rows
 
 
+# first line pair of `gallery-dl -E` for a plain file URL on an unknown host
+_re_directlink = re.compile(r'Category / Subcategory\s+"directlink"')
+
+
 def matches(url: str) -> bool:
-    """true when gallery-dl is enabled, available, and recognizes the URL."""
+    """true when gallery-dl is enabled, available, and has a site for the URL.
+
+    Plain file links (its `directlink` category) are left to the native direct
+    extractor, which downloads over several connections.
+    """
     if not is_enabled():
         return False
     text = (url or "").strip()
@@ -400,7 +408,11 @@ def matches(url: str) -> bool:
         _match_cache[cache_key] = False
         return False
     out = f"{proc.stdout or ''}{proc.stderr or ''}"
-    ok = proc.returncode == 0 and "Unsupported URL" not in out
+    ok = (
+        proc.returncode == 0
+        and "Unsupported URL" not in out
+        and not _re_directlink.search(out)
+    )
     _match_cache[cache_key] = ok
     return ok
 
