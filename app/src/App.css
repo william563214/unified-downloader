@@ -43,24 +43,26 @@ body {
 
 .hero {
   display: grid;
-  grid-template-columns: 72px 1fr auto;
-  gap: 18px;
+  grid-template-columns: auto 1fr;
+  gap: 12px 10px;
   align-items: center;
   animation: rise 0.7s ease both;
 }
 
 .top-nav {
+  grid-column: 1 / -1;
   display: flex;
-  gap: 8px;
-  align-self: start;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 button.nav {
   background: rgba(255, 255, 255, 0.55);
   border: 1px solid var(--line);
   color: var(--muted);
+  font-size: 0.875rem;
   font-weight: 600;
-  padding: 8px 14px;
+  padding: 6px 10px;
 }
 
 button.nav.active {
@@ -154,12 +156,11 @@ button.linkish {
 }
 
 .brand-mark {
-  width: 72px;
-  height: 72px;
-  border-radius: 22px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   background:
     linear-gradient(145deg, #147a57 0%, #0b4d38 55%, #c45c26 120%);
-  box-shadow: var(--shadow);
   position: relative;
   overflow: hidden;
 }
@@ -167,33 +168,20 @@ button.linkish {
 .brand-mark::after {
   content: "";
   position: absolute;
-  inset: 18px 16px 16px 18px;
-  border: 2px solid rgba(255, 255, 255, 0.7);
-  border-radius: 12px;
-  border-top-width: 8px;
+  inset: 8px 7px 7px 8px;
+  border: 1.5px solid rgba(255, 255, 255, 0.7);
+  border-radius: 5px;
+  border-top-width: 4px;
   transform: skewX(-8deg);
 }
 
 .brand {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.55rem;
+  font-size: 1.35rem;
+  font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--accent);
-}
-
-.brand-copy h1 {
-  margin: 4px 0 8px;
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: clamp(1.35rem, 2.4vw, 1.85rem);
-  line-height: 1.25;
-}
-
-.lede {
-  margin: 0;
-  color: var(--muted);
-  max-width: 42rem;
 }
 
 .composer,
@@ -1012,16 +1000,7 @@ button.compact {
   margin: 0;
 }
 
-.top-nav {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
 @media (max-width: 720px) {
-  .hero {
-    grid-template-columns: 1fr;
-  }
-
   .field.grow {
     grid-column: span 1;
   }
@@ -1161,10 +1140,6 @@ html[data-theme="dark"] body {
   color: var(--ink);
 }
 
-.shell-hero h1 {
-  font-size: clamp(1.35rem, 2.4vw, 1.75rem);
-}
-
 .settings-toc {
   display: flex;
   flex-wrap: wrap;
@@ -1274,7 +1249,7 @@ button.chip.active {
   animation: rise 0.45s ease both;
 }
 
-html[data-theme="dark"] button.nav {
+html[data-theme="dark"] button.nav:not(.active) {
   background: rgba(20, 28, 24, 0.65);
 }
 
