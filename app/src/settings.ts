@@ -95,6 +95,8 @@ export type ExtensionClassifyRule = {
 
 export type AppSettings = {
   downloadDir: string;
+  /** per-source folder; a missing entry uses downloadDir */
+  siteDirs: Partial<Record<SiteId, string>>;
   maxConcurrent: number;
   workers: number;
   ffmpegPath: string;
@@ -239,6 +241,7 @@ export const default_site_flags = (): Record<SiteId, boolean> => ({
 
 export const default_settings: AppSettings = {
   downloadDir: "",
+  siteDirs: {},
   maxConcurrent: 2,
   workers: 3,
   ffmpegPath: "",
@@ -354,6 +357,7 @@ export function importSettingsJson(
     ...parsed,
     nfoSites: { ...current.nfoSites, ...(parsed.nfoSites || {}) },
     coverSites: { ...current.coverSites, ...(parsed.coverSites || {}) },
+    siteDirs: { ...current.siteDirs, ...(parsed.siteDirs || {}) },
     siteTemplates: { ...current.siteTemplates, ...(parsed.siteTemplates || {}) },
     typeTemplates: { ...current.typeTemplates, ...(parsed.typeTemplates || {}) },
     classificationRules: parsed.classificationRules ?? current.classificationRules,

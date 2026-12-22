@@ -298,6 +298,23 @@ select {
   text-overflow: ellipsis;
 }
 
+.source-dirs {
+  display: grid;
+  gap: 6px;
+}
+
+.source-dir {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.source-dir input {
+  padding: 7px 12px;
+  text-overflow: ellipsis;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

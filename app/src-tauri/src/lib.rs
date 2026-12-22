@@ -66,6 +66,9 @@ struct ProbeResult {
 #[serde(rename_all = "camelCase", default)]
 struct AppSettings {
     download_dir: String,
+    // per-source folder; a missing entry uses download_dir
+    #[serde(default)]
+    site_dirs: HashMap<String, String>,
     max_concurrent: u32,
     workers: u32,
     ffmpeg_path: String,
@@ -389,6 +392,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             download_dir: String::new(),
+            site_dirs: HashMap::new(),
             max_concurrent: 2,
             workers: 3,
             ffmpeg_path: String::new(),
@@ -3648,6 +3652,13 @@ async fn iwara_import_following(
         args.push("--sync".into());
         let out = output
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                settings
+                    .site_dirs
+                    .get("iwara")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
             .unwrap_or_else(|| settings.download_dir.clone());
         if out.trim().is_empty() {
             return Err("請先設定下載目錄再同步".into());

@@ -56,7 +56,14 @@ import {
   normalizePpOrder,
   pp_step_labels,
   site_ids,
+  type SiteId,
 } from "./settings";
+import {
+  allOutputDirs,
+  needsResolve,
+  outputDirFor,
+  site_dir_labels,
+} from "./siteDirs";
 import { applyTheme, type ThemeMode } from "./theme";
 import BilibiliAccount from "./BilibiliAccount";
 import BilibiliParse from "./BilibiliParse";
@@ -250,6 +257,7 @@ function McpClientConfigPanel({ enabled }: { enabled: boolean }) {
 export default function App() {
   const [page, setPage] = useState<Page>("download");
   const [url, setUrl] = useState("");
+  // folder picked by hand for this batch; empty = follow the settings
   const [output, setOutput] = useState("");
   const [resolveInfo, setResolveInfo] = useState<ResolveResult | null>(null);
   const [probeInfo, setProbeInfo] = useState<ProbeResult | null>(null);
@@ -376,7 +384,7 @@ export default function App() {
   }, [jobs]);
 
   const canDownload = useMemo(() => {
-    const out = Boolean(output || settings.downloadDir);
+    const out = Boolean(output) || allOutputDirs(settings).length > 0;
     if (!out || resolving || probing) return false;
     if (detectedUrls.length > 1) {
       return detectedUrls.some((u) => detectSite(u) != null);
@@ -386,7 +394,7 @@ export default function App() {
     url,
     urlDraft,
     output,
-    settings.downloadDir,
+    settings,
     resolveInfo,
     resolving,
     probing,
@@ -451,6 +459,7 @@ export default function App() {
           writeCover: Boolean(loaded.writeCover),
           embedCover: Boolean(loaded.embedCover),
           nameTemplate: loaded.nameTemplate ?? default_settings.nameTemplate,
+          siteDirs: loaded.siteDirs || {},
           siteTemplates: loaded.siteTemplates || {},
           typeTemplates: loaded.typeTemplates || {},
           nameConflict: loaded.nameConflict || default_settings.nameConflict,
@@ -515,9 +524,6 @@ export default function App() {
         };
         setSettings(merged);
         setSettingsDraft(merged);
-        if (loaded.downloadDir) {
-          setOutput(loaded.downloadDir);
-        }
         if (loaded.iwaraQuality) {
           // applied when iwara is selected via settings defaults in enqueue
         }
@@ -1331,19 +1337,23 @@ export default function App() {
     };
   }, []);
 
-  async function chooseFolder(forSettings = false) {
+  async function chooseFolder(target: "batch" | "default" | SiteId = "batch") {
     const selected = await open({
       directory: true,
       multiple: false,
       title: "選擇輸出資料夾",
     });
     if (typeof selected === "string") {
-      if (forSettings) {
-        setSettingsDraft((s) => ({ ...s, downloadDir: selected }));
-        setSettingsDirty(true);
-      } else {
+      if (target === "batch") {
         setOutput(selected);
+        return;
       }
+      setSettingsDraft((s) =>
+        target === "default"
+          ? { ...s, downloadDir: selected }
+          : { ...s, siteDirs: { ...s.siteDirs, [target]: selected } },
+      );
+      setSettingsDirty(true);
     }
   }
 
@@ -1358,13 +1368,27 @@ export default function App() {
     }
   }
 
-  function enqueueOne(targetUrl: string, overrides?: Partial<JobRow>) {
+  async function enqueueOne(targetUrl: string, overrides?: Partial<JobRow>) {
     const detected = detectSite(targetUrl);
-    const site =
-      overrides?.site ??
-      (targetUrl === url.trim() ? resolveInfo?.site : null) ??
-      detected?.site ??
-      "unknown";
+    const knownSite =
+      overrides?.site ?? (targetUrl === url.trim() ? resolveInfo?.site : null);
+    let site = knownSite ?? detected?.site ?? "unknown";
+    const picked = overrides?.output || output;
+    if (!knownSite && !picked && needsResolve(settings, site)) {
+      try {
+        const resolved = await invoke<ResolveResult>("resolve_url", {
+          url: targetUrl,
+        });
+        site = resolved.site || site;
+      } catch {
+        /* keep the guess from the URL */
+      }
+    }
+    const outputDir = picked || outputDirFor(settings, site);
+    if (!outputDir) {
+      setError("請先在設定中指定下載目錄");
+      return;
+    }
     const id = newJobId();
     const job: JobRow = {
       id,
@@ -1377,7 +1401,7 @@ export default function App() {
         (targetUrl === url.trim() ? resolveInfo?.label : null) ??
         detected?.label ??
         "下載中",
-      output: overrides?.output ?? (output || settings.downloadDir),
+      output: outputDir,
       quality:
         overrides?.quality ??
         (site === "bilibili"
@@ -1451,7 +1475,7 @@ export default function App() {
       mode: string;
       urls: string[];
       message?: string | null;
-    }>("clipboard-hotkey", (event) => {
+    }>("clipboard-hotkey", async (event) => {
       const { mode, urls, message } = event.payload;
       if (message && (!urls || urls.length === 0)) {
         setHotkeyStatus(message);
@@ -1468,7 +1492,7 @@ export default function App() {
         const wantAudio = audioMode && supported;
         if (audioMode && !supported) audioFallback += 1;
         if (wantAudio) audioOk += 1;
-        enqueueOneRef.current(target, {
+        await enqueueOneRef.current(target, {
           audioOnly: wantAudio,
           title: wantAudio
             ? `${detected?.label || "下載"}（僅音訊）`
@@ -1501,7 +1525,7 @@ export default function App() {
     };
   }, []);
 
-  function enqueueDownload(overrides?: Partial<JobRow>) {
+  async function enqueueDownload(overrides?: Partial<JobRow>) {
     const targets = overrides?.url
       ? [overrides.url]
       : detectedUrls.length > 0
@@ -1512,11 +1536,11 @@ export default function App() {
     if (targets.length === 0) return;
     if (!overrides?.url && !canDownload) return;
     setError(null);
-    for (const target of targets) {
-      enqueueOne(target, overrides);
-    }
     setClipboardHint(null);
     setClipboardUrls([]);
+    for (const target of targets) {
+      await enqueueOne(target, overrides);
+    }
   }
 
   function reorderJob(clientId: string, direction: -1 | 1) {
@@ -1565,7 +1589,6 @@ export default function App() {
       url: opts.url,
       site: "mega",
       title: "MEGA",
-      output,
       megaSelect:
         opts.selectedHandles.length > 0
           ? opts.selectedHandles.join(",")
@@ -1600,7 +1623,6 @@ export default function App() {
       url: opts.url,
       site: "bilibili",
       title: "Bilibili",
-      output,
       quality: opts.quality,
       part,
       codec: opts.codec,
@@ -1731,7 +1753,7 @@ export default function App() {
       setSettingsDirty(false);
       setProxyPassword("");
       setClearProxyPasswordOnSave(false);
-      if (saved.downloadDir) setOutput(saved.downloadDir);
+      setOutput("");
       try {
         const hotkeyResult = await invoke<HotkeyRegisterResult>(
           "register_clipboard_hotkeys",
@@ -1961,7 +1983,7 @@ export default function App() {
       const result = await invoke<RepairScanResult>("repair_scan", {
         verifyHash: repairVerifyHash,
         noOrphans: false,
-        dirs: settings.downloadDir ? [settings.downloadDir] : [],
+        dirs: allOutputDirs(settings),
       });
       setRepairResult(result);
       setSelectedRepair(new Set());
@@ -1990,7 +2012,6 @@ export default function App() {
           .map((i) => i.file_row_id)
           .filter((v): v is number => typeof v === "number"),
         relinkPath: action === "relink" ? relinkPath : undefined,
-        output: settings.downloadDir || output || undefined,
         extractPassword:
           action === "retry-extract" && extractPasswordDraft.trim()
             ? extractPasswordDraft.trim()
@@ -2284,17 +2305,16 @@ export default function App() {
       {page === "page" ? (
         <div className="page-shell">
           <PageDownload
-            output={output || settings.downloadDir}
-            onEnqueue={(jobs) => {
+            output={output || allOutputDirs(settings)[0] || ""}
+            onEnqueue={async (jobs) => {
+              setPage("download");
               for (const job of jobs) {
-                enqueueDownload({
+                await enqueueDownload({
                   url: job.url,
                   site: job.site,
                   title: job.title,
-                  output: output || settings.downloadDir,
                 });
               }
-              setPage("download");
             }}
           />
         </div>
@@ -2306,7 +2326,7 @@ export default function App() {
         <div className="page-shell">
           <BilibiliParse
             settings={settings}
-            output={output || settings.downloadDir}
+            output={output || outputDirFor(settings, "bilibili")}
             onEnqueue={enqueueFromBilibiliParse}
           />
         </div>
@@ -2314,7 +2334,7 @@ export default function App() {
         <div className="page-shell">
           <MegaParse
             settings={settings}
-            output={output || settings.downloadDir}
+            output={output || outputDirFor(settings, "mega")}
             onEnqueue={enqueueFromMegaParse}
           />
         </div>
@@ -2326,7 +2346,7 @@ export default function App() {
       ) : page === "iwara" ? (
         <div className="page-shell">
           <BrowsePage
-            downloadDir={settings.downloadDir}
+            downloadDir={outputDirFor(settings, "iwara")}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
             onEnqueueStarted={showSyncedQueue}
           />
@@ -2334,7 +2354,7 @@ export default function App() {
       ) : page === "iwara-home" ? (
         <div className="page-shell">
           <HomePage
-            downloadDir={settings.downloadDir}
+            downloadDir={outputDirFor(settings, "iwara")}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
             onEnqueueStarted={showSyncedQueue}
           />
@@ -2342,7 +2362,7 @@ export default function App() {
       ) : page === "iwara-subs" ? (
         <div className="page-shell">
           <SubscriptionsPage
-            downloadDir={settings.downloadDir}
+            downloadDir={outputDirFor(settings, "iwara")}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
             onEnqueueStarted={showSyncedQueue}
           />
@@ -2703,12 +2723,58 @@ export default function App() {
               <button
                 type="button"
                 className="ghost"
-                onClick={() => void chooseFolder(true)}
+                onClick={() => void chooseFolder("default")}
               >
                 瀏覽
               </button>
             </div>
           </label>
+
+          <div className="field">
+            <span>各來源的下載資料夾</span>
+            <p className="hint">未設定的來源使用預設下載資料夾；已在佇列中的任務不受影響。</p>
+            <div className="source-dirs">
+              {site_ids.map((site) => {
+                const dir = settingsDraft.siteDirs[site] || "";
+                const label = site_dir_labels[site];
+                return (
+                  <div key={site} className="source-dir">
+                    <span>{label}</span>
+                    <input
+                      value={dir}
+                      readOnly
+                      placeholder="使用預設"
+                      title={dir}
+                      aria-label={`${label} 下載資料夾`}
+                    />
+                    <button
+                      type="button"
+                      className="ghost compact"
+                      aria-label={`選擇 ${label} 下載資料夾`}
+                      onClick={() => void chooseFolder(site)}
+                    >
+                      選擇
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost compact"
+                      aria-label={`清除 ${label} 下載資料夾`}
+                      disabled={!dir}
+                      onClick={() => {
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          siteDirs: { ...s.siteDirs, [site]: "" },
+                        }));
+                        setSettingsDirty(true);
+                      }}
+                    >
+                      清除
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="settings-grid">
             <label className="field">
@@ -5333,11 +5399,11 @@ export default function App() {
                 <button
                   type="button"
                   className="primary"
-                  onClick={() => {
+                  onClick={async () => {
                     const list = clipboardUrls.length > 0 ? clipboardUrls : [clipboardHint];
-                    for (const u of list) enqueueOne(u);
                     setClipboardHint(null);
                     setClipboardUrls([]);
+                    for (const u of list) await enqueueOne(u);
                   }}
                 >
                   直接入隊
@@ -5455,19 +5521,39 @@ export default function App() {
               <span>輸出資料夾</span>
               <div className="folder-row">
                 <input
-                  value={output}
+                  value={
+                    output ||
+                    outputDirFor(
+                      settings,
+                      detectedUrls.length > 1 ? null : resolveInfo?.site,
+                    )
+                  }
                   readOnly
                   placeholder="選擇要儲存的資料夾"
                 />
                 <button
                   type="button"
                   className="ghost"
-                  onClick={() => void chooseFolder(false)}
+                  onClick={() => void chooseFolder()}
                 >
                   瀏覽
                 </button>
               </div>
             </label>
+            {output ? (
+              <p className="hint">
+                這批任務都會存到上面的資料夾。{" "}
+                <button
+                  type="button"
+                  className="linkish"
+                  onClick={() => setOutput("")}
+                >
+                  改回設定的目錄
+                </button>
+              </p>
+            ) : detectedUrls.length > 1 && Object.values(settings.siteDirs).some(Boolean) ? (
+              <p className="hint">有設定專屬目錄的來源，會各自存到該目錄。</p>
+            ) : null}
 
             <label className="field compact">
               <span>自動解壓 ZIP（本任務）</span>
