@@ -42,6 +42,22 @@ def test_search_puts_date_range_in_query(browser, period, query):
     assert page.query == "miku"
 
 
+@pytest.mark.parametrize(
+    ("search_type", "rating", "period", "query"),
+    [
+        ("videos", "general", None, "miku {rating: general}"),
+        ("videos", "ecchi", "2024", "miku {date: [1704067200..1735689599]} {rating: ecchi}"),
+        ("videos", "all", None, "miku"),
+        ("playlists", "general", None, "miku"),
+    ],
+)
+def test_search_puts_rating_in_query(browser, search_type, rating, period, query):
+    b, calls = browser
+    b.search("miku", search_type=search_type, rating=rating, period=period)
+    assert calls[0][1]["query"] == query
+    assert "rating" not in calls[0][1]
+
+
 @pytest.mark.parametrize("period", ["2024-13", "2024-3", "0000", "march"])
 def test_bad_period_is_rejected_without_a_request(browser, period):
     b, calls = browser

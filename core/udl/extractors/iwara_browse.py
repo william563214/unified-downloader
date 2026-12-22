@@ -349,14 +349,16 @@ class iwara_browser:
                 start, end = _period_bounds(period)
             except ValueError as exc:
                 return browse_page(error=str(exc), kind=stype, query=q)
-            # /search has no date parameter; it reads filters from the query
-            sent_query = f"{q} {{date: [{start}..{end}]}}"
+            # /search ignores date and rating parameters; it reads filters from the query
+            sent_query += f" {{date: [{start}..{end}]}}"
+        if stype == "videos" and rating in {"ecchi", "general"}:
+            sent_query += f" {{rating: {rating}}}"
         params = self._page_params(
             {"type": stype, "query": sent_query},
             page=page,
             limit=limit,
             sort=sort_key,
-            rating=rating if stype == "videos" else None,
+            rating=None,
         )
         try:
             data = self._ext._get_json(f"{iwara_api}/search", params=params)
