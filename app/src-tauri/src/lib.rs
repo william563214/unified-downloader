@@ -3210,6 +3210,32 @@ fn push_opt(args: &mut Vec<String>, flag: &str, value: Option<String>) {
     }
 }
 
+/// The user's accent colour. WebKit reports blue to pages whatever is chosen,
+/// so read the preference; a missing value is the "multicolour" default (blue).
+#[tauri::command]
+async fn system_accent() -> Option<[u8; 3]> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleAccentColor"])
+            .output()
+            .ok()?;
+        let color = match String::from_utf8_lossy(&output.stdout).trim() {
+            "-1" => [140, 140, 140],
+            "0" => [255, 82, 87],
+            "1" => [247, 130, 27],
+            "2" => [255, 198, 0],
+            "3" => [98, 186, 70],
+            "5" => [165, 80, 167],
+            "6" => [247, 79, 158],
+            _ => [0, 122, 255],
+        };
+        Some(color)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 #[tauri::command]
 async fn iwara_browse(
     app: AppHandle,
@@ -3870,6 +3896,7 @@ pub fn run() {
             rules_test,
             repair_scan,
             repair_fix,
+            system_accent,
             iwara_browse,
             iwara_preview,
             iwara_enqueue,

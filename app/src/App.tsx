@@ -64,7 +64,7 @@ import {
   outputDirFor,
   site_dir_labels,
 } from "./siteDirs";
-import { applyTheme, type ThemeMode } from "./theme";
+import { applyTheme, setSystemAccent, type ThemeMode } from "./theme";
 import BilibiliAccount from "./BilibiliAccount";
 import BilibiliParse from "./BilibiliParse";
 import MegaAccount from "./MegaAccount";
@@ -355,6 +355,15 @@ export default function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    void invoke<[number, number, number] | null>("system_accent")
+      .then((accent) => {
+        setSystemAccent(accent);
+        applyTheme((settingsRef.current.themeMode || "system") as ThemeMode);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     applyTheme((settings.themeMode || "system") as ThemeMode);

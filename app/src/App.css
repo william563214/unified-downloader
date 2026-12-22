@@ -1,17 +1,17 @@
 :root {
-  --ink: #1a1f1c;
-  --muted: #5c675f;
-  --paper: #f3eee4;
-  --paper-2: #e7efea;
-  --line: rgba(26, 31, 28, 0.12);
-  --accent: #0f6b4c;
-  --accent-2: #b85220;
-  --danger: #9b2c2c;
+  --ink: #111111;
+  --muted: #5e5e5e;
+  --paper: #ffffff;
+  --paper-2: #f2f2f2;
+  --line: rgba(0, 0, 0, 0.16);
+  --accent: #0062cc;
+  --accent-2: #5e5e5e;
+  --danger: #b3261e;
   /* what translucent panels and fields are tinted with */
   --sheet: white;
-  /* text on --accent and --accent-2 */
+  /* theme.ts sets --accent to the system accent; text on it and --accent-2 */
   --on-accent: white;
-  --shadow: 0 18px 50px rgba(26, 31, 28, 0.08);
+  --shadow: 0 8px 30px rgba(0, 0, 0, 0.06);
   --radius: 18px;
   --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
   --font-body: "IBM Plex Sans", "Noto Sans TC", "Segoe UI", sans-serif;
@@ -35,10 +35,8 @@ body,
 body {
   color: var(--ink);
   font-family: var(--font-body);
-  background:
-    radial-gradient(1200px 600px at 10% -10%, #dceee4 0%, transparent 55%),
-    radial-gradient(900px 500px at 100% 0%, #f0dcc8 0%, transparent 50%),
-    linear-gradient(180deg, #f7f3eb 0%, #ebe6db 100%);
+  background: #ffffff;
+  accent-color: var(--accent);
 }
 
 .app {
@@ -84,8 +82,8 @@ button.nav.active {
   align-items: center;
   padding: 14px 16px;
   border-radius: var(--radius);
-  border: 1px solid color-mix(in srgb, var(--accent-2) 35%, white);
-  background: color-mix(in srgb, #fff6ee 80%, white);
+  border: 1px solid color-mix(in srgb, var(--accent-2) 35%, transparent);
+  background: var(--paper-2);
   animation: rise 0.55s ease both;
 }
 
@@ -114,7 +112,7 @@ button.nav.active {
   margin: 0 0 12px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--paper-2) 70%, white);
+  background: color-mix(in srgb, var(--paper-2) 70%, var(--sheet));
   border: 1px dashed var(--line);
   color: var(--muted);
   font-size: 0.9rem;
@@ -328,52 +326,10 @@ select {
   border: 1px solid transparent;
 }
 
-.tone-gofile {
-  background: #e5f4ec;
-  color: #0f6b4c;
-  border-color: #b7dcc9;
-}
-
-.tone-bunkr {
-  background: #f3ebe4;
-  color: #8a4b1f;
-  border-color: #e0c4a8;
-}
-
-.tone-filester {
-  background: #f7f0df;
-  color: #7a5a12;
-  border-color: #e2d3a4;
-}
-
-.tone-iwara {
-  background: #e8eef8;
-  color: #2f4d7a;
-  border-color: #c3d0e8;
-}
-
-.tone-bili {
-  background: #f9e8ef;
-  color: #8a2f55;
-  border-color: #e7c0d0;
-}
-
-.tone-mega {
-  background: #e8f1f8;
-  color: #1f4f7a;
-  border-color: #b7cfe3;
-}
-
-.tone-gallerydl {
-  background: #f0ebe4;
-  color: #5c4030;
-  border-color: #d4c4b0;
-}
-
-.tone-ytdlp {
-  background: #e8eef6;
-  color: #2a4060;
-  border-color: #b8c8dc;
+[class*="tone-"] {
+  background: var(--paper-2);
+  color: var(--ink);
+  border-color: var(--line);
 }
 
 .gallerydl-module-list {
@@ -389,18 +345,6 @@ select {
   break-inside: avoid;
 }
 
-.tone-direct {
-  background: #eef3ea;
-  color: #3d5a2c;
-  border-color: #c5d4b8;
-}
-
-.tone-unknown {
-  background: #ecece8;
-  color: #5c675f;
-  border-color: #d5d5cf;
-}
-
 .segment-bar {
   display: flex;
   gap: 1px;
@@ -408,25 +352,25 @@ select {
   margin-top: 4px;
   border-radius: 3px;
   overflow: hidden;
-  background: #e4e6e1;
+  background: var(--line);
 }
 
 .segment-cell {
   position: relative;
   min-width: 2px;
   height: 100%;
-  background: #d0d4cc;
+  background: var(--line);
   overflow: hidden;
 }
 
 .segment-cell > i {
   display: block;
   height: 100%;
-  background: #4a7c3f;
+  background: var(--accent);
 }
 
 .segment-cell.done > i {
-  background: #2f5d28;
+  background: var(--accent);
   width: 100% !important;
 }
 
@@ -513,8 +457,8 @@ button:disabled {
 }
 
 .hotkey-bind-row button.recording {
-  border-color: var(--accent, #2a6f97);
-  color: var(--accent, #2a6f97);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .error {
@@ -689,7 +633,7 @@ button:disabled {
 .bar {
   height: 8px;
   border-radius: 999px;
-  background: rgba(26, 31, 28, 0.08);
+  background: var(--line);
   overflow: hidden;
 }
 
@@ -697,7 +641,7 @@ button:disabled {
   display: block;
   height: 100%;
   width: 0;
-  background: linear-gradient(90deg, var(--accent), #2f9e6e);
+  background: var(--accent);
   border-radius: inherit;
   transition: width 0.25s ease;
 }
@@ -757,8 +701,8 @@ button:disabled {
 }
 
 .bili-batch-tabs .chip.active {
-  border-color: color-mix(in srgb, #00a1d6 60%, CanvasText);
-  background: color-mix(in srgb, #00a1d6 18%, Canvas);
+  border-color: color-mix(in srgb, var(--accent) 60%, CanvasText);
+  background: color-mix(in srgb, var(--accent) 18%, Canvas);
 }
 
 .bili-tree {
@@ -810,7 +754,7 @@ button:disabled {
 .bili-part-list .part-title-edit {
   flex: 1;
   min-width: 8rem;
-  border: 1px solid var(--border, #ccd5de);
+  border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0.15rem 0.4rem;
   font: inherit;
@@ -818,7 +762,7 @@ button:disabled {
 }
 
 .bili-parse .expand-progress {
-  color: var(--accent, #00a1d6);
+  color: var(--accent);
 }
 
 .bili-options-grid {
@@ -883,7 +827,7 @@ button:disabled {
   aspect-ratio: 16 / 10;
   overflow: hidden;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--paper-2) 70%, white);
+  background: color-mix(in srgb, var(--paper-2) 70%, var(--sheet));
   cursor: pointer;
 }
 
@@ -927,7 +871,7 @@ button:disabled {
   border-radius: 6px;
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
-  background: rgba(20, 24, 22, 0.8);
+  background: rgba(0, 0, 0, 0.8);
   color: white;
 }
 
@@ -947,13 +891,13 @@ button:disabled {
   font-weight: 700;
   padding: 3px 8px;
   border-radius: 8px;
-  background: rgba(26, 31, 28, 0.78);
+  background: rgba(0, 0, 0, 0.78);
   color: white;
 }
 
 .iwara-badge.downloaded {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--ink);
+  color: var(--paper);
 }
 
 .iwara-badge.queued {
@@ -983,7 +927,7 @@ button.compact {
 }
 
 .iwara-badge.new {
-  background: var(--accent-2);
+  background: var(--accent);
   color: var(--on-accent);
 }
 
@@ -1126,7 +1070,7 @@ button.iwara-chip[aria-pressed="true"] {
 .iwara-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(20, 24, 22, 0.55);
+  background: rgba(0, 0, 0, 0.55);
   display: grid;
   place-items: center;
   z-index: 40;
@@ -1289,24 +1233,21 @@ html[data-theme="light"] {
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --ink: #e8efe9;
-  --muted: #9aab9f;
-  --paper: #1c2420;
-  --paper-2: #24302a;
-  --line: rgba(232, 239, 233, 0.14);
-  --accent: #3cb88a;
-  --accent-2: #e08a55;
-  --danger: #f4a0a0;
-  --sheet: #2b3831;
-  --on-accent: #0b1a13;
+  --ink: #f5f5f5;
+  --muted: #a6a6a6;
+  --paper: #141414;
+  --paper-2: #222222;
+  --line: rgba(255, 255, 255, 0.18);
+  --accent: #4da2ff;
+  --accent-2: #b0b0b0;
+  --danger: #ff9a94;
+  --sheet: #2a2a2a;
+  --on-accent: #000000;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
 }
 
 html[data-theme="dark"] body {
-  background:
-    radial-gradient(1200px 600px at 10% -10%, #1a3a2e 0%, transparent 55%),
-    radial-gradient(900px 500px at 100% 0%, #3a2a1c 0%, transparent 50%),
-    linear-gradient(180deg, #121816 0%, #0e1210 100%);
+  background: #000000;
 }
 
 .app.drag-over {
@@ -1489,10 +1430,6 @@ html[data-theme="dark"] .banner {
   white-space: nowrap;
 }
 
-.tone-direct {
-  background: color-mix(in srgb, #3d5a80 18%, white);
-}
-
 .scheduler-page {
   display: grid;
   gap: 1.25rem;
@@ -1556,7 +1493,7 @@ html[data-theme="dark"] .scheduler-list li {
   z-index: 40;
   display: grid;
   place-items: center;
-  background: rgba(26, 31, 28, 0.45);
+  background: rgba(0, 0, 0, 0.45);
   animation: rise 0.25s ease both;
 }
 
@@ -1575,4 +1512,21 @@ html[data-theme="dark"] .scheduler-list li {
   .scheduler-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* monochrome logo and tabs */
+.brand {
+  color: var(--ink);
+}
+
+.brand-mark {
+  background: var(--ink);
+}
+
+.brand-mark::after {
+  border-color: var(--paper);
+}
+
+html[data-theme="dark"] button.nav:not(.active) {
+  background: var(--paper);
 }
