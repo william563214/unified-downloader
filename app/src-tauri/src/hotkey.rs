@@ -297,7 +297,7 @@ pub fn register_clipboard_hotkeys(app: AppHandle) -> Result<HotkeyRegisterResult
     Ok(reregister(&app))
 }
 
-pub fn init_plugin() -> tauri_plugin_global_shortcut::Builder {
+pub fn init_plugin() -> tauri_plugin_global_shortcut::Builder<tauri::Wry> {
     tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
         on_shortcut(app, shortcut, event.state);
     })
