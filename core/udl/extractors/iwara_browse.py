@@ -13,8 +13,10 @@ exists in ``udl.secrets``, browse/search results reflect that account
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -64,6 +66,21 @@ class browse_page:
             "error": self.error,
             "count": len(self.items),
         }
+
+
+def _period_bounds(period: str) -> tuple[int, int]:
+    """first and last UTC second of ``YYYY`` or ``YYYY-MM``."""
+    match = re.fullmatch(r"(\d{4})(?:-(0[1-9]|1[0-2]))?", period)
+    if not match or match[1] == "0000" or match[1] == "9999":
+        # iwara answers a malformed date with HTTP 500
+        raise ValueError(f"invalid date: {period} (use YYYY or YYYY-MM)")
+    year, month = int(match[1]), int(match[2] or 1)
+    start = datetime(year, month, 1, tzinfo=UTC)
+    if match[2] and month < 12:
+        end = start.replace(month=month + 1)
+    else:
+        end = datetime(year + 1, 1, 1, tzinfo=UTC)
+    return int(start.timestamp()), int(end.timestamp()) - 1
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -311,6 +328,7 @@ class iwara_browser:
         limit: int = iwara_page_limit,
         sort: str = "relevance",
         rating: str | None = None,
+        period: str | None = None,
         filters: browse_filters | None = None,
     ) -> browse_page:
         stype = (search_type or "videos").strip().lower()
@@ -325,8 +343,16 @@ class iwara_browser:
         sort_key = (sort or "relevance").strip().lower()
         if sort_key not in allowed:
             sort_key = "relevance"
+        sent_query = q
+        if period and stype == "videos":
+            try:
+                start, end = _period_bounds(period)
+            except ValueError as exc:
+                return browse_page(error=str(exc), kind=stype, query=q)
+            # /search has no date parameter; it reads filters from the query
+            sent_query = f"{q} {{date: [{start}..{end}]}}"
         params = self._page_params(
-            {"type": stype, "query": q},
+            {"type": stype, "query": sent_query},
             page=page,
             limit=limit,
             sort=sort_key,
@@ -374,6 +400,7 @@ class iwara_browser:
         limit: int = iwara_page_limit,
         sort: str = "date",
         rating: str | None = None,
+        period: str | None = None,
         filters: browse_filters | None = None,
     ) -> browse_page:
         sort_key = (sort or "date").strip().lower()
@@ -384,6 +411,12 @@ class iwara_browser:
             base["tags"] = tags.strip().lstrip("#")
         if user:
             base["user"] = user
+        if period:
+            try:
+                _period_bounds(period)
+            except ValueError as exc:
+                return browse_page(error=str(exc), kind="videos", query=tags or user)
+            base["date"] = period
         params = self._page_params(
             base,
             page=page,
@@ -426,6 +459,7 @@ class iwara_browser:
         limit: int = iwara_page_limit,
         sort: str = "date",
         rating: str | None = None,
+        period: str | None = None,
         filters: browse_filters | None = None,
     ) -> browse_page:
         return self.list_videos(
@@ -434,6 +468,7 @@ class iwara_browser:
             limit=limit,
             sort=sort,
             rating=rating,
+            period=period,
             filters=filters,
         )
 
@@ -445,6 +480,7 @@ class iwara_browser:
         limit: int = iwara_page_limit,
         sort: str = "date",
         rating: str | None = None,
+        period: str | None = None,
         filters: browse_filters | None = None,
     ) -> browse_page:
         username = (username or "").strip().lstrip("@")
@@ -460,6 +496,7 @@ class iwara_browser:
             limit=limit,
             sort=sort,
             rating=rating,
+            period=period,
             filters=filters,
         )
         result.query = username

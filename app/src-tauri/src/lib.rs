@@ -3220,6 +3220,7 @@ async fn iwara_browse(
     min_views: Option<i64>,
     exclude_tags: Option<String>,
     title: Option<String>,
+    date: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let action = action.trim().to_lowercase();
     let q = query.unwrap_or_default();
@@ -3242,6 +3243,7 @@ async fn iwara_browse(
     push_opt(&mut args, "--rating", rating);
     push_opt(&mut args, "--exclude-tags", exclude_tags);
     push_opt(&mut args, "--title", title);
+    push_opt(&mut args, "--date", date);
     if let Some(v) = min_likes {
         args.push("--min-likes".into());
         args.push(v.to_string());
