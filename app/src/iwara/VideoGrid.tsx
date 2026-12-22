@@ -78,7 +78,12 @@ export function VideoGrid({
                 aria-label={`預覽 ${item.title}`}
               >
                 {item.thumbnail_url ? (
-                  <img src={item.thumbnail_url} alt="" loading="lazy" />
+                  <img
+                    src={item.thumbnail_url}
+                    alt=""
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                  />
                 ) : (
                   <span className="iwara-thumb-empty" />
                 )}
