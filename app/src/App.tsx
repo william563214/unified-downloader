@@ -1182,7 +1182,7 @@ export default function App() {
             .map((r) =>
               queueRowToJob(
                 r,
-                r.status === "paused" ? "已暫停" : "應用重啟後自動恢復",
+                r.status === "paused" ? "可繼續" : "應用重啟後自動恢復",
               ),
             );
           return restored.length ? [...restored, ...prev] : prev;
@@ -1748,7 +1748,7 @@ export default function App() {
               ...j,
               status,
               stopping: true,
-              message: status === "paused" ? "已暫停（可繼續）" : undefined,
+              message: status === "paused" ? "可繼續" : undefined,
             }
           : j,
       ),
