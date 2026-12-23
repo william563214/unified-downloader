@@ -2,7 +2,10 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main", "geetest"],
+  "windows": [
+    "main",
+    "geetest"
+  ],
   "permissions": [
     "core:default",
     "core:event:default",
@@ -23,47 +26,6 @@
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
-    "core:window:allow-close",
-    "shell:allow-open",
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/udl",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/udl",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "uv",
-          "cmd": "uv",
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-kill",
-      "allow": [
-        {
-          "name": "binaries/udl",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "uv",
-          "cmd": "uv",
-          "args": true
-        }
-      ]
-    }
+    "core:window:allow-close"
   ]
 }
