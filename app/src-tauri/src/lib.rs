@@ -3787,6 +3787,19 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The GeeTest window runs third-party scripts, so app commands answer to our own page only.
+fn main_window_only(
+    commands: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if invoke.message.webview_ref().label() != "main" {
+            invoke.resolver.reject("command not allowed from this window");
+            return true;
+        }
+        commands(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let updater_enabled = {
@@ -3833,7 +3846,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(main_window_only(tauri::generate_handler![
             get_settings,
             save_settings,
             hotkey::register_clipboard_hotkeys,
@@ -3923,7 +3936,7 @@ pub fn run() {
             updater_status,
             show_main_window,
             set_tray_tooltip
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
