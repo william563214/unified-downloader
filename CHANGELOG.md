@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 ### 升級時請注意
 
@@ -72,9 +72,6 @@
 - GUI 設定／佇列來源／支援模組清單；cookies／secrets／proxy／限速／可選 archive
 - Release mere aggregation 打包獨立 gallery-dl（附 LICENSE／SOURCE）
 - 文件：`docs/gallery-dl.md`、TESTING／NOTICE／ROADMAP 更新
-
-## Unreleased (v0.9-D)
-
 - Download All：`udl page URL` 掃描網頁候選連結；GUI「頁面」勾選入佇列
 - 下載後校驗 MD5／SHA-1／SHA-256（CLI／metadata／sidecar）；不符進修復中心
 - 可選下載後掃毒／指令 hook（Defender／ClamAV 預設集，預設關閉）

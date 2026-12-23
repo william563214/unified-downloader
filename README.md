@@ -1,4 +1,4 @@
-# 整合下載器（unified-downloader）v0.7.0
+# 整合下載器（unified-downloader）v0.10.0
 
 桌面應用：貼上網址 → 辨識站點 → 用統一 Python 核心下載。  
 授權：**GPL-3.0-or-later**（見 `LICENSE`、`NOTICE`）。
