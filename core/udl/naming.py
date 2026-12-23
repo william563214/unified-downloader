@@ -59,10 +59,11 @@ _field_aliases: dict[str, str] = {
 
 # yt-dlp-inspired field expression inside {…} or %(…)x
 # name[>strftime|:fmt][,alt…][&replacement][|default]
-_brace_field_re = re.compile(r"\{([^{}]+)\}")
-_percent_field_re = re.compile(
-    r"%\(([^)]+)\)([ljhqBUDS]|[diouxXeEfFgGcrs])?"
+# one pattern, so braces inside an already expanded title are not expanded again
+_template_field_re = re.compile(
+    r"%\(([^)]+)\)([ljhqBUDS]|[diouxXeEfFgGcrs])?|\{([^{}]+)\}"
 )
+_file_ext_re = re.compile(r"\.[A-Za-z0-9]{1,12}$")
 default_outtmpl_na = ""
 
 
@@ -386,20 +387,9 @@ def render_template(
     mtype = media_type or detect_media_type(original_name)
     na = default_outtmpl_na if na_placeholder is None else na_placeholder
 
-    def brace_repl(match: re.Match[str]) -> str:
+    def field_repl(match: re.Match[str]) -> str:
         return _expand_field_expr(
-            match.group(1),
-            meta,
-            original_name=original_name,
-            ext=ext,
-            media_type=mtype,
-            size=size,
-            na_placeholder=na,
-        )
-
-    def percent_repl(match: re.Match[str]) -> str:
-        return _expand_field_expr(
-            match.group(1),
+            match.group(1) or match.group(3),
             meta,
             original_name=original_name,
             ext=ext,
@@ -409,12 +399,25 @@ def render_template(
             conversion=match.group(2),
         )
 
-    # percent form first so "%(title)s" is not partially eaten
-    rendered = _percent_field_re.sub(percent_repl, template)
-    rendered = _brace_field_re.sub(brace_repl, rendered)
+    rendered = _template_field_re.sub(field_repl, template)
     # collapse accidental empty segments from missing fields
     parts = [p for p in rendered.replace("\\", "/").split("/") if p not in {"", "."}]
     return "/".join(parts) if parts else (original_name or "unnamed")
+
+
+def _keep_extension(relative: str, original_name: str, template: str) -> str:
+    """append the original extension unless the path has it or the template sets one.
+
+    A dot in the title ("Episode 1.5") is not an extension.
+    """
+    ext = Path(original_name).suffix
+    if (
+        not _file_ext_re.fullmatch(ext)
+        or relative.lower().endswith(ext.lower())
+        or _file_ext_re.search(template)
+    ):
+        return relative
+    return sanitize_relative_path(f"{relative}{ext}")
 
 
 def unique_path(path: Path) -> Path:
@@ -500,11 +503,7 @@ def resolve_output_path(
     else:
         relative = sanitize_relative_path(relative)
 
-    # ensure we have an extension when original had one and template dropped it
-    orig_ext = Path(original_name).suffix
-    if orig_ext and not Path(relative).suffix:
-        relative = f"{relative}{orig_ext}"
-        relative = sanitize_relative_path(relative)
+    relative = _keep_extension(relative, original_name, tpl)
 
     absolute = truncate_path(output_dir.joinpath(*PurePosixPath(relative).parts), root=output_dir)
     conflict_renamed = False
@@ -549,6 +548,7 @@ def preview_template(
             na_placeholder=na_placeholder,
         )
     )
+    relative = _keep_extension(relative, original_name, template)
     return {
         "template": template,
         "relative": relative,

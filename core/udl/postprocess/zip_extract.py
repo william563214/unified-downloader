@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from udl.events import emitter
+from udl.naming import unique_path
 from udl.postprocess.zip_passwords import passwords_for_try, promote_password
 
 # lowercase constants per project convention
@@ -29,6 +30,8 @@ password_mode = Literal["list", "single", "off"]
 # unix symlink file type in zip external_attr high word
 _unix_ifmt = 0o170000
 _unix_iflnk = 0o120000
+# WinZip AES marker; zipfile only decrypts the traditional cipher
+_aes_method = 99
 
 
 @dataclass
@@ -296,7 +299,11 @@ def destination_dir(archive: Path, destination: extract_destination) -> Path:
     if destination == "same_folder":
         return archive.parent
     # subfolder named after archive stem next to it
-    return archive.parent / archive.stem
+    folder = archive.parent / archive.stem
+    if folder.is_file():
+        # an archive without a suffix would have to be its own folder
+        return archive.parent / f"{archive.name}_extracted"
+    return folder
 
 
 def after_extract_classify_hook(
@@ -524,7 +531,10 @@ def _probe_password(
     infos: list[zipfile.ZipInfo],
     candidates: list[tuple[str | None, str]],
 ) -> tuple[bytes | None, int | None, str | None, int]:
-    """try candidates in order against first encrypted member.
+    """try candidates in order against the smallest encrypted member.
+
+    The header check is one byte, so 1 wrong password in 256 passes it; only
+    reading the member to its end (CRC) tells them apart.
 
     returns (pwd_bytes, 1-based index, entry_id, candidate_count).
     index/entry_id are None when archive is not encrypted.
@@ -533,13 +543,13 @@ def _probe_password(
     encrypted = [info for info in infos if info.flag_bits & 0x1]
     if not encrypted:
         return None, None, None, count
-    probe = encrypted[0]
+    probe = min(encrypted, key=lambda info: (info.file_size == 0, info.file_size))
     for index, (entry_id, password) in enumerate(candidates, start=1):
         pwd_bytes = password.encode("utf-8")
         try:
             with zf.open(probe, "r", pwd=pwd_bytes) as src:
-                # read a small chunk to force decrypt / CRC check start
-                src.read(64)
+                while src.read(1024 * 1024):
+                    pass
             return pwd_bytes, index, entry_id, count
         except RuntimeError:
             continue
@@ -604,6 +614,14 @@ def _extract_safe(
                     dest=str(dest_root),
                     code="zip_symlink",
                     message=f"symlink members are not allowed: {name}",
+                )
+            if info.compress_type == _aes_method:
+                return extract_result(
+                    ok=False,
+                    path=str(archive),
+                    dest=str(dest_root),
+                    code="extract_failed",
+                    message="AES-encrypted zip is not supported",
                 )
             if info.flag_bits & 0x1:
                 encrypted = True
@@ -705,6 +723,10 @@ def _extract_safe(
                     message=f"zip-slip blocked: {name}",
                 )
             target.parent.mkdir(parents=True, exist_ok=True)
+            if options.destination == "same_folder":
+                # that folder holds the user's other downloads and the archive itself
+                target = unique_path(target)
+            complete = False
             try:
                 with zf.open(info, "r", pwd=pwd_bytes) as src, target.open("wb") as out:
                     written = 0
@@ -722,6 +744,7 @@ def _extract_safe(
                                 message="uncompressed write exceeded limit",
                             )
                         out.write(chunk)
+                complete = True
             except RuntimeError as exc:
                 # zipfile raises RuntimeError for bad password
                 msg = str(exc).lower()
@@ -749,6 +772,9 @@ def _extract_safe(
                     code="extract_failed",
                     message=str(exc),
                 )
+            finally:
+                if not complete:
+                    target.unlink(missing_ok=True)
             extracted.append(str(target))
 
     deleted = False
