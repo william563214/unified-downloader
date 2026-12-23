@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -24,6 +25,7 @@ from udl.metadata import item_metadata
 from udl.naming import preview_template
 from udl.network import configure_network, settings_from_cli_args
 from udl.page import page_filter, parse_extensions, parse_size_bound, parse_types, scan_page
+from udl.paths import udl_db_env
 from udl.postprocess.chain import exec_options, normalize_pp_order, parse_pp_order
 from udl.postprocess.hook import hook_options
 from udl.postprocess.options import parse_site_toggle_list, postprocess_options
@@ -1646,6 +1648,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             ext = get_extractor(args.url)
             _apply_site_options(ext, args)
         result = ext.resolve(args.url, password=args.password)
+        result.url = args.url
         if cancel.is_set():
             raise InterruptedError("cancelled")
     except Exception as exc:  # noqa: BLE001
@@ -2888,6 +2891,9 @@ def cmd_repair(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.db:
+        # learned host limits open the default store on their own
+        os.environ[udl_db_env] = str(args.db)
     if args.command == "resolve":
         return cmd_resolve(args)
     if args.command == "probe":
