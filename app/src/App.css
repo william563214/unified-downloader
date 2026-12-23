@@ -13,7 +13,7 @@
   --on-accent: white;
   --shadow: 0 8px 30px rgba(0, 0, 0, 0.06);
   --radius: 18px;
-  --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-display: "Fraunces Variable", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
   --font-body: "IBM Plex Sans", "Noto Sans TC", "Segoe UI", sans-serif;
 }
 
@@ -49,24 +49,26 @@ body {
 
 .hero {
   display: grid;
-  grid-template-columns: 72px 1fr auto;
-  gap: 18px;
+  grid-template-columns: auto 1fr;
+  gap: 12px 10px;
   align-items: center;
   animation: rise 0.7s ease both;
 }
 
 .top-nav {
+  grid-column: 1 / -1;
   display: flex;
-  gap: 8px;
-  align-self: start;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 button.nav {
   background: color-mix(in srgb, var(--sheet) 55%, transparent);
   border: 1px solid var(--line);
   color: var(--muted);
+  font-size: 0.875rem;
   font-weight: 600;
-  padding: 8px 14px;
+  padding: 6px 10px;
 }
 
 button.nav.active {
@@ -160,12 +162,11 @@ button.linkish {
 }
 
 .brand-mark {
-  width: 72px;
-  height: 72px;
-  border-radius: 22px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   background:
     linear-gradient(145deg, #147a57 0%, #0b4d38 55%, #c45c26 120%);
-  box-shadow: var(--shadow);
   position: relative;
   overflow: hidden;
 }
@@ -173,36 +174,24 @@ button.linkish {
 .brand-mark::after {
   content: "";
   position: absolute;
-  inset: 18px 16px 16px 18px;
-  border: 2px solid rgba(255, 255, 255, 0.7);
-  border-radius: 12px;
-  border-top-width: 8px;
+  inset: 8px 7px 7px 8px;
+  border: 1.5px solid rgba(255, 255, 255, 0.7);
+  border-radius: 5px;
+  border-top-width: 4px;
   transform: skewX(-8deg);
 }
 
 .brand {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.55rem;
+  font-size: 1.35rem;
+  font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--accent);
 }
 
-.brand-copy h1 {
-  margin: 4px 0 8px;
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: clamp(1.35rem, 2.4vw, 1.85rem);
-  line-height: 1.25;
-}
-
-.lede {
-  margin: 0;
-  color: var(--muted);
-  max-width: 42rem;
-}
-
 .composer,
+.panel,
 .queue {
   background: color-mix(in srgb, white 78%, var(--paper));
   border: 1px solid var(--line);
@@ -419,13 +408,18 @@ button:disabled {
   background: color-mix(in srgb, var(--accent) 85%, var(--ink));
 }
 
-.ghost {
+/* buttons without a class would otherwise get the browser's grey default */
+.ghost,
+button:not([class]),
+button[class=""] {
   background: transparent;
   border-color: var(--line);
   color: var(--ink);
 }
 
-.ghost:hover {
+.ghost:hover,
+button:not([class]):hover,
+button[class=""]:hover {
   background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
@@ -465,6 +459,7 @@ button:disabled {
   color: var(--danger);
 }
 
+.panel-head,
 .queue-head {
   display: flex;
   justify-content: space-between;
@@ -473,16 +468,38 @@ button:disabled {
   margin-bottom: 12px;
 }
 
+.panel h2,
 .queue-head h2 {
   margin: 0;
   font-family: var(--font-display);
   font-size: 1.25rem;
 }
 
+.panel-head p,
 .queue-head p,
 .empty p,
 .muted {
   color: var(--muted);
+}
+
+/* most panels space their children with gap already */
+.panel-head {
+  flex-wrap: wrap;
+  margin-bottom: 0;
+}
+
+.panel > h2,
+.page-download .panel-head {
+  margin-bottom: 12px;
+}
+
+.panel + .panel {
+  margin-top: 16px;
+}
+
+.panel-head > p {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .empty {
@@ -671,8 +688,7 @@ button:disabled {
   font-family: inherit;
 }
 
-.bili-parse .row.wrap.gap,
-.row.wrap.gap {
+.row {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
@@ -1140,16 +1156,7 @@ button.iwara-chip[aria-pressed="true"] {
   margin: 0;
 }
 
-.top-nav {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
 @media (max-width: 720px) {
-  .hero {
-    grid-template-columns: 1fr;
-  }
-
   .field.grow {
     grid-column: span 1;
   }
@@ -1166,6 +1173,12 @@ button.iwara-chip[aria-pressed="true"] {
 
   .badge {
     justify-self: start;
+    align-self: start;
+  }
+
+  /* the row is a column here, so its flex-basis would become a height */
+  .job-title {
+    flex-basis: auto;
   }
 
   .file-meta {
@@ -1288,10 +1301,6 @@ html[data-theme="dark"] body {
   color: var(--ink);
 }
 
-.shell-hero h1 {
-  font-size: clamp(1.35rem, 2.4vw, 1.75rem);
-}
-
 .settings-toc {
   display: flex;
   flex-wrap: wrap;
@@ -1386,6 +1395,7 @@ button.chip.active {
 
 .page-shell,
 .composer,
+.panel,
 .queue,
 .settings {
   animation: rise 0.45s ease both;
@@ -1396,10 +1406,15 @@ html[data-theme="dark"] button.nav:not(.active) {
 }
 
 html[data-theme="dark"] .composer,
+html[data-theme="dark"] .panel,
 html[data-theme="dark"] .queue,
 html[data-theme="dark"] .settings,
 html[data-theme="dark"] .banner {
   background: color-mix(in srgb, var(--paper) 88%, black);
+}
+
+.page-download .filters {
+  margin-bottom: 12px;
 }
 
 .page-download .filters .field.compact {

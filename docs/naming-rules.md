@@ -122,6 +122,8 @@ udl config show --json
 - `hosts`／`source_hosts`／`source_page`／`url_patterns`／`filename`（download_classify 式；同規則內多組為 **OR**）
 - `match_target`：`source`／`download`／`either`（網站規則用）
 
+沒有任何條件的規則不會命中；要套用到所有檔案，請用 `"filename": ["*"]`。
+
 ### 動作（`action`）
 
 | type | 說明 |
@@ -171,7 +173,7 @@ udl config show --json
 }
 ```
 
-download_classify 匯出／匯入 JSON 僅含 `rules`／`site_rules`／`extension_rules`（自訂規則用 `matchers` + `target_folder`）。
+download_classify 匯出／匯入 JSON 僅含 `rules`／`site_rules`／`extension_rules`（自訂規則用 `matchers` + `target_folder`）。自訂規則另附 `match`／`action`，保留該格式無法表達的條件與動作；兩者不一致時以 `matchers`／`target_folder` 為準。
 
 ### CLI
 

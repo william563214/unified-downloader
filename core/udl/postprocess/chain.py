@@ -9,6 +9,7 @@ then move / exec. ZIP extract and classification hooks stay integrated.
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -576,7 +577,7 @@ def _run_move_step(
             output_dir=output_dir,
             source_url=source_url,
         )
-        if target is None or target.resolve() == state.path.resolve():
+        if target is None or _already_at(state.path, target):
             continue
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -632,6 +633,15 @@ def _run_move_step(
                 )
 
 
+def _already_at(path: Path, target: Path) -> bool:
+    """true when path is target, or the numbered name it got to avoid a clash."""
+    return (
+        path.parent.resolve() == target.parent.resolve()
+        and path.suffix == target.suffix
+        and re.fullmatch(re.escape(target.stem) + r"( \(\d+\))?", path.stem) is not None
+    )
+
+
 def _resolve_move_target(
     state: chain_file_state,
     opts: chain_options,
@@ -650,20 +660,24 @@ def _resolve_move_target(
         source_url=url,
         download_url=url,
     )
-    template = (opts.move_template or "").strip() or (decision.template or "")
+    move_template = (opts.move_template or "").strip()
+    template = move_template or (decision.template or "")
     folder = decision.folder
     if not template and not folder:
         return None
+    # the rule's own template already named this file; start again from the original
+    from_original = bool(template) and not move_template
     rendered = resolve_output_path(
         output_dir,
-        original_name=state.path.name,
+        original_name=state.extracted.name if from_original else state.path.name,
         relative_dir="",
         metadata=state.metadata,
         template=template or None,
         folder_override=folder,
         size=state.path.stat().st_size if state.path.is_file() else None,
         media_type=media_type,
-        on_conflict=opts.name_conflict,
+        # the caller handles conflicts: here the file would clash with itself
+        on_conflict="overwrite",
         na_placeholder=opts.outtmpl_na_placeholder,
     )
     return rendered.absolute
@@ -824,11 +838,11 @@ def classify_and_move_paths(
             folder_override=folder,
             size=path.stat().st_size,
             media_type=media_type,
-            on_conflict=name_conflict,
+            on_conflict="overwrite",  # conflicts are handled below
             na_placeholder=na_placeholder,
         )
         target = rendered.absolute
-        if target.resolve() == path.resolve():
+        if _already_at(path, target):
             continue
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
