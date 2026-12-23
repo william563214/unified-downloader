@@ -23,6 +23,15 @@ priority_site_default = 10
 priority_custom_default = 50
 priority_extension_base = 900
 
+# our match field → download_classify matcher
+_matcher_keys = {
+    "hosts": "site",
+    "source_hosts": "source_site",
+    "source_page": "source_page",
+    "filename": "filename",
+    "extensions": "extension",
+}
+
 
 @dataclass
 class rule_match:
@@ -170,18 +179,15 @@ class classify_rule:
         rid = str(data.get("id") or uuid.uuid4())
         # download_classify ClassificationRule uses matchers + target_folder
         match_raw = data.get("match")
-        if not isinstance(match_raw, dict):
-            matchers = data.get("matchers")
-            if isinstance(matchers, dict):
-                match_raw = dict(matchers)
-                # map download_classify matcher keys
-                if "site" in matchers and "hosts" not in match_raw:
-                    match_raw["hosts"] = matchers.get("site")
-                if "source_site" in matchers:
-                    match_raw["source_hosts"] = matchers.get("source_site")
-                if "extension" in matchers:
-                    match_raw["extensions"] = matchers.get("extension")
-            elif "host" in data and not any(
+        matchers = data.get("matchers")
+        if isinstance(matchers, dict):
+            # matchers win: download_classify edits those and leaves our match as it was
+            match_raw = {
+                **(match_raw if isinstance(match_raw, dict) else {}),
+                **{ours: matchers.get(theirs) for ours, theirs in _matcher_keys.items()},
+            }
+        elif not isinstance(match_raw, dict):
+            if "host" in data and not any(
                 k in data for k in ("site", "sites", "author", "title_regex")
             ):
                 # SiteClassificationRule-shaped object
@@ -200,6 +206,8 @@ class classify_rule:
             folder = data.get("target_folder") or data.get("folder")
             if folder:
                 action_raw = {"type": "folder", "folder": folder}
+        elif isinstance(matchers, dict) and action_raw.get("folder"):
+            action_raw = {**action_raw, "folder": data.get("target_folder")}
         priority = _int_or_none(data.get("priority"))
         kind = str(data.get("kind") or "custom").lower()
         if kind not in {"custom", "site", "extension"}:
@@ -235,19 +243,15 @@ class classify_rule:
         }
 
     def to_download_classify_dict(self) -> dict[str, Any]:
-        """serialize one rule in download_classify ClassificationRule shape."""
-        matchers: dict[str, Any] = {}
-        m = self.match
-        if m.hosts:
-            matchers["site"] = list(m.hosts)
-        if m.source_hosts:
-            matchers["source_site"] = list(m.source_hosts)
-        if m.source_page:
-            matchers["source_page"] = list(m.source_page)
-        if m.filename:
-            matchers["filename"] = list(m.filename)
-        if m.extensions:
-            matchers["extension"] = list(m.extensions)
+        """serialize one rule in download_classify ClassificationRule shape.
+
+        match / action are extra: they carry what that shape cannot express.
+        """
+        matchers = {
+            theirs: list(getattr(self.match, ours))
+            for ours, theirs in _matcher_keys.items()
+            if getattr(self.match, ours)
+        }
         return {
             "id": self.id,
             "name": self.name,
@@ -255,6 +259,8 @@ class classify_rule:
             "priority": self.priority,
             "enabled": self.enabled,
             "matchers": matchers,
+            "match": self.match.to_dict(),
+            "action": self.action.to_dict(),
         }
 
 
@@ -648,6 +654,9 @@ def rule_matches(
     if not rule.enabled:
         return False
     m = rule.match
+    if not m.to_dict().keys() - {"match_target"}:
+        # a rule left blank in the editor must not claim every download
+        return False
     sites = list(m.sites)
     if m.site:
         sites.append(m.site)

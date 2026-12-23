@@ -532,7 +532,7 @@ export type NamingPreview = {
   metadata: Record<string, unknown>;
 };
 
-export { extractUrl, extractUrls, detectSite } from "./urls";
+export { extractUrl, extractUrls, detectSite } from "./urls.ts";
 
 export function history_cover_path(entry: HistoryEntry): string | null {
   if (entry.cover_path) return entry.cover_path;
@@ -644,6 +644,9 @@ export type DownloadClassifyExport = {
     priority: number;
     enabled: boolean;
     matchers: Record<string, string[]>;
+    /** ours: what download_classify cannot express; it keeps unknown fields */
+    match?: RuleMatch;
+    action?: RuleAction;
   }>;
   site_rules: SiteClassifyRule[];
   extension_rules: ExtensionClassifyRule[];
@@ -670,6 +673,8 @@ export function exportDownloadClassifyJson(settings: AppSettings): string {
       priority: rule.priority ?? 50,
       enabled: rule.enabled !== false,
       matchers,
+      match: rule.match,
+      action: rule.action,
     };
   });
   const payload: DownloadClassifyExport = {
@@ -721,17 +726,19 @@ export function importDownloadClassifyJson(
         enabled: r.enabled !== false,
         priority: r.priority ?? 50,
         kind: "custom" as const,
+        // matchers win: download_classify edits those and leaves our match as it was
         match: {
+          ...r.match,
           hosts: matchers.site,
           source_hosts: matchers.source_site,
           source_page: matchers.source_page,
           filename: matchers.filename,
           extensions: matchers.extension,
         },
-        action: {
-          type: "folder" as const,
-          folder: r.target_folder || "",
-        },
+        action:
+          r.action && !r.action.folder
+            ? r.action
+            : { type: "folder" as const, ...r.action, folder: r.target_folder || "" },
       };
     });
   } else if (Array.isArray(parsed.classificationRules)) {
