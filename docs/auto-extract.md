@@ -2,7 +2,7 @@
 
 預設**關閉**。下載完成且校驗／掃毒 hook（若有設定）通過後，可將 ZIP 解壓到同目錄旁資料夾。
 
-僅使用 Python 標準庫 `zipfile`（不新增依賴）。加密成員僅支援 stdlib 能解的 ZipCrypto／（若環境支援）AES；不破解、不做字典攻擊。
+僅使用 Python 標準庫 `zipfile`（不新增依賴）。加密成員僅支援傳統 ZipCrypto，AES 加密會回報不支援；不破解、不做字典攻擊。
 
 ## 偵測
 
@@ -65,6 +65,8 @@ udl repair fix retry-extract --issues '[…]' --extract-password '…' \
 | Symlink | 拒絕 Unix symlink 成員 |
 | Zip bomb | 未壓縮總大小與壓縮比上限（可設定） |
 | 加密 ZIP | 依有序密碼表嘗試；上限＝清單長度；失敗 `needs_password` |
+| 既有檔案 | `same_folder` 遇到同名檔案改存為 `名稱 (1)`，不覆寫 |
+| 損毀成員 | 不留下寫到一半的檔案，也不刪除原 ZIP |
 
 歷史／事件僅可記 `extracted with password N of M`（或同等訊息），**永不**記錄明文密碼。
 
