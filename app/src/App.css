@@ -203,6 +203,7 @@ button.linkish {
 }
 
 .composer,
+.panel,
 .queue {
   background: color-mix(in srgb, white 78%, var(--paper));
   border: 1px solid var(--line);
@@ -465,6 +466,7 @@ button:disabled {
   color: var(--danger);
 }
 
+.panel-head,
 .queue-head {
   display: flex;
   justify-content: space-between;
@@ -473,16 +475,38 @@ button:disabled {
   margin-bottom: 12px;
 }
 
+.panel h2,
 .queue-head h2 {
   margin: 0;
   font-family: var(--font-display);
   font-size: 1.25rem;
 }
 
+.panel-head p,
 .queue-head p,
 .empty p,
 .muted {
   color: var(--muted);
+}
+
+/* most panels space their children with gap already */
+.panel-head {
+  flex-wrap: wrap;
+  margin-bottom: 0;
+}
+
+.panel > h2,
+.page-download .panel-head {
+  margin-bottom: 12px;
+}
+
+.panel + .panel {
+  margin-top: 16px;
+}
+
+.panel-head > p {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .empty {
@@ -1386,6 +1410,7 @@ button.chip.active {
 
 .page-shell,
 .composer,
+.panel,
 .queue,
 .settings {
   animation: rise 0.45s ease both;
@@ -1396,6 +1421,7 @@ html[data-theme="dark"] button.nav:not(.active) {
 }
 
 html[data-theme="dark"] .composer,
+html[data-theme="dark"] .panel,
 html[data-theme="dark"] .queue,
 html[data-theme="dark"] .settings,
 html[data-theme="dark"] .banner {
