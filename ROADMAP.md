@@ -5,8 +5,8 @@
 先驗證與發布，再加新功能。目前 v0.4.0 與 v0.7.0 的 Release 都仍是草稿，`main` 已含 v0.8–v0.10 的功能，但版號仍為 0.7.0。
 
 1. [ ] 暫停新增站點，直到下列項目完成
-2. [ ] 核心自動化測試：下載續傳、去重、命名規則、ZIP 解壓安全（目前 CI 只有 lint、前端建置與 CLI 冒煙檢查）
-3. [ ] 更新手動測試清單 [#15](https://github.com/william563214/unified-downloader/issues/15) 與 [`docs/TESTING.md`](docs/TESTING.md)，補上排程、MCP、yt-dlp、快捷鍵、片段下載、Filester，並實測
+2. [x] 核心自動化測試：下載續傳、去重、命名規則、ZIP 解壓安全
+3. [ ] 更新手動測試清單 [#15](https://github.com/william563214/unified-downloader/issues/15) 與 [`docs/TESTING.md`](docs/TESTING.md)，補上排程、MCP、yt-dlp、快捷鍵、片段下載、Filester，並實測（清單已補齊；macOS 已實測一般直連、Iwara、佇列續傳與 ZIP 解壓，其餘待測）
 4. [ ] 統一版號並正式發布 v0.10.0
 5. [ ] 瀏覽器擴充功能（見「規劃中」）
 
@@ -21,7 +21,7 @@
 - [x] Iwara / Bilibili registry 槽位＋介面文件
 - [x] Tauri v2 + React/TS GUI（sidecar、貼網址、進度、取消、開資料夾）
 - [x] PyInstaller sidecar＋GitHub Actions（macOS arm64、Windows x64，未簽章）
-- [ ] 自動化測試（原刻意延後；已改列「建議下一步」）
+- [x] 自動化測試（原刻意延後；CI 執行核心與前端測試）
 
 ## v0.2 — Iwara
 

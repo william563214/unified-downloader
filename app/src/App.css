@@ -1328,6 +1328,10 @@ html[data-theme="dark"] body {
   gap: 8px;
 }
 
+.url-row-multi .badge {
+  align-self: start;
+}
+
 .url-row-multi textarea {
   width: 100%;
   min-height: 72px;

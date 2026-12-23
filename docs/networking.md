@@ -16,7 +16,7 @@ v0.10 起 `udl.network` 採 yt-dlp 風格的 **RequestHandler** 抽象（Unlicen
 | 代理密碼 | OS keychain | 經 `udl.secrets`（`keyring`）存放，不寫入 settings.json |
 | User-Agent | 內建 Chrome UA | 共用引擎與各 extractor session |
 | RequestHandler | `auto` | `auto`／`requests`／`urllib`／`curl_cffi` |
-| curl_cffi 指紋模擬 | **關閉** | 選用；需安裝 `curl_cffi`；政策同 Cloudflare 繞過 |
+| curl_cffi 指紋模擬 | **關閉** | 選用；需安裝 `curl_cffi`，安裝版未內附；政策同 Cloudflare 繞過 |
 | aria2 RPC | 關閉 | 啟用後檔案下載交給 aria2；連不上則回退內建引擎 |
 | 多連線分段 | 開啟 | IDM 風格動態分段；無 Range 時單連線 |
 | 起始連線數 | 8 | AIMD 起點；上限 32 |

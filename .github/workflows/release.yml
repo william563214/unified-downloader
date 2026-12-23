@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: unified-downloader-macos-arm64
             sidecar: udl-aarch64-apple-darwin
@@ -67,6 +67,12 @@ jobs:
             exit 1
           fi
 
+      - name: Check bundled tools run
+        shell: bash
+        run: |
+          app/src-tauri/binaries/${{ matrix.sidecar }} --version
+          app/src-tauri/binaries/gallery-dl-${{ matrix.target }}* --version
+
       - name: Install frontend deps
         working-directory: app
         shell: bash
@@ -109,6 +115,8 @@ jobs:
           cp "$dmg" "dist-out/${{ matrix.artifact }}.dmg"
           appdir=$(find app/src-tauri/target/${{ matrix.target }}/release/bundle/macos -name '*.app' -type d 2>/dev/null | head -1 || true)
           if [[ -n "${appdir}" ]]; then
+            # a broken signature makes Gatekeeper call the download "damaged"
+            codesign --verify --strict --deep "$appdir"
             ditto -c -k --sequesterRsrc --keepParent "$appdir" "dist-out/${{ matrix.artifact }}.app.zip"
           fi
           cp "app/src-tauri/binaries/${{ matrix.sidecar }}" "dist-out/${{ matrix.sidecar }}"

@@ -366,7 +366,7 @@ export function QueueDashboard({
                   狀態：{statusLabel(job.status)}
                   {job.ok != null ? ` · 成功 ${job.ok}` : ""}
                   {job.failed != null ? ` · 失敗 ${job.failed}` : ""}
-                  {job.message ? ` · ${job.message}` : ""}
+                  {job.message && job.status !== "error" ? ` · ${job.message}` : ""}
                 </p>
                 {job.status === "error" && (
                   <div className="job-error-box">

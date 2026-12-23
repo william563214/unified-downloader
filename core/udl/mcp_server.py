@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from udl import __version__
 from udl.paths import app_data_dir, default_db_path
 from udl.router import registry, resolve
 from udl.session import open_store
@@ -440,6 +441,7 @@ def build_server(*, db_path: str | Path | None = None):
 
     server = MCPServer(
         name="unified-downloader",
+        version=__version__,
         instructions=(
             "Control the unified-downloader queue and history. "
             "stdio only. Cannot enable Cloudflare bypass or change login/secrets. "

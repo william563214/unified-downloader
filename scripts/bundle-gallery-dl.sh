@@ -52,8 +52,10 @@ fi
 
 cd "$tmpdir"
 uv venv .venv
+venv_bin=.venv/bin
+[[ -d .venv/Scripts ]] && venv_bin=.venv/Scripts # Windows
 # shellcheck disable=SC1091
-source .venv/bin/activate
+source "$venv_bin/activate"
 uv pip install "gallery-dl==${gdl_version}" pyinstaller
 
 entry="$(python -c 'import gallery_dl, os; print(os.path.join(os.path.dirname(gallery_dl.__file__), "__main__.py"))')"

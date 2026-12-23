@@ -1500,7 +1500,7 @@ requires-dist = [
     { name = "curl-cffi", marker = "extra == 'curl-cffi'", specifier = ">=0.10.0,<0.17" },
     { name = "curl-cffi", marker = "extra == 'network'", specifier = ">=0.10.0,<0.17" },
     { name = "keyring", specifier = ">=25.0.0" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0.0" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "pycryptodome", specifier = ">=3.20.0" },
     { name = "pyinstaller", marker = "extra == 'dev'", specifier = ">=6.0.0" },
