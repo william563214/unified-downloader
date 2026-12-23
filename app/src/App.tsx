@@ -184,6 +184,36 @@ type McpClientConfig = {
   note?: string;
 };
 
+/** comma-separated list; keeps the raw text so a trailing comma can be typed */
+function ListInput({
+  value,
+  onChange,
+  ...rest
+}: {
+  value: string[];
+  onChange: (values: string[]) => void;
+  placeholder?: string;
+  spellCheck?: boolean;
+}) {
+  const [text, setText] = useState(value.join(", "));
+  const [editing, setEditing] = useState(false);
+  return (
+    <input
+      {...rest}
+      value={editing ? text : value.join(", ")}
+      onFocus={() => {
+        setText(value.join(", "));
+        setEditing(true);
+      }}
+      onBlur={() => setEditing(false)}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(e.target.value.split(",").map((v) => v.trim()).filter(Boolean));
+      }}
+    />
+  );
+}
+
 function McpClientConfigPanel({ enabled }: { enabled: boolean }) {
   const [snippet, setSnippet] = useState("");
   const [note, setNote] = useState("");
@@ -3838,7 +3868,7 @@ export default function App() {
             <h4>自訂規則</h4>
             <p className="hint">
               可同時設副檔名、來源 URL、站點 id、作者等；同一規則內 download_classify
-              式 matchers（網域／副檔名／檔名）為 OR
+              式 matchers（網域／副檔名／檔名）為 OR。沒有填任何條件的規則不會套用。
             </p>
             {(settingsDraft.classificationRules || []).map((rule, index) => (
               <div key={rule.id} className="rule-editor">
@@ -3893,46 +3923,29 @@ export default function App() {
                 <div className="settings-grid">
                   <label className="field compact">
                     <span>來源／下載網域</span>
-                    <input
-                      value={(rule.match?.hosts || []).join(",")}
-                      onChange={(e) =>
-                        updateRuleMatch(index, {
-                          hosts: e.target.value
-                            .split(",")
-                            .map((v) => v.trim())
-                            .filter(Boolean),
-                        })
-                      }
+                    <ListInput
+                      value={rule.match?.hosts || []}
+                      onChange={(values) => updateRuleMatch(index, { hosts: values })}
                       placeholder="iwara.tv, gofile.io"
                       spellCheck={false}
                     />
                   </label>
                   <label className="field compact">
                     <span>來源頁 URL 樣式</span>
-                    <input
-                      value={(rule.match?.source_page || []).join(",")}
-                      onChange={(e) =>
-                        updateRuleMatch(index, {
-                          source_page: e.target.value
-                            .split(",")
-                            .map((v) => v.trim())
-                            .filter(Boolean),
-                        })
-                      }
+                    <ListInput
+                      value={rule.match?.source_page || []}
+                      onChange={(values) => updateRuleMatch(index, { source_page: values })}
                       placeholder="*iwara.tv/video/*"
                       spellCheck={false}
                     />
                   </label>
                   <label className="field compact">
                     <span>副檔名</span>
-                    <input
-                      value={(rule.match?.extensions || []).join(",")}
-                      onChange={(e) =>
+                    <ListInput
+                      value={rule.match?.extensions || []}
+                      onChange={(values) =>
                         updateRuleMatch(index, {
-                          extensions: e.target.value
-                            .split(",")
-                            .map((v) => v.trim().replace(/^\./, "").toLowerCase())
-                            .filter(Boolean),
+                          extensions: values.map((v) => v.replace(/^\./, "").toLowerCase()),
                         })
                       }
                       placeholder="mp4, mkv, zip"
