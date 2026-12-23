@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "geetest",
+  "description": "GeeTest window runs third-party scripts, so it may only report its result",
+  "windows": [
+    "geetest"
+  ],
+  "permissions": [
+    "core:event:allow-emit"
+  ]
+}
