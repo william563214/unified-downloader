@@ -2006,15 +2006,9 @@ export default function App() {
           <p>放開以加入連結</p>
         </div>
       )}
-      <header className="hero shell-hero">
+      <header className="hero">
         <div className="brand-mark" aria-hidden />
-        <div className="brand-copy">
-          <p className="brand">整合下載器</p>
-          <h1>統一佇列，跨站下載</h1>
-          <p className="lede">
-            貼上或多筆拖放網址；進度、暫停與修復集中管理。
-          </p>
-        </div>
+        <h1 className="brand">整合下載器</h1>
         <nav className="top-nav" aria-label="主要導覽">
           <button
             type="button"
@@ -2063,14 +2057,14 @@ export default function App() {
             className={page === "iwara-home" ? "nav active" : "nav"}
             onClick={() => setPage("iwara-home")}
           >
-            首頁
+            Iwara 首頁
           </button>
           <button
             type="button"
             className={page === "iwara-subs" ? "nav active" : "nav"}
             onClick={() => setPage("iwara-subs")}
           >
-            訂閱
+            Iwara 訂閱
           </button>
           <button
             type="button"
