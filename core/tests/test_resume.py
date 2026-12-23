@@ -245,6 +245,8 @@ def zip_server():
 
 @pytest.mark.parametrize("stop_by", ["pause", "app quit", "bad checksum"])
 def test_stopped_post_processing_runs_after_resume(tmp_path, zip_server, stop_by):
+    if stop_by == "app quit" and sys.platform == "win32":
+        pytest.skip("POSIX signals")
     url, gets = zip_server
     bad_checksum = stop_by == "bad checksum"
     env = {

@@ -26,7 +26,7 @@ udl get URL -o DIR --no-checksum-auto   # 關閉自動 metadata／sidecar
 
 | preset | 指令 |
 |--------|------|
-| `defender` | `MpCmdRun.exe -Scan -ScanType 3 -File {path}` |
+| `defender` | `"%ProgramFiles%/Windows Defender/MpCmdRun.exe" -Scan -ScanType 3 -File {path}` |
 | `clamav` | `clamscan {path}` |
 
 ```bash

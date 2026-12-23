@@ -95,7 +95,9 @@ def _convert_to_jpg(src: Path, dest: Path, *, ffmpeg: str | Path | None = None) 
         str(dest),
     ]
     try:
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd, check=False, capture_output=True, encoding="utf-8", errors="replace"
+        )
     except OSError as exc:
         raise cover_error(f"failed to convert cover with FFmpeg: {exc}") from exc
     if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
@@ -242,7 +244,9 @@ def embed_cover(
         )
 
     try:
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd, check=False, capture_output=True, encoding="utf-8", errors="replace"
+        )
     except OSError as exc:
         raise cover_error(f"failed to run FFmpeg for cover embed: {exc}") from exc
 

@@ -142,7 +142,8 @@ def merge_dash(
             cmd,
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except OSError as exc:
         raise merge_error(f"failed to run FFmpeg: {exc}") from exc
@@ -198,7 +199,8 @@ def remux_audio(
             cmd,
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except OSError as exc:
         raise merge_error(f"failed to run FFmpeg: {exc}") from exc
