@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import signal
+import sqlite3
 import sys
 import uuid
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 
 from udl import __version__
@@ -48,7 +49,15 @@ from udl.session import (
 )
 from udl.store.duplicates import duplicate_mode
 from udl.store.history import delete_history, get_history, list_history
-from udl.store.queue import delete_queue_job, list_queue, load_queue_job, update_queue_status
+from udl.store.queue import (
+    add_queue_jobs,
+    claim_queue_job,
+    delete_queue_job,
+    list_queue,
+    load_queue_job,
+    requested_stop,
+    update_queue_status,
+)
 
 
 def _add_gallerydl_args(parser: argparse.ArgumentParser, *, download: bool = False) -> None:
@@ -948,13 +957,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_q_delete.add_argument("--json", action="store_true")
 
     p_q_status = queue_sub.add_parser("set-status", help="update queue job status")
-    p_q_status.add_argument("id")
+    p_q_status.add_argument("status_id", metavar="id", help="job id, or comma-separated ids")
     p_q_status.add_argument(
         "status",
         choices=("queued", "running", "paused", "done", "error", "cancelled", "skipped"),
     )
     p_q_status.add_argument("--message", default=None)
     p_q_status.add_argument("--json", action="store_true")
+
+    p_q_add = queue_sub.add_parser(
+        "add",
+        help="persist queued jobs read as one JSON line (list of jobs) from stdin",
+    )
+    p_q_add.add_argument("--json", action="store_true")
 
     p_q_list.add_argument(
         "--queue",
@@ -1506,7 +1521,84 @@ def _bilibili_from_args(args: argparse.Namespace):
     return bilibili_extractor(options=opts, ffmpeg=args.ffmpeg)
 
 
+def _watch_stop_request(
+    job_id: str,
+    cancel: Event,
+    finished: Event,
+    db_path: str | Path | None,
+) -> None:
+    """set cancel when the GUI / MCP marks this job paused or cancelled."""
+    conn = open_store(db_path)
+    try:
+        while not finished.wait(0.5):
+            try:
+                stop = requested_stop(conn, job_id)
+            except sqlite3.OperationalError:
+                continue  # busy; try again on the next tick
+            if stop:
+                cancel.set()
+                return
+    finally:
+        conn.close()
+
+
 def cmd_get(args: argparse.Namespace) -> int:
+    """run one download and keep its queue row in step with the outcome."""
+    args.job_id = args.job_id or str(uuid.uuid4())
+    cancel = Event()
+    interrupted = Event()
+
+    def _on_sigint(_signum: int, _frame: object) -> None:
+        cancel.set()
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        # sent when the app quits: stop, but resume on the next start
+        interrupted.set()
+        cancel.set()
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+    if args.no_history:
+        return _run_get(args, cancel, interrupted)
+
+    conn = open_store(args.db)
+    finished = Event()
+    code = 1
+    try:
+        stop = claim_queue_job(
+            conn, args.job_id, url=args.url, output_dir=str(args.output)
+        )
+        if stop:
+            emitter(enabled=args.json).cancel(job=args.job_id, status=stop)
+            if not args.json:
+                print(f"job is {stop}; set it to queued first", file=sys.stderr)
+            code = 130
+            return code
+        Thread(
+            target=_watch_stop_request,
+            args=(args.job_id, cancel, finished, args.db),
+            daemon=True,
+        ).start()
+        code = _run_get(args, cancel, interrupted)
+        return code
+    finally:
+        finished.set()
+        flush_traffic_accounting()
+        set_traffic_recorder(None)
+        # early failures (resolve, bad options) never reach finalize_download
+        job = load_queue_job(conn, args.job_id)
+        if job is not None and job.status == "running":
+            if code != 130:
+                status = "error"
+            else:
+                status = "queued" if interrupted.is_set() else "cancelled"
+            update_queue_status(conn, args.job_id, status)
+        conn.close()
+
+
+def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int:
     try:
         _apply_network(args)
     except ValueError as exc:
@@ -1527,17 +1619,8 @@ def cmd_get(args: argparse.Namespace) -> int:
             print(msg, file=sys.stderr)
         return 2
 
-    cancel = Event()
-
-    def _on_sigint(_signum: int, _frame: object) -> None:
-        cancel.set()
-
-    signal.signal(signal.SIGINT, _on_sigint)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _on_sigint)
-
     emit = emitter(enabled=args.json)
-    job_id = args.job_id or str(uuid.uuid4())
+    job_id = args.job_id
     on_dup: duplicate_mode = args.on_duplicate
     conn = None if args.no_history else open_store(args.db)
     cfg = load_config(getattr(args, "config", None))
@@ -1563,13 +1646,22 @@ def cmd_get(args: argparse.Namespace) -> int:
             ext = get_extractor(args.url)
             _apply_site_options(ext, args)
         result = ext.resolve(args.url, password=args.password)
+        if cancel.is_set():
+            raise InterruptedError("cancelled")
     except Exception as exc:  # noqa: BLE001
+        if cancel.is_set():
+            stop = requested_stop(conn, job_id) if conn is not None else None
+            emit.cancel(job=job_id, status=stop or "cancelled")
+            if conn is not None:
+                conn.close()
+            return 130
         code = getattr(exc, "code", None) or "resolve_failed"
         if args.json:
             emit.error(job=job_id, message=str(exc), code=str(code))
         else:
             print(f"resolve failed: {exc}", file=sys.stderr)
         if conn is not None:
+            update_queue_status(conn, job_id, "error", error_message=str(exc))
             conn.close()
         return 1
 
@@ -1577,22 +1669,27 @@ def cmd_get(args: argparse.Namespace) -> int:
     already_all = False
     name_tpl = getattr(args, "name_template", None)
     if conn is not None:
-        skip_indexes, overrides, already_all = prepare_download(
-            conn,
-            job_id=job_id,
-            url=args.url,
-            output_dir=out,
-            result=result,
-            on_duplicate=on_dup,
-            emit=emit if args.json else None,
-            quality=args.quality,
-            part=args.part,
-            cloudflare_bypass=bool(args.cloudflare_bypass),
-            workers=args.workers,
-            ffmpeg=args.ffmpeg,
-            config=cfg,
-            name_template=name_tpl,
-        )
+        try:
+            skip_indexes, overrides, already_all = prepare_download(
+                conn,
+                job_id=job_id,
+                url=args.url,
+                output_dir=out,
+                result=result,
+                on_duplicate=on_dup,
+                emit=emit if args.json else None,
+                quality=args.quality,
+                part=args.part,
+                cloudflare_bypass=bool(args.cloudflare_bypass),
+                workers=args.workers,
+                ffmpeg=args.ffmpeg,
+                config=cfg,
+                name_template=name_tpl,
+            )
+        except InterruptedError:
+            emit.cancel(job=job_id, status=requested_stop(conn, job_id) or "cancelled")
+            conn.close()
+            return 130
     else:
         skip_indexes, overrides, _decisions = plan_file_destinations(
             result,
@@ -1622,6 +1719,27 @@ def cmd_get(args: argparse.Namespace) -> int:
     ok = 0
     failed = 0
     file_failures: dict[int, dict[str, Any]] = {}
+
+    def _finish_cancelled() -> int:
+        stop = "cancelled"
+        if conn is not None:
+            finalize_download(
+                conn,
+                job_id=job_id,
+                result=result,
+                output_dir=out,
+                ok=ok,
+                failed=failed,
+                cancelled=True,
+                interrupted=interrupted.is_set(),
+                skip_indexes=skip_indexes,
+                file_dest_overrides=overrides,
+            )
+            stop = requested_stop(conn, job_id) or stop
+            conn.close()
+        emit.cancel(job=job_id, status=stop)
+        return 130
+
     try:
         if already_all:
             ok = len(result.files)
@@ -1659,22 +1777,10 @@ def cmd_get(args: argparse.Namespace) -> int:
                 skip_indexes=skip_indexes or None,
             )
     except InterruptedError:
-        emit.cancel(job=job_id)
-        if conn is not None:
-            finalize_download(
-                conn,
-                job_id=job_id,
-                result=result,
-                output_dir=out,
-                ok=ok,
-                failed=failed,
-                cancelled=True,
-                skip_indexes=skip_indexes,
-                file_dest_overrides=overrides,
-            )
-            conn.close()
-        return 130
+        return _finish_cancelled()
     except Exception as exc:  # noqa: BLE001
+        if cancel.is_set():
+            return _finish_cancelled()
         code = getattr(exc, "code", None) or "download_failed"
         if args.json:
             emit.error(job=job_id, message=str(exc), code=str(code))
@@ -1762,6 +1868,9 @@ def cmd_get(args: argparse.Namespace) -> int:
             failed += len(file_failures)
             ok = max(0, ok - len(file_failures))
 
+    if cancel.is_set():
+        return _finish_cancelled()
+
     err_msg = None
     if file_failures:
         err_msg = (
@@ -1777,7 +1886,6 @@ def cmd_get(args: argparse.Namespace) -> int:
             output_dir=out,
             ok=ok,
             failed=failed,
-            cancelled=cancel.is_set(),
             error_message=err_msg,
             skip_indexes=skip_indexes,
             file_dest_overrides=overrides,
@@ -1800,8 +1908,6 @@ def cmd_get(args: argparse.Namespace) -> int:
     if not args.json:
         print(f"done: ok={ok} failed={failed}", file=sys.stderr)
 
-    if cancel.is_set():
-        return 130
     return 0 if failed == 0 else 1
 
 
@@ -2578,15 +2684,26 @@ def cmd_queue(args: argparse.Namespace) -> int:
             else:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
+        if args.queue_command == "add":
+            # stdin, not argv: large batches exceed the Windows command line limit
+            try:
+                rows = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
+                if not isinstance(rows, list):
+                    raise ValueError("expected a JSON list")
+                added = add_queue_jobs(conn, rows)
+            except (ValueError, AttributeError) as exc:
+                print(f"invalid queue jobs: {exc}", file=sys.stderr)
+                return 2
+            _print_json({"added": added}, args.json)
+            return 0
         if args.queue_command == "set-status":
-            update_queue_status(
-                conn,
-                args.id,
-                args.status,
-                error_message=args.message,
-            )
-            job = load_queue_job(conn, args.id)
-            payload = job.to_dict() if job else {"id": args.id, "status": args.status}
+            job_ids = [i.strip() for i in args.status_id.split(",") if i.strip()]
+            payloads: list[dict[str, Any]] = []
+            for job_id in job_ids:
+                update_queue_status(conn, job_id, args.status, error_message=args.message)
+                job = load_queue_job(conn, job_id)
+                payloads.append(job.to_dict() if job else {"id": job_id, "status": args.status})
+            payload = payloads[0] if len(payloads) == 1 else payloads
             if args.json:
                 print(json.dumps(payload, ensure_ascii=False))
             else:

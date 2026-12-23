@@ -491,6 +491,7 @@ export type QueueEntry = {
   cloudflare_bypass?: boolean;
   on_duplicate?: string;
   queue_name?: string | null;
+  options?: { request?: Record<string, unknown> };
 };
 
 export type RepairIssue = {

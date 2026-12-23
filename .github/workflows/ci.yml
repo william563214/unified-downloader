@@ -19,7 +19,8 @@ jobs:
           uv sync --extra dev --extra mcp
           uv run python ../scripts/make_lazy_extractors.py
           git diff --exit-code -- udl/extractors/lazy_extractors.py
-          uv run ruff check udl
+          uv run ruff check udl tests
+          uv run pytest -q
           uv run udl mcp --help >/dev/null
           uv run udl sites
           uv run udl gallerydl status --json >/dev/null || true
@@ -57,4 +58,5 @@ jobs:
         working-directory: app
         run: |
           npm ci
+          npm test
           npm run build

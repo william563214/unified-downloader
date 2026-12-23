@@ -18,7 +18,8 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newClientId } from "./jobTypes";
+import { type JobRow, type QueueFilter, newJobId } from "./jobTypes";
+import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
   type AppSettings,
@@ -324,11 +325,16 @@ export default function App() {
   );
   const startingRef = useRef(false);
   const resumedRef = useRef(false);
+  const restoredRef = useRef(false);
   const jobsRef = useRef<JobRow[]>([]);
   const settingsRef = useRef(settings);
   const notifiedRef = useRef<Set<string>>(new Set());
   const afterFiredRef = useRef<Set<string>>(new Set());
   const powerTimerRef = useRef<number | null>(null);
+  // when the user last changed a job; older DB snapshots must not undo it
+  const touchedRef = useRef<Map<string, number>>(new Map());
+  const unsavedJobsRef = useRef<JobRow[]>([]);
+  const savingJobsRef = useRef<Promise<void>>(Promise.resolve());
 
   const isBilibili = resolveInfo?.site === "bilibili" && resolveInfo.supported;
   const detectedUrls = useMemo(() => extractUrls(urlDraft || url), [urlDraft, url]);
@@ -629,6 +635,13 @@ export default function App() {
       setJobs((prev) =>
         prev.map((job) => {
           if (job.id !== job_id) return job;
+          // late output of a process that is already being stopped
+          if (
+            ev !== "cancel" &&
+            (job.status === "paused" || job.status === "cancelled")
+          ) {
+            return job;
+          }
           if (ev === "job") {
             return {
               ...job,
@@ -857,9 +870,14 @@ export default function App() {
             };
           }
           if (ev === "cancel") {
+            // per-file cancels carry no status; the final one does
+            if (!line.status) return job;
             return {
               ...job,
-              status: job.status === "paused" ? "paused" : "cancelled",
+              status:
+                job.status === "paused" || line.status === "paused"
+                  ? "paused"
+                  : "cancelled",
               files: job.files.map((f) =>
                 f.status === "done" || f.status === "error"
                   ? f
@@ -874,6 +892,22 @@ export default function App() {
 
     void listen<{ job_id: string; code: number | null }>("udl-exit", (event) => {
       const { job_id, code } = event.payload;
+      // 0 / 1 / 130 were recorded by the core; anything else died before that
+      if (
+        code !== 0 &&
+        code !== 1 &&
+        code !== 130 &&
+        jobsRef.current.some((j) => j.id === job_id && j.status === "running")
+      ) {
+        void invoke("queue_set_status", {
+          jobIds: [job_id],
+          status: "error",
+        })
+          .catch(() => {
+            /* the row stays as it is; the job already shows the error */
+          })
+          .finally(() => touchedRef.current.set(job_id, Date.now()));
+      }
       setJobs((prev) =>
         prev.map((job) => {
           if (job.id !== job_id) return job;
@@ -896,11 +930,22 @@ export default function App() {
   }, []);
 
   const refreshScheduler = useCallback(async () => {
+    const startedAt = Date.now();
     try {
       const status = await invoke<SchedulerStatus>("schedule_status", {
         speedLimit: settings.speedLimit || null,
       });
       setSchedulerStatus(status);
+      if (status.jobs && restoredRef.current) {
+        const rows = status.jobs;
+        setJobs((prev) =>
+          mergeQueueRows(
+            prev,
+            rows,
+            (id) => (touchedRef.current.get(id) ?? 0) >= startedAt,
+          ),
+        );
+      }
     } catch {
       /* schedule optional when sidecar missing */
     }
@@ -971,6 +1016,7 @@ export default function App() {
         schedulerStatus?.global_speed_limit ||
         settings.speedLimit ||
         null;
+      touchedRef.current.set(job.id, Date.now());
       // mark running before await so the scheduler cannot double-start
       setJobs((prev) =>
         prev.map((j) =>
@@ -980,7 +1026,7 @@ export default function App() {
         ),
       );
       try {
-        const jobId = await invoke<string>("start_download", {
+        await invoke<string>("start_download", {
           url: job.url,
           output: job.output,
           quality: job.quality,
@@ -989,7 +1035,7 @@ export default function App() {
           workers: settings.workers,
           ffmpeg: settings.ffmpegPath || null,
           onDuplicate: settings.onDuplicate || "skip",
-          jobId: job.id || null,
+          jobId: job.id,
           codec: job.codec ?? null,
           audioQuality: job.audioQuality ?? null,
           container: job.container ?? null,
@@ -1009,12 +1055,23 @@ export default function App() {
           extractPassword: job.extractPassword ?? null,
           audioOnly: job.audioOnly ?? false,
         });
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.clientId === job.clientId ? { ...j, id: jobId } : j,
-          ),
-        );
+        // stopped while the process was being spawned: stop it now
+        const current = jobsRef.current.find((j) => j.id === job.id);
+        if (current?.status === "paused" || current?.status === "cancelled") {
+          await invoke("stop_downloads", {
+            jobIds: [job.id],
+            status: current.status,
+          });
+        }
       } catch (e) {
+        void invoke("queue_set_status", {
+          jobIds: [job.id],
+          status: "error",
+        })
+          .catch(() => {
+            /* same failure as above; already shown on the job */
+          })
+          .finally(() => touchedRef.current.set(job.id, Date.now()));
         setJobs((prev) =>
           prev.map((j) =>
             j.clientId === job.clientId
@@ -1047,28 +1104,21 @@ export default function App() {
         });
         if (!Array.isArray(rows) || rows.length === 0) return;
         setJobs((prev) => {
-          const existing = new Set(prev.map((j) => j.id).filter(Boolean));
-          const restored: JobRow[] = rows
+          const existing = new Set(prev.map((j) => j.id));
+          const restored = rows
             .filter((r) => r.url && r.output_dir && !existing.has(r.id))
-            .map((r) => ({
-              id: r.id,
-              clientId: newClientId(),
-              url: r.url,
-              site: r.site || "unknown",
-              title: r.title || r.site || "恢復任務",
-              output: r.output_dir,
-              quality: r.quality || null,
-              part: r.part || null,
-              cloudflareBypass: r.cloudflare_bypass ?? null,
-              queueName: r.queue_name || "default",
-              files: [],
-              status: "queued" as const,
-              message: "應用重啟後自動恢復",
-            }));
+            .map((r) =>
+              queueRowToJob(
+                r,
+                r.status === "paused" ? "已暫停" : "應用重啟後自動恢復",
+              ),
+            );
           return restored.length ? [...restored, ...prev] : prev;
         });
       } catch {
         /* queue restore optional when sidecar missing */
+      } finally {
+        restoredRef.current = true;
       }
     })();
   }, []);
@@ -1190,7 +1240,7 @@ export default function App() {
   useEffect(() => {
     for (const job of jobs) {
       if (job.status !== "done" && job.status !== "error") continue;
-      const key = `${job.clientId}:${job.status}:${job.id || ""}`;
+      const key = `${job.id}:${job.status}`;
       if (notifiedRef.current.has(key)) continue;
       notifiedRef.current.add(key);
       if (!settings.notificationsEnabled) continue;
@@ -1315,9 +1365,10 @@ export default function App() {
       (targetUrl === url.trim() ? resolveInfo?.site : null) ??
       detected?.site ??
       "unknown";
+    const id = newJobId();
     const job: JobRow = {
-      id: "",
-      clientId: newClientId(),
+      id,
+      clientId: id,
       url: targetUrl,
       site,
       title:
@@ -1367,7 +1418,28 @@ export default function App() {
       files: [],
       status: "queued",
     };
+    touchedRef.current.set(id, Date.now());
     setJobs((prev) => [job, ...prev]);
+    // one write for everything queued in this tick
+    unsavedJobsRef.current.push(job);
+    if (unsavedJobsRef.current.length === 1) {
+      window.setTimeout(() => {
+        const previous = savingJobsRef.current;
+        savingJobsRef.current = Promise.all([previous, saveNewJobs()]).then(
+          () => undefined,
+        );
+      }, 0);
+    }
+  }
+
+  async function saveNewJobs() {
+    const batch = unsavedJobsRef.current;
+    unsavedJobsRef.current = [];
+    try {
+      await invoke("queue_add", { jobs: batch.map(jobToQueueRow) });
+    } catch (e) {
+      setError(`任務未能存檔，關閉程式後不會保留：${humanizeError(String(e))}`);
+    }
   }
 
   const enqueueOneRef = useRef(enqueueOne);
@@ -1547,51 +1619,73 @@ export default function App() {
     setPage("download");
   }
 
-  async function cancelJob(job: JobRow) {
-    try {
-      if (job.id) {
-        await invoke("cancel_download", { jobId: job.id });
-      }
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.clientId === job.clientId
-            ? { ...j, status: "cancelled" as const }
-            : j,
-        ),
-      );
-    } catch (e) {
-      setError(humanizeError(String(e)));
-    }
+  // Iwara pages write to the queue DB directly; pick the new rows up at once
+  function showSyncedQueue() {
+    setPage("download");
+    void refreshScheduler();
   }
 
-  async function pauseJob(job: JobRow) {
-    try {
-      if (job.id) {
-        await invoke("cancel_download", { jobId: job.id });
-      }
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.clientId === job.clientId
-            ? {
-                ...j,
-                status: "paused" as const,
-                message: "已暫停（可重試接續）",
-              }
-            : j,
-        ),
-      );
-    } catch (e) {
-      setError(humanizeError(String(e)));
-    }
-  }
-
-  function retryJob(job: JobRow) {
+  async function stopJobs(targets: JobRow[], status: "paused" | "cancelled") {
+    const ids = new Set(targets.filter((j) => !j.stopping).map((j) => j.id));
+    if (ids.size === 0) return;
+    const previous = new Map(targets.map((j) => [j.id, j.status]));
+    for (const id of ids) touchedRef.current.set(id, Date.now());
     setJobs((prev) =>
       prev.map((j) =>
-        j.clientId === job.clientId
+        ids.has(j.id)
           ? {
               ...j,
-              id: "",
+              status,
+              stopping: true,
+              message: status === "paused" ? "已暫停（可繼續）" : undefined,
+            }
+          : j,
+      ),
+    );
+    let failed = false;
+    try {
+      // the row must exist, or a late insert would bring the job back
+      await savingJobsRef.current;
+      await invoke("stop_downloads", { jobIds: [...ids], status });
+    } catch (e) {
+      failed = true;
+      setError(humanizeError(String(e)));
+    }
+    for (const id of ids) touchedRef.current.set(id, Date.now());
+    setJobs((prev) =>
+      prev.map((j) =>
+        ids.has(j.id)
+          ? {
+              ...j,
+              stopping: false,
+              // still running if it could not be stopped
+              status: failed ? (previous.get(j.id) ?? j.status) : j.status,
+            }
+          : j,
+      ),
+    );
+  }
+
+  async function retryJobs(targets: JobRow[]) {
+    const ids = new Set(targets.filter((j) => !j.stopping).map((j) => j.id));
+    if (ids.size === 0) return;
+    // the core refuses to start a job that is still paused / cancelled in the DB
+    try {
+      await invoke("queue_set_status", { jobIds: [...ids], status: "queued" });
+    } catch (e) {
+      setError(humanizeError(String(e)));
+      return;
+    }
+    for (const id of ids) {
+      touchedRef.current.set(id, Date.now());
+      notifiedRef.current.delete(`${id}:done`);
+      notifiedRef.current.delete(`${id}:error`);
+    }
+    setJobs((prev) =>
+      prev.map((j) =>
+        ids.has(j.id) && j.status !== "running"
+          ? {
+              ...j,
               status: "queued",
               files: [],
               message: undefined,
@@ -1601,10 +1695,6 @@ export default function App() {
           : j,
       ),
     );
-  }
-
-  function resumeJob(job: JobRow) {
-    retryJob(job);
   }
 
   async function openFolder(path: string) {
@@ -1915,6 +2005,7 @@ export default function App() {
       if (action === "retry-extract") {
         await refreshZipPasswords();
       }
+      if (action === "requeue") void refreshScheduler();
       await runRepairScan();
     } catch (e) {
       setError(humanizeError(String(e)));
@@ -2231,7 +2322,7 @@ export default function App() {
           <BrowsePage
             downloadDir={settings.downloadDir}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
-            onEnqueueStarted={() => setPage("download")}
+            onEnqueueStarted={showSyncedQueue}
           />
         </div>
       ) : page === "iwara-home" ? (
@@ -2239,7 +2330,7 @@ export default function App() {
           <HomePage
             downloadDir={settings.downloadDir}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
-            onEnqueueStarted={() => setPage("download")}
+            onEnqueueStarted={showSyncedQueue}
           />
         </div>
       ) : page === "iwara-subs" ? (
@@ -2247,7 +2338,7 @@ export default function App() {
           <SubscriptionsPage
             downloadDir={settings.downloadDir}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
-            onEnqueueStarted={() => setPage("download")}
+            onEnqueueStarted={showSyncedQueue}
           />
         </div>
       ) : page === "history" ? (
@@ -5497,42 +5588,42 @@ export default function App() {
               setSelectedJobs(new Set(ids));
             }}
             onClearSelection={() => setSelectedJobs(new Set())}
-            onPause={(job) => void pauseJob(job)}
-            onResume={resumeJob}
-            onCancel={(job) => void cancelJob(job)}
-            onRetry={retryJob}
+            onPause={(job) => void stopJobs([job], "paused")}
+            onResume={(job) => void retryJobs([job])}
+            onCancel={(job) => void stopJobs([job], "cancelled")}
+            onRetry={(job) => void retryJobs([job])}
             onReorder={reorderJob}
             onOpenFolder={(path) => void openFolder(path)}
             onOpenRepair={() => setPage("repair")}
-            onBulkPause={() => {
-              for (const job of jobs) {
-                if (selectedJobs.has(job.clientId) && job.status === "running") {
-                  void pauseJob(job);
-                }
-              }
-            }}
-            onBulkCancel={() => {
-              for (const job of jobs) {
-                if (
-                  selectedJobs.has(job.clientId) &&
-                  (job.status === "running" || job.status === "queued")
-                ) {
-                  void cancelJob(job);
-                }
-              }
-            }}
-            onBulkRetry={() => {
-              for (const job of jobs) {
-                if (
-                  selectedJobs.has(job.clientId) &&
-                  (job.status === "error" ||
-                    job.status === "cancelled" ||
-                    job.status === "paused")
-                ) {
-                  retryJob(job);
-                }
-              }
-            }}
+            onBulkPause={() =>
+              void stopJobs(
+                jobs.filter(
+                  (j) => selectedJobs.has(j.clientId) && j.status === "running",
+                ),
+                "paused",
+              )
+            }
+            onBulkCancel={() =>
+              void stopJobs(
+                jobs.filter(
+                  (j) =>
+                    selectedJobs.has(j.clientId) &&
+                    (j.status === "running" || j.status === "queued"),
+                ),
+                "cancelled",
+              )
+            }
+            onBulkRetry={() =>
+              void retryJobs(
+                jobs.filter(
+                  (j) =>
+                    selectedJobs.has(j.clientId) &&
+                    (j.status === "error" ||
+                      j.status === "cancelled" ||
+                      j.status === "paused"),
+                ),
+              )
+            }
             onBulkClearFinished={() => {
               setJobs((prev) => prev.filter((j) => j.status !== "done"));
               setSelectedJobs(new Set());

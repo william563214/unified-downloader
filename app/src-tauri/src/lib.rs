@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
@@ -807,7 +808,9 @@ fn spawn_udl(
     if use_sidecar_binary() {
         match shell.sidecar("udl") {
             Ok(cmd) => {
-                let mut cmd = cmd.args(args);
+                // the sidecar is a PyInstaller onefile: the real process is a
+                // child of the bootloader, so kill must reach the whole group
+                let mut cmd = cmd.args(args).set_process_group(true);
                 for (k, v) in &env_pairs {
                     cmd = cmd.env(k, v);
                 }
@@ -830,7 +833,10 @@ fn spawn_udl(
         "udl".into(),
     ];
     full_args.extend(args);
-    let mut cmd = shell.command("uv").args(full_args);
+    let mut cmd = shell
+        .command("uv")
+        .args(full_args)
+        .set_process_group(true);
     for (k, v) in &env_pairs {
         cmd = cmd.env(k, v);
     }
@@ -2369,13 +2375,147 @@ async fn start_download(
     Ok(job_id)
 }
 
+/// Time for a job to stop by itself; external tools get up to 5s inside the core.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+const EXIT_GRACE: Duration = Duration::from_secs(6);
+const STREAM_JOB_PREFIX: &str = "mega-stream-";
+
+fn job_is_running(app: &AppHandle, job_id: &str) -> bool {
+    app.state::<JobState>()
+        .children
+        .lock()
+        .map(|map| map.contains_key(job_id))
+        .unwrap_or(false)
+}
+
+/// Wait up to STOP_GRACE; true when every job has exited.
+async fn wait_for_jobs(app: &AppHandle, job_ids: &[String]) -> bool {
+    let deadline = Instant::now() + STOP_GRACE;
+    while job_ids.iter().any(|id| job_is_running(app, id)) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let _ = tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(100))
+        })
+        .await;
+    }
+    true
+}
+
+async fn set_queue_status(app: &AppHandle, job_ids: &[String], status: &str) -> Result<(), String> {
+    if job_ids.is_empty() {
+        return Ok(());
+    }
+    run_udl_json(
+        app,
+        vec![
+            "queue".into(),
+            "set-status".into(),
+            job_ids.join(","),
+            status.into(),
+            "--json".into(),
+        ],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Pause or cancel jobs: the core sees the queue status and stops itself, so
+/// partial files and external tools are cleaned up. Kill only what hangs.
 #[tauri::command]
-fn cancel_download(state: State<'_, JobState>, job_id: String) -> Result<(), String> {
-    let mut map = state.children.lock().map_err(|e| e.to_string())?;
-    if let Some(child) = map.remove(&job_id) {
-        child.kill().map_err(|e| format!("kill job: {e}"))?;
+async fn stop_downloads(
+    app: AppHandle,
+    job_ids: Vec<String>,
+    status: String,
+) -> Result<(), String> {
+    if status != "paused" && status != "cancelled" {
+        return Err(format!("invalid stop status: {status}"));
+    }
+    let requested = set_queue_status(&app, &job_ids, &status).await;
+    if requested.is_ok() {
+        wait_for_jobs(&app, &job_ids).await;
+    }
+    let mut killed = Vec::new();
+    for id in &job_ids {
+        let child = app
+            .state::<JobState>()
+            .children
+            .lock()
+            .map_err(|e| e.to_string())?
+            .remove(id);
+        if let Some(child) = child {
+            child.kill().map_err(|e| format!("kill job: {e}"))?;
+            killed.push(id.clone());
+        }
+    }
+    if requested.is_err() {
+        return requested;
+    }
+    // a killed job may have written "running" after our first update
+    set_queue_status(&app, &killed, &status).await
+}
+
+#[tauri::command]
+async fn queue_set_status(
+    app: AppHandle,
+    job_ids: Vec<String>,
+    status: String,
+) -> Result<(), String> {
+    // an old process that is still stopping would overwrite "queued"
+    if status == "queued" && !wait_for_jobs(&app, &job_ids).await {
+        return Err("任務仍在停止中，請稍後再試".into());
+    }
+    set_queue_status(&app, &job_ids, &status).await
+}
+
+#[tauri::command]
+async fn queue_add(app: AppHandle, jobs: Vec<serde_json::Value>) -> Result<(), String> {
+    let mut line = serde_json::to_vec(&jobs).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let (mut rx, mut child) =
+        spawn_udl(&app, vec!["queue".into(), "add".into(), "--json".into()])?;
+    child.write(&line).map_err(|e| format!("send queue jobs: {e}"))?;
+    let (_, stderr, code) = collect_stdout_json(&mut rx).await?;
+    if code != Some(0) {
+        return Err(format!("udl queue add exited {code:?}: {stderr}"));
     }
     Ok(())
+}
+
+/// On quit: SIGTERM lets the core stop external tools and requeue the job for
+/// the next start. Windows has no SIGTERM; its job object kills the whole tree.
+fn stop_children_on_exit(app: &AppHandle) {
+    let state = app.state::<JobState>();
+    #[cfg(unix)]
+    {
+        let groups: Vec<u32> = match state.children.lock() {
+            Ok(map) => map.values().map(|child| child.pid()).collect(),
+            Err(_) => return,
+        };
+        for pid in &groups {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", "--", &format!("-{pid}")])
+                .status();
+        }
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline {
+            let busy = state
+                .children
+                .lock()
+                .map(|map| map.keys().any(|id| !id.starts_with(STREAM_JOB_PREFIX)))
+                .unwrap_or(false);
+            if !busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if let Ok(mut map) = state.children.lock() {
+        for (_, child) in map.drain() {
+            let _ = child.kill();
+        }
+    };
 }
 
 #[tauri::command]
@@ -2556,7 +2696,7 @@ async fn queue_list(
     status: Option<String>,
     queue_name: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let mut args = vec!["queue".into(), "list".into(), "--json".into()];
+    let mut args = vec!["queue".into(), "list".into(), "--json".into(), "--limit".into(), "1000".into()];
     if unfinished.unwrap_or(false) {
         args.push("--unfinished".into());
     }
@@ -2587,6 +2727,7 @@ async fn schedule_status(
         "schedule".into(),
         "status".into(),
         "--json".into(),
+        "--jobs".into(),
     ];
     if let Some(v) = speed_limit.filter(|s| !s.trim().is_empty()) {
         args.push("--speed-limit".into());
@@ -3406,7 +3547,7 @@ async fn mega_stream(
     ];
     append_network_args(&mut args, &load_settings_file(&app), None);
     let (mut rx, child) = spawn_udl(&app, args)?;
-    let stream_job = format!("mega-stream-{}", Uuid::new_v4());
+    let stream_job = format!("{STREAM_JOB_PREFIX}{}", Uuid::new_v4());
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stdout(line_bytes) => {
@@ -3691,7 +3832,9 @@ pub fn run() {
             gallerydl_status,
             gallerydl_sites,
             start_download,
-            cancel_download,
+            stop_downloads,
+            queue_set_status,
+            queue_add,
             open_path,
             read_local_image,
             history_list,
@@ -3740,6 +3883,11 @@ pub fn run() {
             show_main_window,
             set_tray_tooltip
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                stop_children_on_exit(app);
+            }
+        });
 }
