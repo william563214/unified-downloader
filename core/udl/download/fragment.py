@@ -47,7 +47,7 @@ fragment_state_suffix = ".udl.frag.json"
 fragment_state_version = 1
 default_fragment_retries = 5
 default_concurrent_fragments = 1
-default_chunk_size = 1024 * 1024
+default_chunk_size = 64 * 1024
 min_progress_interval = 0.25
 
 

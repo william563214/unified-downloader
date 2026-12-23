@@ -41,7 +41,8 @@ from udl.network import (
 )
 
 # defaults (lowercase constants per project convention)
-default_chunk_size = 1024 * 1024
+# small enough that slow links still show progress and stop promptly
+default_chunk_size = 64 * 1024
 default_timeout = 30.0
 default_retries = 5
 default_workers = 3

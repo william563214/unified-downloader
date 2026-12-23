@@ -6,9 +6,11 @@ import functools
 import hashlib
 import json
 import os
+import re
 import threading
+import time
 import zipfile
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -112,3 +114,53 @@ def test_db_option_leaves_the_default_store_alone(site, get, private_store):
     _root, base = site
     assert get(f"{base}/clip.mp4")[0] == 0
     assert not private_store.exists()
+
+
+@pytest.mark.parametrize("connections", ["1", "4"])
+def test_slow_transfer_is_saved_as_it_arrives(get, tmp_path, connections):
+    data = os.urandom(8_000_000)
+    seen, go_on = threading.Event(), threading.Event()
+
+    class stalling_handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            match = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+            start, end = (int(match[1]), int(match[2])) if match else (0, len(data) - 1)
+            self.send_response(206 if match else 200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end + 1 - start))
+            if match:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(data[start : start + 200_000])
+                go_on.wait(20)
+                self.wfile.write(data[start + 200_000 : end + 1])
+
+    def watch():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not seen.is_set():
+            for part in (tmp_path / "out").glob("*.part"):
+                if part.read_bytes()[:65536] == data[:65536]:
+                    seen.set()
+            time.sleep(0.05)
+        go_on.set()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), stalling_handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        code, _events, files = get(
+            f"http://127.0.0.1:{srv.server_port}/a.bin", "--connections", connections
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert (code, files) == (0, ["a.bin"])
+    assert (tmp_path / "out/a.bin").read_bytes() == data
+    assert seen.is_set()

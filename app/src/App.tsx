@@ -941,16 +941,17 @@ export default function App() {
           if (ev === "cancel") {
             // per-file cancels carry no status; the final one does
             if (!line.status) return job;
+            const status =
+              job.status === "paused" || line.status === "paused"
+                ? "paused"
+                : "cancelled";
             return {
               ...job,
-              status:
-                job.status === "paused" || line.status === "paused"
-                  ? "paused"
-                  : "cancelled",
+              status,
               files: job.files.map((f) =>
                 f.status === "done" || f.status === "error"
                   ? f
-                  : { ...f, status: "cancelled" },
+                  : { ...f, status, bps: 0, connections: undefined },
               ),
             };
           }
@@ -1453,7 +1454,7 @@ export default function App() {
     const outputDir = picked || outputDirFor(settings, site);
     if (!outputDir) {
       setError("請先在設定中指定下載目錄");
-      return;
+      return false;
     }
     const id = newJobId();
     const job: JobRow = {
@@ -1520,6 +1521,7 @@ export default function App() {
         );
       }, 0);
     }
+    return true;
   }
 
   async function saveNewJobs() {
@@ -1594,9 +1596,10 @@ export default function App() {
   /** one at a time: some URLs need the resolver to pick their folder */
   async function enqueueMany(targets: string[], overrides?: Partial<JobRow>) {
     setAdding((p) => ({ ...p, total: p.total + targets.length }));
+    let allAdded = true;
     for (const target of targets) {
       try {
-        await enqueueOne(target, overrides);
+        allAdded = (await enqueueOne(target, overrides)) && allAdded;
       } finally {
         setAdding((p) =>
           p.done + 1 >= p.total
@@ -1605,6 +1608,7 @@ export default function App() {
         );
       }
     }
+    return allAdded;
   }
 
   async function enqueueDownload(overrides?: Partial<JobRow>) {
@@ -1620,7 +1624,12 @@ export default function App() {
     setError(null);
     setClipboardHint(null);
     setClipboardUrls([]);
-    await enqueueMany(targets, overrides);
+    const added = await enqueueMany(targets, overrides);
+    if (added && !overrides?.url) {
+      // keep anything typed while the batch was being added
+      setUrlDraft((current) => (current === urlDraft ? "" : current));
+      setUrl((current) => (current === url ? "" : current));
+    }
   }
 
   function reorderJob(clientId: string, direction: -1 | 1) {
@@ -5624,7 +5633,7 @@ export default function App() {
               <p className="hint">有設定專屬目錄的來源，會各自存到該目錄。</p>
             ) : null}
 
-            <label className="field compact">
+            <label className="field">
               <span>自動解壓 ZIP（本任務）</span>
               <select
                 value={autoExtractOverride}
@@ -5643,7 +5652,7 @@ export default function App() {
             {(autoExtractOverride === "on" ||
               (autoExtractOverride === "inherit" && settings.autoExtractZip)) && (
               <>
-                <label className="field compact">
+                <label className="field">
                   <span>ZIP 密碼嘗試</span>
                   <select
                     value={jobExtractPasswordMode}

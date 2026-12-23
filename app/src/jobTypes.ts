@@ -24,6 +24,7 @@ export type FileRow = {
     | "extracting"
     | "done"
     | "error"
+    | "paused"
     | "cancelled"
     | "skipped";
   message?: string;

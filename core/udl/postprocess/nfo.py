@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as et
 from pathlib import Path
 from xml.dom import minidom
@@ -47,8 +48,7 @@ def _rating_value(meta: item_metadata) -> str | None:
     try:
         return f"{float(raw):.1f}"
     except (TypeError, ValueError):
-        text = str(raw).strip()
-        return text or None
+        return None
 
 
 def build_nfo_xml(
@@ -72,7 +72,9 @@ def build_nfo_xml(
     _text(root, "title", title)
     _text(root, "plot", meta.description)
     _text(root, "outline", meta.description)
-    _text(root, "premiered", meta.upload_date)
+    date = re.match(r"(\d{4})-?(\d{2})-?(\d{2})(?!\d)", meta.upload_date or "")
+    if date:
+        _text(root, "premiered", "-".join(date.groups()))
     if meta.upload_date and len(meta.upload_date) >= 4 and meta.upload_date[:4].isdigit():
         _text(root, "year", meta.upload_date[:4])
 
@@ -87,6 +89,9 @@ def build_nfo_xml(
     if rating is not None:
         _text(root, "rating", rating)
         _text(root, "userrating", rating)
+    else:
+        # sites like Iwara use "rating" for general / ecchi
+        _text(root, "mpaa", meta.extra.get("rating"))
 
     if meta.duration is not None:
         try:
