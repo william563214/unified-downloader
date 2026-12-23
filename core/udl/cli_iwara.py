@@ -100,6 +100,11 @@ def add_iwara_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         p.add_argument("--max-likes", type=int, default=None)
         p.add_argument("--min-views", type=int, default=None)
         p.add_argument("--max-views", type=int, default=None)
+        p.add_argument(
+            "--date",
+            default=None,
+            help="upload year or month, filtered by the server: YYYY or YYYY-MM",
+        )
         p.add_argument("--date-from", default=None)
         p.add_argument("--date-to", default=None)
         p.add_argument("--include-tags", default=None, help="comma-separated include tags")
@@ -389,6 +394,7 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                     limit=args.limit,
                     sort=sort,
                     rating=args.rating,
+                    period=args.date,
                     filters=filters if args.search_type == "videos" else None,
                 )
             elif cmd == "tag":
@@ -398,6 +404,7 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                     limit=args.limit,
                     sort=args.sort or "date",
                     rating=args.rating,
+                    period=args.date,
                     filters=filters,
                 )
             elif cmd == "author":
@@ -407,6 +414,7 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                     limit=args.limit,
                     sort=args.sort or "date",
                     rating=args.rating,
+                    period=args.date,
                     filters=filters,
                 )
             elif cmd == "playlist":

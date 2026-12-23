@@ -66,6 +66,9 @@ struct ProbeResult {
 #[serde(rename_all = "camelCase", default)]
 struct AppSettings {
     download_dir: String,
+    // per-source folder; a missing entry uses download_dir
+    #[serde(default)]
+    site_dirs: HashMap<String, String>,
     max_concurrent: u32,
     workers: u32,
     ffmpeg_path: String,
@@ -389,6 +392,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             download_dir: String::new(),
+            site_dirs: HashMap::new(),
             max_concurrent: 2,
             workers: 3,
             ffmpeg_path: String::new(),
@@ -3206,6 +3210,32 @@ fn push_opt(args: &mut Vec<String>, flag: &str, value: Option<String>) {
     }
 }
 
+/// The user's accent colour. WebKit reports blue to pages whatever is chosen,
+/// so read the preference; a missing value is the "multicolour" default (blue).
+#[tauri::command]
+async fn system_accent() -> Option<[u8; 3]> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleAccentColor"])
+            .output()
+            .ok()?;
+        let color = match String::from_utf8_lossy(&output.stdout).trim() {
+            "-1" => [140, 140, 140],
+            "0" => [255, 82, 87],
+            "1" => [247, 130, 27],
+            "2" => [255, 198, 0],
+            "3" => [98, 186, 70],
+            "5" => [165, 80, 167],
+            "6" => [247, 79, 158],
+            _ => [0, 122, 255],
+        };
+        Some(color)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 #[tauri::command]
 async fn iwara_browse(
     app: AppHandle,
@@ -3220,6 +3250,7 @@ async fn iwara_browse(
     min_views: Option<i64>,
     exclude_tags: Option<String>,
     title: Option<String>,
+    date: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let action = action.trim().to_lowercase();
     let q = query.unwrap_or_default();
@@ -3242,6 +3273,7 @@ async fn iwara_browse(
     push_opt(&mut args, "--rating", rating);
     push_opt(&mut args, "--exclude-tags", exclude_tags);
     push_opt(&mut args, "--title", title);
+    push_opt(&mut args, "--date", date);
     if let Some(v) = min_likes {
         args.push("--min-likes".into());
         args.push(v.to_string());
@@ -3646,6 +3678,13 @@ async fn iwara_import_following(
         args.push("--sync".into());
         let out = output
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                settings
+                    .site_dirs
+                    .get("iwara")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
             .unwrap_or_else(|| settings.download_dir.clone());
         if out.trim().is_empty() {
             return Err("請先設定下載目錄再同步".into());
@@ -3857,6 +3896,7 @@ pub fn run() {
             rules_test,
             repair_scan,
             repair_fix,
+            system_accent,
             iwara_browse,
             iwara_preview,
             iwara_enqueue,

@@ -38,6 +38,8 @@ type Request = {
   minViews: string;
   excludeTags: string;
   titleKw: string;
+  year: string;
+  month: string;
 };
 
 const emptyRequest: Request = {
@@ -49,9 +51,18 @@ const emptyRequest: Request = {
   minViews: "",
   excludeTags: "",
   titleKw: "",
+  year: "",
+  month: "",
 };
 
-const filterKeys = ["minLikes", "minViews", "excludeTags", "titleKw"] as const;
+const filterKeys = ["minLikes", "minViews", "excludeTags", "titleKw", "year"] as const;
+
+const firstYear = 2014;
+const years = Array.from(
+  { length: new Date().getFullYear() - firstYear + 1 },
+  (_, i) => String(firstYear + i),
+).reverse();
+const months = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, "0"));
 
 type Props = {
   downloadDir: string;
@@ -74,7 +85,11 @@ export function BrowsePage({ downloadDir, cloudflareBypass, onEnqueueStarted }: 
   const sorts = draft.mode === "search" ? searchSorts : listSorts;
   // a playlist has a fixed order
   const sortable = draft.mode !== "playlist";
-  const activeFilters = filterKeys.filter((key) => draft[key].trim()).length;
+  // the server has no date filter for playlists
+  const datable = draft.mode !== "playlist";
+  const activeFilters = filterKeys.filter(
+    (key) => draft[key].trim() && (key !== "year" || datable),
+  ).length;
   const items = result?.items ?? [];
 
   async function runBrowse(request: Request, nextPage = 0) {
@@ -98,6 +113,10 @@ export function BrowsePage({ downloadDir, cloudflareBypass, onEnqueueStarted }: 
         minViews: request.minViews.trim() ? Number(request.minViews) : null,
         excludeTags: request.excludeTags.trim() || null,
         title: request.titleKw.trim() || null,
+        date:
+          request.mode !== "playlist" && request.year
+            ? [request.year, request.month].filter(Boolean).join("-")
+            : null,
       });
       if (payload?.error) {
         setError(humanizeError(payload.error));
@@ -259,6 +278,45 @@ export function BrowsePage({ downloadDir, cloudflareBypass, onEnqueueStarted }: 
             void runBrowse(draft);
           }}
         >
+          {datable ? (
+            <>
+              <label className="field compact">
+                <span>年份</span>
+                <select
+                  value={draft.year}
+                  onChange={(e) => {
+                    const year = e.target.value;
+                    setDraft((d) => ({ ...d, year, month: year ? d.month : "" }));
+                  }}
+                >
+                  <option value="">不限</option>
+                  {years.map((y) => (
+                    <option key={y} value={y}>
+                      {y} 年
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field compact">
+                <span>月份</span>
+                <select
+                  value={draft.month}
+                  disabled={!draft.year}
+                  onChange={(e) => {
+                    const month = e.target.value;
+                    setDraft((d) => ({ ...d, month }));
+                  }}
+                >
+                  <option value="">不限</option>
+                  {months.map((m) => (
+                    <option key={m} value={m}>
+                      {Number(m)} 月
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </>
+          ) : null}
           <label className="field compact">
             <span>最低讚數</span>
             <input
@@ -307,6 +365,8 @@ export function BrowsePage({ downloadDir, cloudflareBypass, onEnqueueStarted }: 
                   minViews: "",
                   excludeTags: "",
                   titleKw: "",
+                  year: "",
+                  month: "",
                 }))
               }
             >
