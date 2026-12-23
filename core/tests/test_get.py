@@ -106,3 +106,9 @@ def test_move_template_runs_after_the_download(site, get):
     _root, base = site
     code, _events, files = get(f"{base}/clip.mp4", rules={"move_template": "Moved/{name}.{ext}"})
     assert (code, files) == (0, ["Moved/clip.mp4"])
+
+
+def test_db_option_leaves_the_default_store_alone(site, get, private_store):
+    _root, base = site
+    assert get(f"{base}/clip.mp4")[0] == 0
+    assert not private_store.exists()
