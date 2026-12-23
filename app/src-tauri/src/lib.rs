@@ -3826,7 +3826,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let settings = load_settings_file(window.app_handle());
-                if settings.minimize_to_tray {
+                // hiding the GeeTest window would keep its label taken and block reopening it
+                if settings.minimize_to_tray && window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
                 }
