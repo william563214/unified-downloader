@@ -408,13 +408,18 @@ button:disabled {
   background: color-mix(in srgb, var(--accent) 85%, var(--ink));
 }
 
-.ghost {
+/* buttons without a class would otherwise get the browser's grey default */
+.ghost,
+button:not([class]),
+button[class=""] {
   background: transparent;
   border-color: var(--line);
   color: var(--ink);
 }
 
-.ghost:hover {
+.ghost:hover,
+button:not([class]):hover,
+button[class=""]:hover {
   background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
@@ -683,8 +688,7 @@ button:disabled {
   font-family: inherit;
 }
 
-.bili-parse .row.wrap.gap,
-.row.wrap.gap {
+.row {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
@@ -1169,6 +1173,12 @@ button.iwara-chip[aria-pressed="true"] {
 
   .badge {
     justify-self: start;
+    align-self: start;
+  }
+
+  /* the row is a column here, so its flex-basis would become a height */
+  .job-title {
+    flex-basis: auto;
   }
 
   .file-meta {
@@ -1401,6 +1411,10 @@ html[data-theme="dark"] .queue,
 html[data-theme="dark"] .settings,
 html[data-theme="dark"] .banner {
   background: color-mix(in srgb, var(--paper) 88%, black);
+}
+
+.page-download .filters {
+  margin-bottom: 12px;
 }
 
 .page-download .filters .field.compact {
