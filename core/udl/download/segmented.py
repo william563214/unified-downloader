@@ -304,7 +304,7 @@ def download_file_segmented(
     connections: int = default_connections,
     retries: int = 5,
     timeout: float = 30.0,
-    chunk_size: int = 1024 * 1024,
+    chunk_size: int = 64 * 1024,
     progress_interval: float = 0.25,
     cancel: Event | None = None,
     emit: emitter | None = None,
