@@ -67,6 +67,12 @@ jobs:
             exit 1
           fi
 
+      - name: Check bundled tools run
+        shell: bash
+        run: |
+          app/src-tauri/binaries/${{ matrix.sidecar }} --version
+          app/src-tauri/binaries/gallery-dl-${{ matrix.target }}* --version
+
       - name: Install frontend deps
         working-directory: app
         shell: bash
