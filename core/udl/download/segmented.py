@@ -561,13 +561,13 @@ def download_file_segmented(
             with rt.lock:
                 seg = next((s for s in state.segments if s.id == seg_id), None)
                 finished = seg is not None and seg.current > seg.end
-                progressed = seg is not None and seg.current > start
-            # outside the lock: both helpers take it, and it is not reentrant
+                partial = seg is not None and seg.current > start
+            # outside the lock: these helpers take it themselves
             if finished:
                 _apply_success()
                 _maybe_save(force=True)
                 return
-            if progressed:
+            if partial:
                 # partial progress kept; retry remaining
                 last_error = RuntimeError("incomplete segment read")
                 time.sleep(retry_delay(attempt))
