@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### 升級時請注意
+
+- 沒有任何條件的自訂規則不再套用到所有檔案。若刻意用空白規則處理「其餘檔案」，請把檔名條件改成 `*`
+- 一般檔案連結（`.zip`、`.mp4`、`.jpg` 等）改用內建直連下載，不再交給 gallery-dl 或 yt-dlp
+- Iwara 的 `general`／`ecchi` 分級在 NFO 改寫入 `mpaa`，不再寫入 `rating` 與 `userrating`
+
+### 介面與佇列
+
+- 統一佇列：跨站顯示進度、速度與剩餘時間，可批次暫停、取消與重試；另有系統匣與更新檢查
+- 佇列會保存任務與選項，關閉程式後可續傳；MCP、Iwara 訂閱與修復中心加入的任務不必重開程式就會開始
+- 各來源可分別指定下載資料夾，未設定的使用預設資料夾
+- 剪貼簿全域快捷鍵：可直接加入佇列或只下載音訊
+- 黑白配色，強調色跟隨 macOS 系統設定；精簡頁首與導覽，未儲存的設定會固定顯示儲存列
+- 字型改為內建，開啟程式時不再連線 Google Fonts
+
+### 下載
+
+- 內建 MEGA 客戶端，不必另外安裝工具
+- 一般直連支援多連線分段下載與續傳，並依各網站的回應自動調整連線數
+- Bilibili：彈幕分段、清單展開、互動影片與簡訊登入驗證
+- Iwara：瀏覽頁可依年份與月份篩選；訂閱頁可只看未下載的作品
+
+### 修正
+
+- 取消或暫停後，下載仍在背景執行
+- 慢速網路時進度長時間不動，暫停也要等很久
+- 檔名模板沒有寫副檔名時，「Episode 1.5」這類標題存檔後缺少副檔名；標題中的 `{…}` 會消失
+- Iwara 關鍵字搜尋加上分級後，結果過少或整頁空白；部分縮圖無法顯示
+- NFO 的日期不是播放器可讀的 `YYYY-MM-DD`
+
+### 安全
+
+- 啟用內容安全政策（CSP），並限縮 Bilibili 驗證視窗的權限
+- 移除前端未使用的 shell 權限
+- 升級 vite，修補開發伺服器的重大弱點（GHSA-p4f5-76q4-ffq7）
+
+### 各功能細節
+
 - Filester 原生 extractor（`filester.me` 單檔／資料夾、公開 ticket API、分頁去重）；GUI／NOTICE／README；closes #49
 - yt-dlp 通用備援：Unlicense 僅子行程（禁止 import）；router 順序 native → gallery-dl → yt-dlp → Direct（圖站仍優先 gallery-dl）
 - Managed yt-dlp binary（Mac arm64／Win x64）＋ SHA2-256SUMS 驗證＋設定頁更新檢查；GUI 畫質／僅音訊；MCP `resolve_url` 顯示 yt-dlp（closes #44）
