@@ -117,10 +117,11 @@ def prepare_download(
     ffmpeg: str | None = None,
     config: udl_config | None = None,
     name_template: str | None = None,
-) -> tuple[set[int], dict[int, Path], bool]:
+) -> tuple[set[int], dict[int, Path], bool, set[int]]:
     """record job start apply rules naming duplicate policy.
 
-    returns skip set dest overrides all-skipped.
+    returns skip set dest overrides all-skipped, and the files an earlier run of
+    this job fetched but did not finish: no download, only post-processing.
     """
     cfg = config if config is not None else load_config()
     meta = result.metadata or item_metadata(site=result.site, title=result.title)
@@ -176,6 +177,8 @@ def prepare_download(
         source_url=url,
     )
     skip_indexes: set[int] = set(rule_skips)
+    fetched: set[int] = set()
+    earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
 
     for idx, f in enumerate(result.files):
         file_meta = f.metadata or meta
@@ -210,6 +213,13 @@ def prepare_download(
 
         dest_dir = output_dir / f.relative_dir if f.relative_dir else output_dir
         dest = overrides.get(idx, dest_dir / f.name)
+        item_id = file_meta.item_id if file_meta else None
+
+        old = earlier.get(f"{job_id}:{idx}")
+        if old is not None and old["item_id"] == item_id:
+            fetched.add(idx)
+            overrides[idx] = Path(old["path"])
+            continue
 
         action = resolve_duplicate(
             conn,
@@ -217,9 +227,11 @@ def prepare_download(
             dest=dest,
             mode=on_duplicate,
             metadata=file_meta,
-            item_id=file_meta.item_id if file_meta else None,
+            item_id=item_id,
             canonical_url=file_meta.canonical_url if file_meta else None,
             size=f.size,
+            job_id=job_id,
+            file_id=f"{job_id}:{idx}",
         )
         if action.dest is not None and action.dest != dest:
             overrides[idx] = action.dest
@@ -266,7 +278,23 @@ def prepare_download(
             )
 
     all_skipped = bool(result.files) and len(skip_indexes) == len(result.files)
-    return skip_indexes, overrides, all_skipped
+    return skip_indexes, overrides, all_skipped, fetched
+
+
+def _unfinished_files(
+    conn: sqlite3.Connection, job_id: str, *, failed_too: bool
+) -> dict[str, sqlite3.Row]:
+    """files on disk whose post-processing was interrupted (or failed)."""
+    rows = conn.execute(
+        "select file_id, item_id, path, status from history_files where job_id = ?",
+        (job_id,),
+    ).fetchall()
+    wanted = {"downloaded", "error"} if failed_too else {"downloaded"}
+    return {
+        row["file_id"]: row
+        for row in rows
+        if row["status"] in wanted and row["path"] and Path(row["path"]).is_file()
+    }
 
 
 def finalize_download(
@@ -340,7 +368,8 @@ def finalize_download(
                 file_id=f"{job_id}:{idx}",
                 name=f.name,
                 path=dest,
-                status="done",
+                # "downloaded": a resumed job still has to post-process it
+                status="downloaded" if cancelled else "done",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
                 metadata=file_meta,

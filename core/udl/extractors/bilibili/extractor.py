@@ -1859,7 +1859,7 @@ class bilibili_extractor(extractor):
             find_ffmpeg(self.ffmpeg)
             if dest.suffix.lower() not in {".m4a", ".mp3", ".flac", ".opus"}:
                 dest = dest.with_suffix(".m4a")
-            work = dest.parent / f".udl-bili-{file_id.replace(':', '_')}"
+            work = work_dir(dest, file_id)
             work.mkdir(parents=True, exist_ok=True)
             audio_part = work / "audio.m4s"
             media_headers = stream_headers()
@@ -1893,8 +1893,12 @@ class bilibili_extractor(extractor):
                     file_id=file_id,
                     player_hint=None,
                 )
-            finally:
+            except InterruptedError:
+                raise  # a resumed job continues from these partial streams
+            except BaseException:
                 shutil.rmtree(work, ignore_errors=True)
+                raise
+            shutil.rmtree(work, ignore_errors=True)
             return dest
 
         video_stream, used_qn = pick_video_stream(
@@ -1904,7 +1908,7 @@ class bilibili_extractor(extractor):
         if not v_urls:
             raise RuntimeError("DASH video entry has no URL")
 
-        work = dest.parent / f".udl-bili-{file_id.replace(':', '_')}"
+        work = work_dir(dest, file_id)
         work.mkdir(parents=True, exist_ok=True)
         video_part = work / f"video_q{used_qn}.m4s"
         audio_part = work / "audio.m4s" if a_urls else None
@@ -2015,8 +2019,12 @@ class bilibili_extractor(extractor):
                 file_id=file_id,
                 player_hint=None,
             )
-        finally:
+        except InterruptedError:
+            raise  # a resumed job continues from these partial streams
+        except BaseException:
             shutil.rmtree(work, ignore_errors=True)
+            raise
+        shutil.rmtree(work, ignore_errors=True)
 
         return dest
 
@@ -2680,6 +2688,11 @@ class bilibili_extractor(extractor):
         if part.bvid:
             return f"https://www.bilibili.com/video/{part.bvid}?p={part.page}"
         return "https://www.bilibili.com/"
+
+
+def work_dir(dest: Path, file_id: str) -> Path:
+    """where the separate video / audio streams of `dest` are kept until merged."""
+    return dest.parent / f".udl-bili-{file_id.replace(':', '_')}"
 
 
 def _part_dict(p: part_info) -> dict[str, Any]:

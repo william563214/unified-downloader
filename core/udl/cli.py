@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import sqlite3
 import sys
@@ -20,6 +21,7 @@ from udl.cli_schedule import add_schedule_parser, cmd_queue_schedule
 from udl.config import load_config, save_config, udl_config
 from udl.download.rate import flush_traffic_accounting, set_traffic_recorder
 from udl.events import dump_schema, emitter
+from udl.extractors.base import extract_result
 from udl.metadata import item_metadata
 from udl.naming import preview_template
 from udl.network import configure_network, settings_from_cli_args
@@ -1598,6 +1600,19 @@ def cmd_get(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _drop_partial_streams(
+    result: extract_result, out: Path, job_id: str, overrides: dict[int, Path]
+) -> None:
+    """a cancelled Bilibili job leaves no hidden stream folders behind."""
+    if result.site != "bilibili":
+        return
+    from udl.extractors.bilibili.extractor import work_dir
+
+    for idx, f in enumerate(result.files):
+        dest = overrides.get(idx, out / f.relative_dir / f.name)
+        shutil.rmtree(work_dir(dest, f"{job_id}:{idx}"), ignore_errors=True)
+
+
 def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int:
     try:
         _apply_network(args)
@@ -1630,6 +1645,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
 
     ext = None
     skip_indexes: set[int] = set()
+    fetched: set[int] = set()
     overrides: dict[int, Path] = {}
     try:
         if info.site == "bilibili":
@@ -1646,6 +1662,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             ext = get_extractor(args.url)
             _apply_site_options(ext, args)
         result = ext.resolve(args.url, password=args.password)
+        result.url = args.url
         if cancel.is_set():
             raise InterruptedError("cancelled")
     except Exception as exc:  # noqa: BLE001
@@ -1670,7 +1687,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
     name_tpl = getattr(args, "name_template", None)
     if conn is not None:
         try:
-            skip_indexes, overrides, already_all = prepare_download(
+            skip_indexes, overrides, already_all, fetched = prepare_download(
                 conn,
                 job_id=job_id,
                 url=args.url,
@@ -1734,9 +1751,15 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 interrupted=interrupted.is_set(),
                 skip_indexes=skip_indexes,
                 file_dest_overrides=overrides,
+                # other steps may have failed only because they were told to stop
+                file_failures={
+                    i: f for i, f in file_failures.items() if f.get("checksum")
+                },
             )
             stop = requested_stop(conn, job_id) or stop
             conn.close()
+        if stop == "cancelled" and not interrupted.is_set():
+            _drop_partial_streams(result, out, job_id, overrides)
         emit.cancel(job=job_id, status=stop)
         return 130
 
@@ -1774,7 +1797,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 retries=args.retries,
                 job_id=job_id,
                 file_dest_overrides=overrides or None,
-                skip_indexes=skip_indexes or None,
+                skip_indexes=(skip_indexes | fetched) or None,
             )
     except InterruptedError:
         return _finish_cancelled()

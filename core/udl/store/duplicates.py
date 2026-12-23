@@ -66,38 +66,46 @@ def find_duplicate(
     size: int | None = None,
     sha256: str | None = None,
     path: str | Path | None = None,
+    job_id: str | None = None,
+    file_id: str | None = None,
 ) -> duplicate_hit | None:
     """prefer (site, item_id) then URL then size+hash then existing path.
 
     MEGA uses node handle as item_id and requires size as well so folder-level
     handles do not falsely skip sibling files of different sizes.
+
+    job_id / file_id name the file being planned: when a job is resumed, its own
+    history says nothing about the sibling files it has not downloaded yet.
     """
+    # "is not" also keeps rows without a file id out of the caller's own job
+    others = "not (job_id is ? and file_id is not ?)"
     if site and item_id:
         # mega: match node handle + size when size is known
         if site == "mega" and size is not None and size > 0:
             row = conn.execute(
-                """
+                f"""
                 select job_id, file_id, path, site, item_id, status, size, sha256
                 from history_files
                 where site = ? and item_id = ? and size = ?
-                  and status in ('done', 'skipped')
+                  and status in ('done', 'skipped') and {others}
                 order by updated_at desc
                 limit 1
                 """,
-                (site, item_id, size),
+                (site, item_id, size, job_id, file_id),
             ).fetchone()
             if row is not None:
                 return _hit("mega_handle_size", row)
         else:
             row = conn.execute(
-                """
+                f"""
                 select job_id, file_id, path, site, item_id, status, size, sha256
                 from history_files
-                where site = ? and item_id = ? and status in ('done', 'skipped')
+                where site = ? and item_id = ?
+                  and status in ('done', 'skipped') and {others}
                 order by updated_at desc
                 limit 1
                 """,
-                (site, item_id),
+                (site, item_id, job_id, file_id),
             ).fetchone()
             if row is None and site != "mega":
                 row = conn.execute(
@@ -115,15 +123,17 @@ def find_duplicate(
                 return _hit("site_item_id", row)
 
     if canonical_url:
+        # files of one folder share its URL, so a different item id wins
         row = conn.execute(
-            """
+            f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
             where canonical_url = ? and status in ('done', 'skipped')
+              and (item_id is null or ? is null or item_id = ?) and {others}
             order by updated_at desc
             limit 1
             """,
-            (canonical_url,),
+            (canonical_url, item_id, item_id, job_id, file_id),
         ).fetchone()
         if row is None:
             row = conn.execute(
@@ -146,28 +156,29 @@ def find_duplicate(
         digest = hash_file_for_history(path)
     if digest:
         row = conn.execute(
-            """
+            f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
-            where sha256 = ? and status in ('done', 'skipped')
+            where sha256 = ? and status in ('done', 'skipped') and {others}
             order by updated_at desc
             limit 1
             """,
-            (digest,),
+            (digest, job_id, file_id),
         ).fetchone()
         if row is not None:
             return _hit("hash", row)
 
     if size is not None and size > 0 and digest:
         row = conn.execute(
-            """
+            f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
             where size = ? and sha256 = ? and status in ('done', 'skipped')
+              and {others}
             order by updated_at desc
             limit 1
             """,
-            (size, digest),
+            (size, digest, job_id, file_id),
         ).fetchone()
         if row is not None:
             return _hit("size_hash", row)
@@ -198,6 +209,8 @@ def resolve_duplicate(
     canonical_url: str | None = None,
     size: int | None = None,
     sha256: str | None = None,
+    job_id: str | None = None,
+    file_id: str | None = None,
 ) -> duplicate_action:
     meta = metadata
     hit = find_duplicate(
@@ -208,6 +221,8 @@ def resolve_duplicate(
         size=size,
         sha256=sha256,
         path=dest,
+        job_id=job_id,
+        file_id=file_id,
     )
     if hit is None and not (dest.exists() and dest.stat().st_size > 0):
         return duplicate_action(action=mode, dest=dest, already_downloaded=False)
