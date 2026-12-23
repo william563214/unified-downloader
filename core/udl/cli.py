@@ -1646,6 +1646,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             ext = get_extractor(args.url)
             _apply_site_options(ext, args)
         result = ext.resolve(args.url, password=args.password)
+        result.url = args.url
         if cancel.is_set():
             raise InterruptedError("cancelled")
     except Exception as exc:  # noqa: BLE001

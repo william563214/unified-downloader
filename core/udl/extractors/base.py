@@ -43,6 +43,8 @@ class extract_result:
     kind: str = "unknown"
     meta: dict[str, Any] = field(default_factory=dict)
     metadata: item_metadata | None = None
+    # the URL this was resolved from; set by the caller, used by post-processing
+    url: str | None = None
 
 
 def _as_url_patterns(value: Any) -> tuple[str, ...]:
