@@ -210,7 +210,8 @@ def find_gallerydl_tool(override: str | Path | None = None) -> gallerydl_tool:
             proc = subprocess.run(
                 [py, "-m", "gallery_dl", "--version"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -246,7 +247,8 @@ def tool_status(override: str | Path | None = None) -> dict[str, Any]:
         proc = subprocess.run(
             [*tool.prefix, "--version"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -269,7 +271,8 @@ def list_modules(override: str | Path | None = None) -> list[str]:
     proc = subprocess.run(
         [*tool.prefix, "--list-modules"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
         check=False,
     )
@@ -287,7 +290,8 @@ def list_extractors(override: str | Path | None = None) -> list[dict[str, str]]:
     proc = subprocess.run(
         [*tool.prefix, "--list-extractors"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )
@@ -399,7 +403,8 @@ def matches(url: str) -> bool:
         proc = subprocess.run(
             [*tool.prefix, "-E", "--config-ignore", text],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
             env=_subprocess_env(),
@@ -466,6 +471,9 @@ def _archive_arg() -> str | None:
 
 def _common_cli_args(*, category: str | None = None) -> list[str]:
     args: list[str] = ["--config-ignore"]
+    # a pipe gets the system code page on Windows otherwise
+    for stream in ("stdout", "stderr"):
+        args.extend(["-o", f"output.{stream}=utf-8"])
     net = active_network()
     # only pass UA when user customized it — gallery-dl default UA avoids
     # needless Cloudflare trips on sites that fingerprint browsers
@@ -787,7 +795,8 @@ class gallerydl_extractor(external_extractor):
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
                 check=False,
                 env=_subprocess_env(),
@@ -1092,7 +1101,8 @@ class gallerydl_extractor(external_extractor):
         popen_kwargs: dict[str, object] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "bufsize": 1,
             "env": _subprocess_env(),
         }

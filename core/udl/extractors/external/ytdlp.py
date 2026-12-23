@@ -226,7 +226,8 @@ def find_ytdlp_tool(override: str | Path | None = None) -> ytdlp_tool:
             proc = subprocess.run(
                 [py, "-m", "yt_dlp", "--version"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -263,7 +264,8 @@ def tool_status(override: str | Path | None = None) -> dict[str, Any]:
         proc = subprocess.run(
             [*tool.prefix, "--version"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -317,7 +319,8 @@ def matches(url: str) -> bool:
                 text,
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=45,
             check=False,
             env=_subprocess_env(),
@@ -362,6 +365,9 @@ def _cookies_arg() -> str | None:
 def _common_cli_args(*, for_download: bool = False) -> list[str]:
     args: list[str] = [
         "--no-warnings",
+        # a pipe gets the system code page on Windows otherwise
+        "--encoding",
+        "utf-8",
         # refuse DRM / unplayable formats — no paywall/DRM bypass
         "--no-allow-unplayable-formats",
         # Cloudflare / browser impersonation stays off by default
@@ -659,7 +665,8 @@ class ytdlp_extractor(external_extractor):
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
                 check=False,
                 env=_subprocess_env(),
@@ -972,7 +979,8 @@ class ytdlp_extractor(external_extractor):
         popen_kwargs: dict[str, object] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "bufsize": 1,
             "env": _subprocess_env(),
         }

@@ -247,6 +247,7 @@ def _classify_binary(path: Path) -> mega_tool | None:
             check=False,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=8,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -690,6 +691,7 @@ class mega_extractor(external_extractor):
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "errors": "replace",
             "bufsize": 1,
             "env": external_env(),
         }

@@ -223,7 +223,8 @@ class aria2c_downloader(external_downloader):
                 cmd,
                 check=False,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 cwd=str(tmp.parent),
             )
@@ -357,7 +358,8 @@ class ffmpeg_downloader(external_downloader):
                 cmd,
                 check=False,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
             )
         except OSError as exc:

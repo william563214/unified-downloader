@@ -1636,7 +1636,12 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             print(msg, file=sys.stderr)
         return 2
 
-    emit = emitter(enabled=args.json)
+    def _on_reader_lost() -> None:
+        # the app was killed: stop, but resume on the next start
+        interrupted.set()
+        cancel.set()
+
+    emit = emitter(enabled=args.json, on_lost=_on_reader_lost)
     job_id = args.job_id
     on_dup: duplicate_mode = args.on_duplicate
     conn = None if args.no_history else open_store(args.db)
@@ -2910,7 +2915,15 @@ def cmd_repair(args: argparse.Namespace) -> int:
     return 2
 
 
+def _use_utf8_streams() -> None:
+    """the app talks UTF-8; a Windows pipe defaults to the system code page."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _use_utf8_streams()
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.db:

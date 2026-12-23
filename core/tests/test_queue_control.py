@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 import pytest
 
@@ -97,6 +98,49 @@ def wait_for_part(tmp_path, proc):
 
 def events(out):
     return [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+
+
+def test_non_ascii_names_survive_a_windows_code_page(env, tmp_path):
+    name = "測試 みかん🍊 한국어.bin"
+
+    class small_handler(slow_handler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+
+        def do_GET(self):
+            self.do_HEAD()
+            self.wfile.write(b"data")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), small_handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    out_dir = tmp_path / "下載"
+    url = f"http://127.0.0.1:{srv.server_port}/{urllib.parse.quote(name)}"
+    # what a pipe defaults to on Traditional Chinese Windows
+    proc = subprocess.run(
+        udl("get", url, "-o", str(out_dir), "--json"),
+        env={**env, "PYTHONIOENCODING": "cp950"},
+        capture_output=True,
+        timeout=30,
+    )
+    srv.shutdown()
+
+    assert proc.returncode == 0, proc.stderr
+    paths = [e.get("path") for e in events(proc.stdout.decode("utf-8"))]
+    assert str(out_dir / name) in paths
+    assert (out_dir / name).read_bytes() == b"data"
+
+
+def test_download_stops_and_requeues_when_the_app_is_gone(server, env, conn, tmp_path):
+    proc = start_get(f"{server}/a.bin", env, tmp_path)
+    wait_for_part(tmp_path, proc)
+
+    proc.stdout.close()
+    proc.stderr.close()
+
+    proc.wait(timeout=15)
+    assert load_queue_job(conn, "j1").status == "queued"
 
 
 @pytest.mark.parametrize("status", ["paused", "cancelled"])

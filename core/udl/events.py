@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, TextIO
 
@@ -49,16 +50,30 @@ class event:
 class emitter:
     """writes one JSON object per line to a stream."""
 
-    def __init__(self, stream: TextIO | None = None, *, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        stream: TextIO | None = None,
+        *,
+        enabled: bool = True,
+        on_lost: Callable[[], None] | None = None,
+    ) -> None:
         self._stream = stream if stream is not None else sys.stdout
         self._enabled = enabled
+        self._on_lost = on_lost
 
     def emit(self, ev: str, **fields: Any) -> None:
         if not self._enabled:
             return
         line = event(ev=ev, data=fields).to_json()
-        self._stream.write(line + "\n")
-        self._stream.flush()
+        try:
+            self._stream.write(line + "\n")
+            self._stream.flush()
+        except OSError:
+            if self._on_lost is None:
+                raise
+            # the app that started us is gone
+            self._enabled = False
+            self._on_lost()
 
     def job(
         self,
