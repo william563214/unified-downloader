@@ -30,6 +30,7 @@ from udl.store.queue import (
 settings_filename = "settings.json"
 mcp_enabled_key = "mcpEnabled"
 download_dir_key = "downloadDir"
+site_dirs_key = "siteDirs"
 udl_mcp_force_env = "UDL_MCP_FORCE"
 udl_download_root_env = "UDL_DOWNLOAD_ROOT"
 
@@ -108,14 +109,32 @@ def is_mcp_enabled(*, force: bool = False) -> bool:
     return bool(settings.get(mcp_enabled_key))
 
 
-def download_root() -> Path:
-    env = os.environ.get(udl_download_root_env, "").strip()
+def _configured_dirs() -> tuple[Path | None, dict[str, Path]]:
+    """default folder and per-source folders; the env override replaces both."""
+
+    def _dir(value: Any) -> Path | None:
+        text = str(value or "").strip()
+        return Path(text).expanduser().resolve() if text else None
+
+    env = _dir(os.environ.get(udl_download_root_env))
     if env:
-        return Path(env).expanduser().resolve()
+        return env, {}
     settings = load_app_settings()
-    configured = str(settings.get(download_dir_key) or "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
+    raw = settings.get(site_dirs_key)
+    by_site = {
+        str(site): path
+        for site, value in (raw.items() if isinstance(raw, dict) else ())
+        if (path := _dir(value))
+    }
+    return _dir(settings.get(download_dir_key)), by_site
+
+
+def download_root(site: str | None = None) -> Path:
+    """the source's own folder, else the default one (same as the GUI)."""
+    default, by_site = _configured_dirs()
+    root = by_site.get(site or "") or default
+    if root:
+        return root
     raise mcp_error(
         "download root is not configured; set downloadDir in GUI settings "
         f"or {udl_download_root_env}",
@@ -123,20 +142,23 @@ def download_root() -> Path:
     )
 
 
-def confine_output_path(output_dir: str | None, *, root: Path | None = None) -> Path:
-    """resolve output_dir under download root; reject path traversal."""
-    base = (root or download_root()).resolve()
+def confine_output_path(output_dir: str | None, *, site: str | None = None) -> Path:
+    """resolve output_dir under a configured folder; reject path traversal."""
     if output_dir is None or not str(output_dir).strip():
-        return base
+        return download_root(site)
     raw = Path(str(output_dir).strip()).expanduser()
-    candidate = raw.resolve() if raw.is_absolute() else (base / raw).resolve()
-    try:
-        candidate.relative_to(base)
-    except ValueError as exc:
+    if raw.is_absolute():
+        candidate = raw.resolve()
+        default, by_site = _configured_dirs()
+        allowed = [d for d in (default, *by_site.values()) if d]
+    else:
+        allowed = [download_root(site)]
+        candidate = (allowed[0] / raw).resolve()
+    if not any(candidate.is_relative_to(root) for root in allowed):
         raise mcp_error(
             "output path must stay inside the configured download root",
             code="path_traversal",
-        ) from exc
+        )
     return candidate
 
 
@@ -215,7 +237,7 @@ def add_download(
             info.message or f"unsupported URL: {url}",
             code="unsupported_url",
         )
-    dest = confine_output_path(output_dir)
+    dest = confine_output_path(output_dir, site=info.site)
     job_id = str(uuid.uuid4())
     options: dict[str, Any] = {"source": "mcp"}
     if name_template:

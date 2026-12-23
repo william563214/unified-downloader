@@ -65,3 +65,11 @@ test("ignores stale snapshots, stopping jobs and jobs still resolving", () => {
   const rows = [row("a", "paused"), row("b", "queued"), row("c", "queued"), row("d", "queued")];
   assert.equal(mergeQueueRows(jobs, rows, (id) => id === "a" || id === "d"), jobs);
 });
+
+test("requeues a finished job only from a snapshot taken after it finished", () => {
+  const finishedAt = 100;
+  const merge = (snapshotAt: number) =>
+    mergeQueueRows([job("a", "done")], [row("a", "queued")], () => finishedAt >= snapshotAt);
+  assert.equal(merge(90)[0].status, "done");
+  assert.equal(merge(110)[0].status, "queued");
+});

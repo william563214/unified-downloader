@@ -2425,6 +2425,14 @@ async fn set_queue_status(app: &AppHandle, job_ids: &[String], status: &str) -> 
     .map(|_| ())
 }
 
+/// A failed status update does not mean the jobs still run, so report both.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StopOutcome {
+    still_running: Vec<String>,
+    error: Option<String>,
+}
+
 /// Pause or cancel jobs: the core sees the queue status and stops itself, so
 /// partial files and external tools are cleaned up. Kill only what hangs.
 #[tauri::command]
@@ -2432,7 +2440,7 @@ async fn stop_downloads(
     app: AppHandle,
     job_ids: Vec<String>,
     status: String,
-) -> Result<(), String> {
+) -> Result<StopOutcome, String> {
     if status != "paused" && status != "cancelled" {
         return Err(format!("invalid stop status: {status}"));
     }
@@ -2441,6 +2449,8 @@ async fn stop_downloads(
         wait_for_jobs(&app, &job_ids).await;
     }
     let mut killed = Vec::new();
+    let mut still_running = Vec::new();
+    let mut error = None;
     for id in &job_ids {
         let child = app
             .state::<JobState>()
@@ -2449,15 +2459,32 @@ async fn stop_downloads(
             .map_err(|e| e.to_string())?
             .remove(id);
         if let Some(child) = child {
-            child.kill().map_err(|e| format!("kill job: {e}"))?;
-            killed.push(id.clone());
+            match child.kill() {
+                Ok(()) => killed.push(id.clone()),
+                Err(e) => {
+                    error = Some(format!("kill job: {e}"));
+                    still_running.push(id.clone());
+                }
+            }
         }
     }
-    if requested.is_err() {
-        return requested;
+    // a killed job may have written "running" after our first update; if that
+    // update failed, nothing holds the database any more, so try all of them
+    let pending: Vec<String> = if requested.is_ok() {
+        killed
+    } else {
+        job_ids
+            .into_iter()
+            .filter(|id| !still_running.contains(id))
+            .collect()
+    };
+    if let Err(e) = set_queue_status(&app, &pending, &status).await {
+        error = Some(e);
     }
-    // a killed job may have written "running" after our first update
-    set_queue_status(&app, &killed, &status).await
+    Ok(StopOutcome {
+        still_running,
+        error,
+    })
 }
 
 #[tauri::command]

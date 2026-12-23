@@ -50,11 +50,13 @@ Python：`from udl.metadata import item_metadata`。
 優先順序（見 `udl.store.duplicates`）：
 
 1. `(site, item_id)` — **MEGA** 在已知 size 時改為 `(site, node handle, size)`，避免資料夾級 handle 誤判兄弟檔
-2. `canonical_url`／`source_url`
+2. `canonical_url`／`source_url`（兩邊的 `item_id` 不同時不算重複：同一資料夾的檔案共用網址）
 3. `sha256`（下載完成後寫入歷史；大檔預設 fast partial，可用 `UDL_HASH_MODE=full|fast|auto|off`）
 4. 本機既有輸出路徑
 
 策略：`--on-duplicate skip|overwrite|rename`（GUI 設定同步）。
+
+續傳同一個任務時，該任務自己的紀錄只用來比對同一個檔案。檔案已下載但後處理還沒跑完時，歷史狀態是 `downloaded`：續傳不會重抓，只補跑後處理。
 
 ## NFO／封面後處理（v0.5-D）
 
