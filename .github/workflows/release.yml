@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: unified-downloader-macos-arm64
             sidecar: udl-aarch64-apple-darwin
