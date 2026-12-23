@@ -5,8 +5,12 @@
   --paper-2: #e7efea;
   --line: rgba(26, 31, 28, 0.12);
   --accent: #0f6b4c;
-  --accent-2: #c45c26;
+  --accent-2: #b85220;
   --danger: #9b2c2c;
+  /* what translucent panels and fields are tinted with */
+  --sheet: white;
+  /* text on --accent and --accent-2 */
+  --on-accent: white;
   --shadow: 0 18px 50px rgba(26, 31, 28, 0.08);
   --radius: 18px;
   --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
@@ -15,6 +19,10 @@
 
 * {
   box-sizing: border-box;
+}
+
+a {
+  color: var(--accent);
 }
 
 html,
@@ -57,7 +65,7 @@ body {
 }
 
 button.nav {
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
   border: 1px solid var(--line);
   color: var(--muted);
   font-size: 0.875rem;
@@ -68,7 +76,7 @@ button.nav {
 button.nav.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 
 .banner {
@@ -125,7 +133,7 @@ button.nav.active {
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.45);
+  background: color-mix(in srgb, var(--sheet) 45%, transparent);
   display: grid;
   gap: 10px;
 }
@@ -135,7 +143,7 @@ button.nav.active {
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.4);
+  background: color-mix(in srgb, var(--sheet) 40%, transparent);
 }
 
 .settings-block h3 {
@@ -222,17 +230,7 @@ button.linkish {
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: color-mix(in srgb, #e8eef8 55%, transparent);
-}
-
-.site-options select {
-  width: 100%;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.72);
-  border-radius: 12px;
-  padding: 10px 12px;
-  font: inherit;
-  color: var(--ink);
+  background: color-mix(in srgb, var(--paper-2) 55%, transparent);
 }
 
 .check {
@@ -257,10 +255,12 @@ button.linkish {
   align-items: center;
 }
 
-input {
+input,
+select,
+textarea {
   width: 100%;
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.72);
+  background: color-mix(in srgb, var(--sheet) 72%, transparent);
   border-radius: 12px;
   padding: 12px 14px;
   font: inherit;
@@ -269,9 +269,21 @@ input {
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-input:focus {
+input:focus,
+select:focus,
+textarea:focus {
   border-color: color-mix(in srgb, var(--accent) 55%, white);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+select {
+  appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none' stroke='%23849088' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m1 1.5 5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  background-size: 12px 8px;
+  text-overflow: ellipsis;
 }
 
 .badge {
@@ -395,16 +407,6 @@ input:focus {
   gap: 12px;
 }
 
-.bili-options select {
-  width: 100%;
-  font: inherit;
-  color: var(--ink);
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 11px 12px;
-}
-
 @media (max-width: 640px) {
   .bili-options {
     grid-template-columns: 1fr;
@@ -436,12 +438,12 @@ button:disabled {
 
 .primary {
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   font-weight: 700;
 }
 
 .primary:hover:not(:disabled) {
-  background: #0c5a40;
+  background: color-mix(in srgb, var(--accent) 85%, var(--ink));
 }
 
 .ghost {
@@ -451,7 +453,7 @@ button:disabled {
 }
 
 .ghost:hover {
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
 .ghost.danger {
@@ -515,7 +517,7 @@ button:disabled {
   border-radius: 14px;
   padding: 28px 18px;
   text-align: center;
-  background: rgba(255, 255, 255, 0.35);
+  background: color-mix(in srgb, var(--sheet) 35%, transparent);
 }
 
 .jobs,
@@ -531,7 +533,7 @@ button:disabled {
   border: 1px solid var(--line);
   border-radius: 14px;
   padding: 14px;
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
 .job-top {
@@ -548,7 +550,7 @@ button:disabled {
   object-fit: cover;
   border-radius: 10px;
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
   flex: 0 0 auto;
 }
 
@@ -566,7 +568,7 @@ button:disabled {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.35);
+  background: color-mix(in srgb, var(--sheet) 35%, transparent);
 }
 
 .pp-order-index {
@@ -601,7 +603,7 @@ button:disabled {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.35);
+  background: color-mix(in srgb, var(--sheet) 35%, transparent);
 }
 
 .site-toggle-name {
@@ -922,10 +924,12 @@ button:disabled {
 
 .iwara-badge.downloaded {
   background: var(--accent);
+  color: var(--on-accent);
 }
 
 .iwara-badge.queued {
   background: var(--accent-2);
+  color: var(--on-accent);
 }
 
 .iwara-meta h3 {
@@ -951,6 +955,7 @@ button.compact {
 
 .iwara-badge.new {
   background: var(--accent-2);
+  color: var(--on-accent);
 }
 
 .iwara-search {
@@ -972,13 +977,8 @@ button.compact {
 .iwara-toolbar select {
   width: auto;
   margin-left: auto;
-  padding: 6px 10px;
-  font: inherit;
+  padding: 6px 32px 6px 10px;
   font-size: 0.85rem;
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: transparent;
 }
 
 .iwara-toolbar h3 {
@@ -1008,7 +1008,7 @@ button.iwara-chip {
 button.iwara-chip[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 
 .iwara-filters {
@@ -1069,7 +1069,7 @@ button.iwara-chip[aria-pressed="true"] {
   font-size: 0.75rem;
   font-weight: 700;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 
 @media (max-width: 640px) {
@@ -1106,7 +1106,7 @@ button.iwara-chip[aria-pressed="true"] {
 
 .iwara-modal {
   width: min(880px, 100%);
-  background: #fffdf8;
+  background: color-mix(in srgb, var(--paper) 20%, var(--sheet));
   border-radius: 16px;
   padding: 16px;
   box-shadow: var(--shadow);
@@ -1202,7 +1202,7 @@ button.iwara-chip[aria-pressed="true"] {
 
 .bilibili-account .tabs button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 
@@ -1238,7 +1238,7 @@ button.iwara-chip[aria-pressed="true"] {
 }
 
 button.danger {
-  background: color-mix(in srgb, var(--danger) 12%, white);
+  background: color-mix(in srgb, var(--danger) 12%, var(--sheet));
   border-color: color-mix(in srgb, var(--danger) 40%, white);
   color: var(--danger);
 }
@@ -1258,7 +1258,9 @@ html[data-theme="dark"] {
   --line: rgba(232, 239, 233, 0.14);
   --accent: #3cb88a;
   --accent-2: #e08a55;
-  --danger: #e07070;
+  --danger: #f4a0a0;
+  --sheet: #2b3831;
+  --on-accent: #0b1a13;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
 }
 
@@ -1318,16 +1320,6 @@ html[data-theme="dark"] body {
   width: 100%;
   min-height: 72px;
   resize: vertical;
-  font: inherit;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--paper) 70%, white);
-  color: var(--ink);
-}
-
-html[data-theme="dark"] .url-row-multi textarea {
-  background: color-mix(in srgb, var(--paper-2) 80%, black);
 }
 
 .url-badges {
@@ -1345,7 +1337,7 @@ html[data-theme="dark"] .url-row-multi textarea {
 
 button.chip {
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--paper) 80%, white);
+  background: color-mix(in srgb, var(--paper) 80%, var(--sheet));
   color: var(--muted);
   border-radius: 999px;
   padding: 6px 12px;
@@ -1355,7 +1347,7 @@ button.chip {
 button.chip.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 
 .concurrency-inline {
@@ -1430,7 +1422,7 @@ html[data-theme="dark"] .banner {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
 .page-candidate .badge {
@@ -1470,7 +1462,7 @@ html[data-theme="dark"] .banner {
   padding: 12px 14px;
   border-radius: var(--radius);
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--sheet) 55%, transparent);
 }
 
 html[data-theme="dark"] .scheduler-status {
@@ -1505,7 +1497,7 @@ html[data-theme="dark"] .scheduler-status {
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.45);
+  background: color-mix(in srgb, var(--sheet) 45%, transparent);
 }
 
 html[data-theme="dark"] .scheduler-list li {
