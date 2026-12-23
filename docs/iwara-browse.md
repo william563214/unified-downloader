@@ -66,4 +66,4 @@ udl iwara section-remove ID --json
 
 - Agent／部分 VM 對 `api.iwara.tv` 可能收到 Cloudflare 403；登入／browse／私有片在此環境**未驗證**，本機有正常網路或代理時再驗證。
 - 預覽依賴遠端 `view`／`download` URL；若被防盜鏈或 CF 擋下，播放器會失敗但不影響入佇列下載。
-- 進階篩選（時長等）與預覽強化仍列於 ROADMAP 後續。
+- 時長篩選列於 ROADMAP 後續開發。

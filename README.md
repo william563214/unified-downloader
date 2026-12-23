@@ -241,7 +241,7 @@ cd app && npm run tauri build
 
 ### CI 產物
 
-- `.github/workflows/ci.yml`：Python lint + 前端 build
+- `.github/workflows/ci.yml`：Python lint 與測試、前端測試與 build、Tauri 編譯檢查
 - `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS／MSI，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
 
 正式打包請用 `./scripts/build-sidecar.sh <target-triple>`（CI matrix 會傳入），再 `npm run tauri -- build --target <triple>`。
@@ -254,7 +254,6 @@ cd app && npm run tauri build
 - Iwara `X-Version` salt 與 Cloudflare 策略會變；預設不用 cloudscraper。
 - Bilibili WBI 簽章與 playurl 行為可能隨站方變更；區域／會員限制會以錯誤事件回報。
 - MEGA 傳輸配額由站方決定；本專案不會提供繞過手段。
-- 自動化測試仍刻意延後。
 
 ## 授權
 
