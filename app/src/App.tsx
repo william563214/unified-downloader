@@ -143,6 +143,12 @@ type Page =
   | "iwara-subs"
   | "iwara-home";
 
+const iwara_tabs = [
+  ["iwara", "瀏覽"],
+  ["iwara-home", "首頁"],
+  ["iwara-subs", "訂閱"],
+] as const;
+
 async function notifyJob(title: string, body: string): Promise<void> {
   try {
     let granted = await isPermissionGranted();
@@ -1737,6 +1743,7 @@ export default function App() {
   }
 
   async function saveSettingsNow() {
+    setError(null);
     try {
       const conflict = hotkey_conflict_message(
         settingsDraft.hotkeyDownloadEnabled,
@@ -2168,24 +2175,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={page === "iwara" ? "nav active" : "nav"}
+            className={page.startsWith("iwara") ? "nav active" : "nav"}
             onClick={() => setPage("iwara")}
           >
             Iwara
-          </button>
-          <button
-            type="button"
-            className={page === "iwara-home" ? "nav active" : "nav"}
-            onClick={() => setPage("iwara-home")}
-          >
-            Iwara 首頁
-          </button>
-          <button
-            type="button"
-            className={page === "iwara-subs" ? "nav active" : "nav"}
-            onClick={() => setPage("iwara-subs")}
-          >
-            Iwara 訂閱
           </button>
           <button
             type="button"
@@ -2247,7 +2240,7 @@ export default function App() {
         </div>
       )}
 
-      {ffmpegPrompt && ffmpegInfo && !ffmpegInfo.found && (
+      {page === "download" && ffmpegPrompt && ffmpegInfo && !ffmpegInfo.found && (
         <section className="banner" role="status">
           <div>
             <strong>尚未找到 FFmpeg</strong>
@@ -2276,7 +2269,7 @@ export default function App() {
         </section>
       )}
 
-      {ytdlpPrompt && ytdlpInfo && !ytdlpInfo.found && (
+      {page === "download" && ytdlpPrompt && ytdlpInfo && !ytdlpInfo.found && (
         <section className="banner" role="status">
           <div>
             <strong>尚未找到 yt-dlp</strong>
@@ -2303,6 +2296,22 @@ export default function App() {
             </button>
           </div>
         </section>
+      )}
+
+      {page.startsWith("iwara") && (
+        <nav className="iwara-chips" aria-label="Iwara 頁面">
+          {iwara_tabs.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className="iwara-chip"
+              aria-pressed={page === id}
+              onClick={() => setPage(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       )}
 
       {page === "page" ? (
@@ -5297,7 +5306,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="actions">
+          <div className={settingsDirty ? "settings-save dirty" : "settings-save"}>
             <button
               type="button"
               className="primary"
@@ -5306,6 +5315,8 @@ export default function App() {
             >
               儲存設定
             </button>
+            {settingsDirty && <span role="status">有未儲存的變更</span>}
+            {error && <p className="error">{error}</p>}
           </div>
         </section>
       ) : (

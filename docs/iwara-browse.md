@@ -59,8 +59,8 @@ udl iwara section-remove ID --json
 ## GUI
 
 - **設定 → Iwara**：畫質、Cloudflare、帳號登入／登出／檢查工作階段
-- **訂閱**：匯入 Following、匯入並同步、本機訂閱列表、新內容
-- **Iwara／首頁**：瀏覽網格、SFW／NSFW、自訂區塊、HTML5 預覽
+- **Iwara → 訂閱**：匯入 Following、匯入並同步、本機訂閱列表、新內容
+- **Iwara → 瀏覽／首頁**：瀏覽網格、SFW／NSFW、自訂區塊、HTML5 預覽
 
 ## 已知限制
 
