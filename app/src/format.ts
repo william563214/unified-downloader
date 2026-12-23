@@ -26,6 +26,12 @@ export function formatEta(seconds?: number | null): string {
   return `${h} 時 ${m} 分`;
 }
 
+/** SQLite stores `YYYY-MM-DD HH:MM:SS` in UTC; show the same format in local time. */
+export function formatUtcTime(value: string): string {
+  const date = new Date(`${value.replace(" ", "T")}Z`);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("sv-SE");
+}
+
 export function siteTone(site: string | null | undefined): string {
   switch (site) {
     case "gofile":
