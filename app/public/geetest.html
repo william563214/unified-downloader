@@ -106,6 +106,8 @@
             gt: gt,
             challenge: challenge,
             offline: false,
+            // otherwise gt.js reuses the page protocol, which is tauri:// in the packaged app
+            https: true,
             new_captcha: true,
             product: "popup",
             width: "100%",

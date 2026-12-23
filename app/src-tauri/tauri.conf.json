@@ -22,7 +22,18 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' https://*.geetest.com https://*.geevisit.com",
+        "style-src": "'self' 'unsafe-inline' https://*.geetest.com https://*.geevisit.com",
+        "img-src": "'self' data: blob: http: https:",
+        "media-src": "'self' blob: http: https:",
+        "connect-src": "'self' ipc: http://ipc.localhost https://*.geetest.com https://*.geevisit.com",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      },
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
