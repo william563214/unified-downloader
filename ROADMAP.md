@@ -10,13 +10,11 @@
 
 - [x] 版號與更新紀錄
 - [x] Windows x64 在 GitHub 打包成功，內附的 `udl` 與 `gallery-dl` 可執行
-- [ ] macOS arm64 在 GitHub 打包成功一次（本機已通過；2026-12-23 三次都排不到 `macos-15` 機器）
 
 ### 實測（步驟見 [`docs/TESTING.md`](docs/TESTING.md)）
 
 macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓、從 v0.7.0 升級資料庫。
 
-- [ ] macOS：從網路下載 `.dmg` 後首次開啟
 - [ ] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳
 - [ ] 各站實際下載：Gofile、Bunkr、Filester、MEGA、Bilibili
 - [ ] 外部工具實際下載：gallery-dl、yt-dlp
@@ -47,7 +45,7 @@ macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓�
 
 ## 3. 維護工作
 
-- [ ] **定期試跑發布打包**：平常的 CI 只在 Linux 編譯，macOS 與 Windows 的打包問題要到發布時才會發現。修改 `release.yml` 或打包腳本時自動試跑，另外每月一次
+- [ ] **定期試跑發布打包**：平常的 CI 只在 Linux 編譯，打包問題要到發布時才會發現。先做 Windows；修改 `release.yml` 或打包腳本時自動試跑，另外每月一次
 - [ ] **拆分 `App.tsx`**（5,808 行）：不單獨重寫，改到哪個頁面就拆出哪個頁面
 - [ ] **決定片段下載引擎的去留**：`udl.download.fragment` 目前沒有站點使用。在有站點需要之前不擴充；下一版仍未使用就移除
 - [ ] **自動更新**：程式已接好，但缺簽章金鑰而停用。要啟用需由維護者產生並保管金鑰（見 [`docs/updater.md`](docs/updater.md)）
@@ -55,6 +53,7 @@ macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓�
 
 ## 4. 有明確需求再做
 
+- macOS 安裝檔：暫緩，不列為 v0.10.0 的發布條件。本機打包已通過，但 GitHub 尚未成功打包（2026-12-23 三次都排不到 `macos-15` 機器），下載後首次開啟也未驗證
 - 7z／RAR 解壓（目前只支援 ZIP）
 - 新增原生站點：多數網站已可由 gallery-dl 與 yt-dlp 處理
 - Apple 公證與 Windows 程式碼簽章：需要付費憑證；目前安裝時須手動允許
