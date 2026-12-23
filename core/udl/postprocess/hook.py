@@ -8,8 +8,11 @@ Presets:
 
 from __future__ import annotations
 
+import os
+import re
 import shlex
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,8 +22,10 @@ from udl.events import emitter
 
 # lowercase constants per project convention
 default_hook_timeout = 120
+# not on PATH, so it needs the full path
 preset_defender = (
-    "MpCmdRun.exe -Scan -ScanType 3 -File {path}"
+    f'"{os.environ.get("ProgramFiles", "C:/Program Files")}/Windows Defender/MpCmdRun.exe"'
+    " -Scan -ScanType 3 -File {path}"
 )
 preset_clamav = "clamscan {path}"
 hook_presets: dict[str, str] = {
@@ -111,12 +116,16 @@ class hook_result:
         }
 
 
-def render_command(template: str, path: str | Path) -> str:
+def hook_argv(template: str, path: str | Path) -> list[str]:
+    """split the command first, so the file path always stays one argument."""
+    if sys.platform == "win32":
+        # shlex would drop the backslashes of C:\Tools\scan.exe
+        template = re.sub(r'\\(?!")', r"\\\\", template)
+    argv = shlex.split(template)
+    if argv and "{path}" not in template:
+        argv.append("{path}")
     target = str(Path(path).resolve())
-    # support both {path} and quoted forms without double-expanding
-    if "{path}" in template:
-        return template.replace("{path}", target)
-    return f"{template.rstrip()} {shlex.quote(target)}"
+    return [arg.replace("{path}", target) for arg in argv]
 
 
 def run_hook(
@@ -145,8 +154,8 @@ def run_hook(
         _emit(emit, job=job, file=file, path=str(target), result=result)
         return result
 
-    rendered = render_command(template, target)
-    argv = shlex.split(rendered, posix=True)
+    argv = hook_argv(template, target)
+    rendered = subprocess.list2cmdline(argv)
     if not argv:
         result = hook_result(
             ok=False,
@@ -166,6 +175,7 @@ def run_hook(
             argv,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=max(1, int(options.timeout)),
             check=False,
         )
