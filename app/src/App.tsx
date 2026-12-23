@@ -85,6 +85,8 @@ import {
 import "./App.css";
 
 type ResolveResult = {
+  /** the URL that was asked about; `url` may be normalized */
+  requested?: string;
   site: string | null;
   label: string | null;
   kind: string | null;
@@ -93,6 +95,8 @@ type ResolveResult = {
   status: string | null;
   message: string | null;
 };
+
+type StopOutcome = { stillRunning: string[]; error: string | null };
 
 type ProbePart = {
   page: number;
@@ -270,6 +274,7 @@ export default function App() {
   const [selectedPart, setSelectedPart] = useState<string>("all");
   const [selectedQuality, setSelectedQuality] = useState<string>("");
   const [resolving, setResolving] = useState(false);
+  const [adding, setAdding] = useState({ done: 0, total: 0 });
   const [probing, setProbing] = useState(false);
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -570,9 +575,14 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page]);
 
+  // answers can arrive out of order; only the one for the current URL counts
+  const currentUrlRef = useRef("");
+  currentUrlRef.current = url.trim();
+
   const runResolve = useCallback(async (value: string) => {
     const trimmed = value.trim();
     if (!trimmed) {
+      setResolving(false);
       setResolveInfo(null);
       setProbeInfo(null);
       return;
@@ -581,16 +591,18 @@ export default function App() {
     setError(null);
     try {
       const result = await invoke<ResolveResult>("resolve_url", { url: trimmed });
-      setResolveInfo(result);
+      if (currentUrlRef.current !== trimmed) return;
+      setResolveInfo({ ...result, requested: trimmed });
       if (!(result.site === "bilibili" && result.supported)) {
         setProbeInfo(null);
       }
     } catch (e) {
+      if (currentUrlRef.current !== trimmed) return;
       setResolveInfo(null);
       setProbeInfo(null);
       setError(humanizeError(String(e)));
     } finally {
-      setResolving(false);
+      if (currentUrlRef.current === trimmed) setResolving(false);
     }
   }, []);
 
@@ -604,6 +616,7 @@ export default function App() {
     setError(null);
     try {
       const result = await invoke<ProbeResult>("probe_url", { url: trimmed });
+      if (currentUrlRef.current !== trimmed) return;
       const parts = (result.parts || []).map((p) => ({
         page: Number((p as ProbePart).page),
         title: String((p as ProbePart).title ?? ""),
@@ -625,6 +638,7 @@ export default function App() {
           (result.default_quality != null ? String(result.default_quality) : ""),
       );
     } catch (e) {
+      if (currentUrlRef.current !== trimmed) return;
       setProbeInfo(null);
       setError(humanizeError(String(e)));
     } finally {
@@ -653,6 +667,10 @@ export default function App() {
     void listen<UdlEventPayload>("udl-event", (event) => {
       const { job_id, line } = event.payload;
       const ev = String(line.ev ?? "");
+      // a queue snapshot taken before this must not requeue a finished job
+      if (ev === "done" || ev === "error") {
+        touchedRef.current.set(job_id, Date.now());
+      }
       setJobs((prev) =>
         prev.map((job) => {
           if (job.id !== job_id) return job;
@@ -913,6 +931,7 @@ export default function App() {
 
     void listen<{ job_id: string; code: number | null }>("udl-exit", (event) => {
       const { job_id, code } = event.payload;
+      touchedRef.current.set(job_id, Date.now());
       // 0 / 1 / 130 were recorded by the core; anything else died before that
       if (
         code !== 0 &&
@@ -1079,10 +1098,11 @@ export default function App() {
         // stopped while the process was being spawned: stop it now
         const current = jobsRef.current.find((j) => j.id === job.id);
         if (current?.status === "paused" || current?.status === "cancelled") {
-          await invoke("stop_downloads", {
+          const { error: stopError } = await invoke<StopOutcome>("stop_downloads", {
             jobIds: [job.id],
             status: current.status,
           });
+          if (stopError) setError(humanizeError(stopError));
         }
       } catch (e) {
         void invoke("queue_set_status", {
@@ -1385,8 +1405,9 @@ export default function App() {
 
   async function enqueueOne(targetUrl: string, overrides?: Partial<JobRow>) {
     const detected = detectSite(targetUrl);
-    const knownSite =
-      overrides?.site ?? (targetUrl === url.trim() ? resolveInfo?.site : null);
+    const resolvedInfo =
+      resolveInfo?.requested === targetUrl ? resolveInfo : null;
+    const knownSite = overrides?.site ?? resolvedInfo?.site;
     let site = knownSite ?? detected?.site ?? "unknown";
     const picked = overrides?.output || output;
     if (!knownSite && !picked && needsResolve(settings, site)) {
@@ -1412,8 +1433,8 @@ export default function App() {
       site,
       title:
         overrides?.title ??
-        (targetUrl === url.trim() ? probeInfo?.title : null) ??
-        (targetUrl === url.trim() ? resolveInfo?.label : null) ??
+        (resolvedInfo ? probeInfo?.title : null) ??
+        resolvedInfo?.label ??
         detected?.label ??
         "下載中",
       output: outputDir,
@@ -1540,6 +1561,22 @@ export default function App() {
     };
   }, []);
 
+  /** one at a time: some URLs need the resolver to pick their folder */
+  async function enqueueMany(targets: string[], overrides?: Partial<JobRow>) {
+    setAdding((p) => ({ ...p, total: p.total + targets.length }));
+    for (const target of targets) {
+      try {
+        await enqueueOne(target, overrides);
+      } finally {
+        setAdding((p) =>
+          p.done + 1 >= p.total
+            ? { done: 0, total: 0 }
+            : { ...p, done: p.done + 1 },
+        );
+      }
+    }
+  }
+
   async function enqueueDownload(overrides?: Partial<JobRow>) {
     const targets = overrides?.url
       ? [overrides.url]
@@ -1553,9 +1590,7 @@ export default function App() {
     setError(null);
     setClipboardHint(null);
     setClipboardUrls([]);
-    for (const target of targets) {
-      await enqueueOne(target, overrides);
-    }
+    await enqueueMany(targets, overrides);
   }
 
   function reorderJob(clientId: string, direction: -1 | 1) {
@@ -1665,7 +1700,7 @@ export default function App() {
   async function stopJobs(targets: JobRow[], status: "paused" | "cancelled") {
     const ids = new Set(targets.filter((j) => !j.stopping).map((j) => j.id));
     if (ids.size === 0) return;
-    const previous = new Map(targets.map((j) => [j.id, j.status]));
+    const previous = new Map(targets.map((j) => [j.id, j]));
     for (const id of ids) touchedRef.current.set(id, Date.now());
     setJobs((prev) =>
       prev.map((j) =>
@@ -1679,13 +1714,18 @@ export default function App() {
           : j,
       ),
     );
-    let failed = false;
+    // jobs that could not be stopped go back to what they were
+    let alive = ids;
     try {
       // the row must exist, or a late insert would bring the job back
       await savingJobsRef.current;
-      await invoke("stop_downloads", { jobIds: [...ids], status });
+      const outcome = await invoke<StopOutcome>("stop_downloads", {
+        jobIds: [...ids],
+        status,
+      });
+      alive = new Set(outcome.stillRunning);
+      if (outcome.error) setError(humanizeError(outcome.error));
     } catch (e) {
-      failed = true;
       setError(humanizeError(String(e)));
     }
     for (const id of ids) touchedRef.current.set(id, Date.now());
@@ -1694,9 +1734,11 @@ export default function App() {
         ids.has(j.id)
           ? {
               ...j,
+              ...(alive.has(j.id) && {
+                status: previous.get(j.id)?.status ?? j.status,
+                message: previous.get(j.id)?.message,
+              }),
               stopping: false,
-              // still running if it could not be stopped
-              status: failed ? (previous.get(j.id) ?? j.status) : j.status,
             }
           : j,
       ),
@@ -5423,7 +5465,7 @@ export default function App() {
                     const list = clipboardUrls.length > 0 ? clipboardUrls : [clipboardHint];
                     setClipboardHint(null);
                     setClipboardUrls([]);
-                    for (const u of list) await enqueueOne(u);
+                    await enqueueMany(list);
                   }}
                 >
                   直接入隊
@@ -5639,10 +5681,12 @@ export default function App() {
               <button
                 type="button"
                 className="primary"
-                disabled={!canDownload}
+                disabled={!canDownload || adding.total > 0}
                 onClick={() => enqueueDownload()}
               >
-                {detectedUrls.length > 1
+                {adding.total > 0
+                  ? `加入中 ${adding.done + 1}／${adding.total}`
+                  : detectedUrls.length > 1
                   ? `加入佇列（${detectedUrls.length}）`
                   : "加入佇列"}
               </button>

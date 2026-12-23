@@ -90,6 +90,8 @@ export function statusLabel(
       return "已取消";
     case "skipped":
       return "已下載（略過）";
+    case "downloaded":
+      return "已下載，後處理未完成";
     default:
       return status;
   }
