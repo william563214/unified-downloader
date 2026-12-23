@@ -77,7 +77,7 @@ Python：`from udl.metadata import item_metadata`。
 - `episodedetails`（bangumi／episode／`extra.ep_id` 等）
 - `musicvideo`（音樂類 hint 或 `extra.nfo_type`）
 
-常用對應：`title`、`director`／`artist`（author）、`premiered`（upload_date）、`tag`／`genre`、`plot`（description）、`rating`（`extra.rating`／`score`）、`runtime`（duration）、`website`／`uniqueid`（url／site／item_id）。
+常用對應：`title`、`director`／`artist`（author）、`premiered`（upload_date，`YYYY-MM-DD`）、`tag`／`genre`、`plot`（description）、`rating`（數字的 `extra.rating`／`score`；`general`／`ecchi` 這類分級寫入 `mpaa`）、`runtime`（duration）、`website`／`uniqueid`（url／site／item_id）。
 
 檔名：與媒體同 stem 的 `.nfo`（`video.mp4` → `video.nfo`）。
 
