@@ -36,7 +36,7 @@ network = [
   "websockets>=13.0",
 ]
 mcp = [
-    "mcp>=1.2.0",
+    "mcp>=2.0.0",
 ]
 
 [project.scripts]

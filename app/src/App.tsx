@@ -3183,7 +3183,7 @@ export default function App() {
                   setSettingsDirty(true);
                 }}
               />
-              <span>Cloudflare 繞過（選用，預設關閉）</span>
+              <span>Cloudflare 繞過（選用，預設關閉；安裝版未內附所需套件）</span>
             </label>
             <AccountSection
               cloudflareBypass={Boolean(settingsDraft.iwaraCloudflareBypass)}
@@ -4291,8 +4291,8 @@ export default function App() {
                 }}
               />
               <span>
-                啟用 curl_cffi 瀏覽器指紋模擬（預設關；需選用依賴，政策同 Cloudflare
-                繞過）
+                啟用 curl_cffi 瀏覽器指紋模擬（預設關；安裝版未內附所需套件，政策同
+                Cloudflare 繞過）
               </span>
             </label>
             {settingsDraft.curlCffiImpersonate && (
