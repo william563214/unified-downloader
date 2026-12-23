@@ -121,26 +121,34 @@ export function QueueDashboard({
         ))}
       </div>
 
-      <div className="queue-bulk actions">
-        <button type="button" className="ghost" onClick={onSelectAllVisible}>
-          全選可見
-        </button>
-        <button type="button" className="ghost" onClick={onClearSelection}>
-          清除選取
-        </button>
-        <button type="button" className="ghost" onClick={onBulkPause} disabled={selected.size === 0}>
-          批次暫停
-        </button>
-        <button type="button" className="ghost danger" onClick={onBulkCancel} disabled={selected.size === 0}>
-          批次取消
-        </button>
-        <button type="button" className="ghost" onClick={onBulkRetry} disabled={selected.size === 0}>
-          批次重試
-        </button>
-        <button type="button" className="ghost" onClick={onBulkClearFinished}>
-          清除已完成
-        </button>
-      </div>
+      {jobs.length > 0 && (
+        <div className="queue-bulk actions">
+          <button type="button" className="ghost" onClick={onSelectAllVisible}>
+            全選可見
+          </button>
+          {selected.size > 0 && (
+            <>
+              <button type="button" className="ghost" onClick={onClearSelection}>
+                清除選取
+              </button>
+              <button type="button" className="ghost" onClick={onBulkPause}>
+                批次暫停
+              </button>
+              <button type="button" className="ghost danger" onClick={onBulkCancel}>
+                批次取消
+              </button>
+              <button type="button" className="ghost" onClick={onBulkRetry}>
+                批次重試
+              </button>
+            </>
+          )}
+          {counts.done > 0 && (
+            <button type="button" className="ghost" onClick={onBulkClearFinished}>
+              清除已完成
+            </button>
+          )}
+        </div>
+      )}
 
       {visible.length === 0 ? (
         <div className="empty">
@@ -204,16 +212,9 @@ export function QueueDashboard({
                         繼續
                       </button>
                     )}
-                    {(job.status === "error" ||
-                      job.status === "cancelled" ||
-                      job.status === "paused") && (
+                    {(job.status === "error" || job.status === "cancelled") && (
                       <button type="button" className="ghost" disabled={job.stopping} onClick={() => onRetry(job)}>
                         重試
-                      </button>
-                    )}
-                    {job.status === "error" && (
-                      <button type="button" className="ghost" onClick={onOpenRepair}>
-                        開啟修復
                       </button>
                     )}
                     {job.files.some((f) => f.path) && (
@@ -367,9 +368,9 @@ export function QueueDashboard({
                   {job.failed != null ? ` · 失敗 ${job.failed}` : ""}
                   {job.message ? ` · ${job.message}` : ""}
                 </p>
-                {job.status === "error" && job.message && (
+                {job.status === "error" && (
                   <div className="job-error-box">
-                    <p className="error">{job.message}</p>
+                    {job.message && <p className="error">{job.message}</p>}
                     <button type="button" className="ghost" onClick={onOpenRepair}>
                       開啟修復
                     </button>
