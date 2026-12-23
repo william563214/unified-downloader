@@ -109,6 +109,8 @@ jobs:
           cp "$dmg" "dist-out/${{ matrix.artifact }}.dmg"
           appdir=$(find app/src-tauri/target/${{ matrix.target }}/release/bundle/macos -name '*.app' -type d 2>/dev/null | head -1 || true)
           if [[ -n "${appdir}" ]]; then
+            # a broken signature makes Gatekeeper call the download "damaged"
+            codesign --verify --strict --deep "$appdir"
             ditto -c -k --sequesterRsrc --keepParent "$appdir" "dist-out/${{ matrix.artifact }}.app.zip"
           fi
           cp "app/src-tauri/binaries/${{ matrix.sidecar }}" "dist-out/${{ matrix.sidecar }}"
