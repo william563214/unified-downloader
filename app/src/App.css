@@ -380,6 +380,10 @@ select {
   gap: 10px;
 }
 
+.settings > .actions {
+  margin: 14px 0;
+}
+
 button {
   font: inherit;
   border-radius: 12px;

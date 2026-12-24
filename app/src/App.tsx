@@ -9,7 +9,7 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import { humanizeError, statusLabel } from "./errors";
-import { formatBytes, parseSegments, siteTone } from "./format";
+import { formatBytes, formatUtcTime, parseSegments, siteTone } from "./format";
 import {
   binding_from_event,
   default_audio_binding,
@@ -2585,7 +2585,7 @@ export default function App() {
                       <span>
                         {row.author ? `${row.author} · ` : ""}
                         {statusLabel(row.status)}
-                        {row.created_at ? ` · ${row.created_at}` : ""}
+                        {row.created_at ? ` · ${formatUtcTime(row.created_at)}` : ""}
                       </span>
                       <span>{row.canonical_url || row.source_url || ""}</span>
                     </div>
