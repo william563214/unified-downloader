@@ -1,6 +1,6 @@
 # ROADMAP — 整合下載器
 
-更新日期：2026-12-23。已完成的項目見[開發紀錄](docs/roadmap-history.md)，各版變更見 [CHANGELOG](CHANGELOG.md)。
+更新日期：2026-12-24。已完成的項目見[開發紀錄](docs/roadmap-history.md)，各版變更見 [CHANGELOG](CHANGELOG.md)。
 
 **現況**：`main` 為 0.10.0，尚未發布。Release 頁面只有 v0.4.0 與 v0.7.0 兩份草稿。**在 v0.10.0 發布前，不新增站點或功能。**
 
@@ -15,7 +15,7 @@
 
 macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓、從 v0.7.0 升級資料庫。
 
-- [ ] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳
+- [x] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳（在 GitHub 的 Windows 環境測試，未含繁中實機）
 - [ ] 各站實際下載：Gofile、Bunkr、Filester、MEGA、Bilibili
 - [ ] 外部工具實際下載：gallery-dl、yt-dlp
 - [ ] 需本人帳號：Bilibili 登入（含簡訊驗證）、Iwara 登入與私有影片
