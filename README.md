@@ -94,13 +94,15 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 - **排程／配額**：見 `docs/scheduler.md`（具名佇列、時段、完成後動作、流量配額、時段限速）。
 - **MEGA**：內建 Python 客戶端（分段＋CBC-MAC；見 `docs/mega.md`）；可選 megatools／MEGAcmd 外部後端。
 
-### 截圖（佔位）
+### 截圖
 
-> 以下為 GUI 截圖佔位，釋出前請替換成實際畫面（淺色／深色各一較佳）。
->
-> - `docs/screenshots/queue-dashboard.png` — 統一佇列（進度／ETA／批次操作）
-> - `docs/screenshots/settings.png` — 整合設定頁（分區＋匯入匯出）
-> - `docs/screenshots/theme-dark.png` — 跟隨系統深色主題
+以範例資料拍攝；顏色隨系統主題與強調色變化。
+
+<img src="docs/screenshots/queue-dashboard.png" width="720" alt="佇列頁：貼上網址，下方列出進行中與暫停的任務，含進度、速度與剩餘時間">
+
+| 設定（淺色） | 歷史（深色） |
+|---|---|
+| <img src="docs/screenshots/settings.png" alt="設定頁：預設與各來源的下載資料夾、並發數、重複項目策略"> | <img src="docs/screenshots/history-dark.png" alt="歷史頁：搜尋與篩選欄位，下方為已完成的下載"> |
 
 ### MCP（AI 客戶端）
 
