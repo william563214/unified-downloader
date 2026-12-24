@@ -2748,6 +2748,25 @@ async fn queue_list(
         .map_err(|e| format!("parse queue JSON: {e}; raw={stdout}; err={stderr}"))
 }
 
+/// Size and time of the queue database: unchanged means no process wrote to it.
+/// Same location rules as core/udl/paths.py.
+#[tauri::command]
+async fn queue_stamp(app: AppHandle) -> Option<String> {
+    let dir = match std::env::var_os("UDL_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => app_data_dir(&app).ok()?,
+    };
+    let db = std::env::var_os("UDL_DB").map_or(dir.join("udl.sqlite3"), PathBuf::from);
+    // while the database is open, new writes only go to its -wal file
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    let stat = |path: PathBuf| {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    Some(format!("{:?} {:?}", stat(db)?, stat(wal.into())))
+}
+
 #[tauri::command]
 async fn schedule_status(
     app: AppHandle,
@@ -3922,6 +3941,7 @@ pub fn run() {
             host_limits_list,
             host_limits_reset,
             queue_list,
+            queue_stamp,
             schedule_status,
             schedule_list,
             schedule_set,

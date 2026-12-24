@@ -81,6 +81,7 @@ import {
   type PendingPowerAction,
   type SchedulerStatus,
   after_completion_labels,
+  statusReader,
 } from "./scheduler";
 import "./App.css";
 
@@ -293,6 +294,11 @@ function McpClientConfigPanel({ enabled }: { enabled: boolean }) {
     </div>
   );
 }
+
+const readSchedulerStatus = statusReader(
+  (speedLimit) => invoke<SchedulerStatus>("schedule_status", { speedLimit }),
+  () => invoke<string | null>("queue_stamp"),
+);
 
 export default function App() {
   const [page, setPage] = useState<Page>("download");
@@ -1001,12 +1007,12 @@ export default function App() {
   }, []);
 
   const refreshScheduler = useCallback(async () => {
-    const startedAt = Date.now();
     try {
-      const status = await invoke<SchedulerStatus>("schedule_status", {
-        speedLimit: settings.speedLimit || null,
-      });
-      setSchedulerStatus(status);
+      const { status, startedAt } = await readSchedulerStatus(
+        settings.speedLimit || null,
+      );
+      // copied, so a reused answer still re-runs the effect that starts jobs
+      setSchedulerStatus({ ...status });
       if (status.jobs && restoredRef.current) {
         const rows = status.jobs;
         setJobs((prev) =>

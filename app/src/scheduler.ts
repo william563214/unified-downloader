@@ -114,3 +114,40 @@ export function empty_queue_draft(name = ""): NamedQueue {
     speed_profile: null,
   };
 }
+
+/** Time windows, speed profiles and quotas change the answer without a write. */
+function followsClock({ quota, queues }: SchedulerStatus): boolean {
+  return (
+    quota.enabled ||
+    queues.some(
+      ({ queue }) =>
+        queue.start_time ||
+        queue.end_time ||
+        queue.day_spec !== "daily" ||
+        queue.speed_profile,
+    )
+  );
+}
+
+/**
+ * Reads the scheduler status, reusing the last answer while the queue file is
+ * unchanged. Asking starts the core, and the packaged core unpacks itself
+ * (56 MB) on every start. `stamp` is null when the file cannot be read.
+ */
+export function statusReader(
+  ask: (speedLimit: string | null) => Promise<SchedulerStatus>,
+  stamp: () => Promise<string | null>,
+) {
+  let last: { key: string; status: SchedulerStatus; startedAt: number } | null =
+    null;
+  return async (speedLimit: string | null) => {
+    const startedAt = Date.now();
+    // taken before asking, so a write in the meantime shows up next time
+    const file = await stamp();
+    const key = `${file} ${speedLimit}`;
+    if (last?.key === key) return last;
+    const answer = { key, status: await ask(speedLimit), startedAt };
+    last = file && !followsClock(answer.status) ? answer : null;
+    return answer;
+  };
+}
