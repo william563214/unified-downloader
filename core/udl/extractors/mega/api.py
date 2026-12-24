@@ -50,7 +50,6 @@ class mega_node:
     iv_a32: tuple[int, ...] | None = None
     meta_mac: tuple[int, int] | None = None
     attrs: dict[str, Any] = field(default_factory=dict)
-    share_key: tuple[int, ...] | None = None
 
     @property
     def is_file(self) -> bool:
@@ -71,6 +70,8 @@ class public_file_info:
     meta_mac: tuple[int, int]
     download_url: str
     attrs: dict[str, Any]
+    # set for files inside a public folder; their URL needs the folder context
+    folder_handle: str | None = None
 
 
 class mega_client:
@@ -105,6 +106,7 @@ class mega_client:
         self,
         payload: dict[str, Any] | list[dict[str, Any]],
         *,
+        folder: str | None = None,
         retries: int = default_retries,
     ) -> Any:
         data = payload if isinstance(payload, list) else [payload]
@@ -114,6 +116,9 @@ class mega_client:
             self.sequence += 1
             if self.sid:
                 params["sid"] = self.sid
+            if folder:
+                # public folder context goes in the query string, not the command
+                params["n"] = folder
             try:
                 resp = self.session.post(
                     f"{api_base}/cs",
@@ -267,20 +272,12 @@ class mega_client:
         sub_handle: str | None = None,
     ) -> list[mega_node]:
         folder_key = base64_to_a32(key)
-        data = self.request({"a": "f", "c": 1, "r": 1, "ca": 1, "p": handle})
+        data = self.request({"a": "f", "c": 1, "r": 1, "ca": 1}, folder=handle)
         if not isinstance(data, dict):
             raise mega_api_error(-9, "public folder not accessible")
         nodes_raw = data.get("f") or []
-        share_keys: dict[str, tuple[int, ...]] = {handle: folder_key}
-        # shared keys in response
-        for sk in data.get("ok") or []:
-            if isinstance(sk, dict) and "h" in sk and "k" in sk:
-                try:
-                    share_keys[str(sk["h"])] = decrypt_key(
-                        base64_to_a32(str(sk["k"])), folder_key
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+        # every node key is encrypted with the link key, under the root node's handle
+        root = str(nodes_raw[0].get("h") or "") if nodes_raw else ""
 
         nodes: list[mega_node] = []
         by_handle: dict[str, mega_node] = {}
@@ -297,10 +294,11 @@ class mega_client:
             attrs: dict[str, Any] = {}
             k_field = str(raw.get("k") or "")
             if ":" in k_field:
-                share_h, enc = k_field.split(":", 1)
-                sk = share_keys.get(share_h) or folder_key
+                # "handle:key", or "h1:k1/h2:k2" when nested folders are shared too
+                keys = dict(p.split(":", 1) for p in k_field.split("/") if ":" in p)
+                enc = keys.get(root) or next(iter(keys.values()))
                 try:
-                    dec = decrypt_key(base64_to_a32(enc), sk)
+                    dec = decrypt_key(base64_to_a32(enc), folder_key)
                     if kind == 0 and len(dec) >= 8:
                         k, iv_a32, meta_mac = derive_file_key_parts(dec)
                         key_a32 = dec
@@ -311,8 +309,6 @@ class mega_client:
                         key_a32 = dec
                         attrs_raw = base64_url_decode(str(raw.get("a") or ""))
                         attrs = decrypt_attr(attrs_raw, dec[:4] if len(dec) >= 4 else dec) or {}
-                        if kind == 1:
-                            share_keys[h] = dec
                 except Exception:  # noqa: BLE001
                     attrs = {}
             name = str(attrs.get("n") or h)
@@ -326,7 +322,6 @@ class mega_client:
                 iv_a32=iv_a32,
                 meta_mac=meta_mac,
                 attrs=attrs,
-                share_key=share_keys.get(h),
             )
             nodes.append(node)
             by_handle[h] = node
@@ -391,7 +386,11 @@ class mega_client:
         return nodes
 
     def refresh_download_url(self, info: public_file_info, *, public: bool) -> str:
-        if public:
+        if info.folder_handle:
+            data = self.request(
+                {"a": "g", "g": 1, "n": info.handle}, folder=info.folder_handle
+            )
+        elif public:
             data = self.request({"a": "g", "g": 1, "p": info.handle})
         else:
             data = self.request({"a": "g", "g": 1, "n": info.handle})

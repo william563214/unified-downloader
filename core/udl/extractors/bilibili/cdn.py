@@ -173,8 +173,9 @@ def candidate_urls(url_list: list[str]) -> list[str]:
 
 
 def stream_headers() -> dict[str, str]:
-    """extra headers for bilibili media downloads (Referer + optional Host)."""
-    headers = {"Referer": "https://www.bilibili.com/"}
+    """extra headers for bilibili media downloads (Referer, Range + optional Host)."""
+    # the CDN answers 403 to requests without Range; resume overrides this value
+    headers = {"Referer": "https://www.bilibili.com/", "Range": "bytes=0-"}
     host = (active_network().custom_host or "").strip()
     if host:
         headers["Host"] = host
