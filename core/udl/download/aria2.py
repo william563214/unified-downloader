@@ -155,7 +155,8 @@ def _header_list(item: download_item, opts: download_options) -> list[str]:
         headers.update(opts.headers)
     if item.headers:
         headers.update(item.headers)
-    return [f"{k}: {v}" for k, v in headers.items()]
+    # aria2 sets Range itself for each segment
+    return [f"{k}: {v}" for k, v in headers.items() if k.lower() != "range"]
 
 
 def _cookie_header(item: download_item, opts: download_options) -> str | None:

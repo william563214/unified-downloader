@@ -146,10 +146,11 @@ class mega_extractor(extractor):
         paths = build_folder_paths(nodes)
         files: list[extracted_file] = []
         tree: list[dict[str, Any]] = []
-        folder_title = info.handle
+        # the shared folder itself, or the one item the link points to
+        folder_title = next(
+            (n.name for n in nodes if n.parent not in paths), info.handle
+        )
         for n in nodes:
-            if n.kind == 1 and (n.parent is None or n.handle == info.handle):
-                folder_title = n.name or folder_title
             rel = paths.get(n.handle, n.name)
             tree.append(
                 {
@@ -422,24 +423,16 @@ class mega_extractor(extractor):
             return client.get_public_file(handle, str(meta["key"]))
         key_a32 = meta.get("key_a32")
         if key_a32:
-            # folder child: need CDN URL via public folder parent + node g request
-            # For public folder files MEGA uses 'n' with folder context — use 'g'+'n'
-            # after establishing folder. Simpler: use get with public folder handle
-            # via temporary approach — request g with n=handle after f listing.
+            # folder child: node handle in the command, folder handle as context
             from udl.extractors.mega.api import public_file_info
             from udl.extractors.mega.crypto import derive_file_key_parts
 
             key_t = tuple(int(x) for x in key_a32)
             k, iv, mac = derive_file_key_parts(key_t)
-            # public folder children still use node handle with 'n'
-            data = client.request({"a": "g", "g": 1, "n": handle, "ssl": 1})
-            if not isinstance(data, dict) or "g" not in data:
-                # fallback: try as public file id (rare)
-                folder_handle = meta.get("folder_handle")
-                if folder_handle:
-                    data = client.request(
-                        {"a": "g", "g": 1, "n": handle, "p": folder_handle}
-                    )
+            folder_handle = meta.get("folder_handle")
+            data = client.request(
+                {"a": "g", "g": 1, "n": handle, "ssl": 1}, folder=folder_handle
+            )
             if not isinstance(data, dict) or "g" not in data:
                 raise mega_download_error(f"cannot get download URL for {handle}")
             return public_file_info(
@@ -451,6 +444,7 @@ class mega_extractor(extractor):
                 meta_mac=mac,
                 download_url=str(data["g"]),
                 attrs={},
+                folder_handle=folder_handle,
             )
         raise mega_download_error(f"missing key for {f.name}")
 

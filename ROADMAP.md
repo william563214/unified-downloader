@@ -16,8 +16,8 @@
 macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓、從 v0.7.0 升級資料庫。
 
 - [x] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳（在 GitHub 的 Windows 環境測試，未含繁中實機）
-- [ ] 各站實際下載：Gofile、Bunkr、Filester、MEGA、Bilibili
-- [ ] 外部工具實際下載：gallery-dl、yt-dlp
+- [x] 各站實際下載：Gofile、Bunkr、Filester、MEGA（單檔與資料夾）、Bilibili（在 macOS 用核心指令測試，未經介面）
+- [x] 外部工具實際下載：gallery-dl、yt-dlp（同上）
 - [ ] 需本人帳號：Bilibili 登入（含簡訊驗證）、Iwara 登入與私有影片
 - [ ] NFO 與封面在 Kodi 或 Jellyfin 可正確讀取
 

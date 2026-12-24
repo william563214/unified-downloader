@@ -12,6 +12,7 @@ Domains rotate — keep fallback_domain and patterns maintainable.
 from __future__ import annotations
 
 import html
+import json
 import re
 import time
 from pathlib import PurePosixPath
@@ -70,6 +71,13 @@ request_timeout = 20.0
 
 
 def unescape_js_path(value: str) -> str:
+    try:
+        # quoted values are JSON strings; names may contain \u0026 and similar
+        decoded = json.loads(value)
+    except ValueError:
+        decoded = None
+    if isinstance(decoded, str):
+        return decoded
     return value.replace(r"\/", "/").replace(r"\\", "\\")
 
 

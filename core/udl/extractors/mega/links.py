@@ -126,7 +126,7 @@ def parse_link(url: str) -> link_info | None:
 
 def _folder_sub(combined: str, after: int) -> str | None:
     rest = combined[after:]
-    m = re.search(r"/folder/([A-Za-z0-9_-]+)", rest, re.I)
+    m = re.search(r"/(?:folder|file)/([A-Za-z0-9_-]+)", rest, re.I)
     if m:
         return m.group(1)
     if rest.startswith("!"):
