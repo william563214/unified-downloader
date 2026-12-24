@@ -23,7 +23,7 @@ macOS 已測：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓�
 
 ### 公開
 
-- [ ] README 換上實際截圖
+- [x] README 換上實際截圖
 - [ ] 建立 `v0.10.0` tag，產生草稿 Release，確認安裝檔後公開
 - [ ] 關閉 v0.7.0 的測試清單 [#15](https://github.com/william563214/unified-downloader/issues/15)，改以 `docs/TESTING.md` 為準
 
