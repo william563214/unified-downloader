@@ -129,6 +129,9 @@ function followsClock({ quota, queues }: SchedulerStatus): boolean {
   );
 }
 
+/** Asks again after this long, in case a change was skipped or not noticed. */
+const maxStatusAgeMs = 5 * 60 * 1000;
+
 /**
  * Reads the scheduler status, reusing the last answer while the queue file is
  * unchanged. Asking starts the core, and the packaged core unpacks itself
@@ -145,7 +148,9 @@ export function statusReader(
     // taken before asking, so a write in the meantime shows up next time
     const file = await stamp();
     const key = `${file} ${speedLimit}`;
-    if (last?.key === key) return last;
+    if (last?.key === key && startedAt - last.startedAt < maxStatusAgeMs) {
+      return last;
+    }
     const answer = { key, status: await ask(speedLimit), startedAt };
     last = file && !followsClock(answer.status) ? answer : null;
     return answer;

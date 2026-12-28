@@ -61,3 +61,37 @@ test("schedules, quotas and an unreadable file are always asked", async () => {
     assert.equal(env.starts, 2);
   }
 });
+
+test("an unchanged file is asked again after five minutes", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+  const { env, read } = setup(status());
+  await read(null);
+  t.mock.timers.tick(5 * 60 * 1000 - 1);
+  await read(null);
+  assert.equal(env.starts, 1);
+
+  t.mock.timers.tick(1);
+  assert.equal((await read(null)).startedAt, 301_000);
+  assert.equal(env.starts, 2);
+});
+
+test("a change while the core answers is picked up next time", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+  let stamp = "a";
+  let starts = 0;
+  const read = statusReader(
+    async () => {
+      starts += 1;
+      if (starts === 1) {
+        t.mock.timers.tick(2_000);
+        stamp = "b";
+      }
+      return status();
+    },
+    async () => stamp,
+  );
+  // time from before asking: changes made in the app meanwhile still win
+  assert.equal((await read(null)).startedAt, 1_000);
+  await read(null);
+  assert.equal(starts, 2);
+});
