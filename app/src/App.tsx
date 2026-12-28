@@ -4297,8 +4297,7 @@ export default function App() {
                 }}
               />
               <span>
-                啟用 curl_cffi 瀏覽器指紋模擬（預設關；安裝版未內附所需套件，政策同
-                Cloudflare 繞過）
+                啟用 curl_cffi 瀏覽器指紋模擬（預設關；Iwara 的 API 與登入不受此設定影響，一律使用）
               </span>
             </label>
             {settingsDraft.curlCffiImpersonate && (

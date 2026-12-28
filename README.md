@@ -52,7 +52,8 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 
 - URL：`/video/<id>`、`/playlist/<id>`、`/profile/<user>`（含 `/videos`）
 - 畫質：`--quality Source|540|360`（預設 Source，自動往下回退）
-- 公開內容匿名可抓；帳號：`udl iwara login|logout|whoami`（憑證進 OS keychain）。`--token` 可覆寫 session
+- 公開內容匿名可抓；帳號：`udl iwara login|logout|whoami`（憑證進 OS keychain），也可用瀏覽器的 Token 登入。`--token` 可覆寫 session
+- API 與登入以瀏覽器的 TLS 握手連線（curl_cffi）；被 Cloudflare 擋下時會說明原因，不會代為通過真人驗證
 - **不**預設開 Cloudflare 繞過。需要時：`udl get … --cloudflare-bypass`（需 `uv sync --extra iwara` 或安裝 cloudscraper），GUI 有對應核取方塊且預設關閉
 - `X-Version` salt 在 `core/udl/extractors/iwara_xversion.py`；全部失敗會拋清楚錯誤
 - **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara」（瀏覽／首頁／訂閱）＋設定帳號區。詳見 `docs/iwara-browse.md`

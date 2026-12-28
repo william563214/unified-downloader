@@ -1462,6 +1462,7 @@ version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "curl-cffi" },
     { name = "keyring" },
     { name = "pillow" },
     { name = "pycryptodome" },
@@ -1497,6 +1498,7 @@ websockets = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "cloudscraper", marker = "extra == 'iwara'", specifier = ">=1.2.71" },
+    { name = "curl-cffi", specifier = ">=0.16.0,<0.17" },
     { name = "curl-cffi", marker = "extra == 'curl-cffi'", specifier = ">=0.10.0,<0.17" },
     { name = "curl-cffi", marker = "extra == 'network'", specifier = ">=0.10.0,<0.17" },
     { name = "keyring", specifier = ">=25.0.0" },

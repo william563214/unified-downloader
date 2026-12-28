@@ -3251,8 +3251,30 @@ async fn repair_fix(
 }
 
 async fn run_udl_json(app: &AppHandle, args: Vec<String>) -> Result<serde_json::Value, String> {
-    let (mut rx, _child) = spawn_udl(app, args)?;
+    run_udl_json_with_input(app, args, None).await
+}
+
+/// `input` goes to the core's stdin: other programs can read its arguments.
+async fn run_udl_json_with_input(
+    app: &AppHandle,
+    mut args: Vec<String>,
+    input: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let iwara = args.first().is_some_and(|a| a == "iwara");
+    if iwara {
+        append_proxy_ua_args(&mut args, &load_settings_file(app));
+    }
+    let (mut rx, mut child) = spawn_udl(app, args)?;
+    if let Some(input) = input {
+        child
+            .write(format!("{input}\n").as_bytes())
+            .map_err(|e| format!("send input: {e}"))?;
+    }
     let (stdout, stderr, code) = collect_stdout_json(&mut rx).await?;
+    // the core has cleared the login; tell the account section on screen
+    if iwara && stdout.contains("iwara_login_expired") {
+        let _ = app.emit("iwara-login-expired", ());
+    }
     // browse commands may return exit 1 with JSON error payload (e.g. CF 403)
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -3695,6 +3717,24 @@ async fn iwara_login(
 }
 
 #[tauri::command]
+async fn iwara_login_token(
+    app: AppHandle,
+    token: String,
+    cloudflare_bypass: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mut args = vec![
+        "iwara".into(),
+        "login".into(),
+        "--json".into(),
+        "--token-stdin".into(),
+    ];
+    if cloudflare_bypass.unwrap_or(false) {
+        args.push("--cloudflare-bypass".into());
+    }
+    run_udl_json_with_input(&app, args, Some(token.trim())).await
+}
+
+#[tauri::command]
 async fn iwara_logout(app: AppHandle) -> Result<serde_json::Value, String> {
     run_udl_json(
         &app,
@@ -3986,6 +4026,7 @@ pub fn run() {
             iwara_section_remove,
             iwara_section_fetch,
             iwara_login,
+            iwara_login_token,
             iwara_logout,
             iwara_whoami,
             iwara_import_following,
