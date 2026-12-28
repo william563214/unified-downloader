@@ -20,6 +20,7 @@ const never: SyncState = {
   enqueuedTotal: 0,
   failed: [],
   error: null,
+  skipped: [],
   incomplete: [],
 };
 

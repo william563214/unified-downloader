@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -266,6 +267,7 @@ class fake_site:
         self.videos = {}  # author -> [(id, private)], newest first
         self.calls = []
         self.replies = {}  # last part of the URL -> what to answer instead
+        self.budget = None  # requests until Iwara answers 429
 
     def post(self, author, *names, private=False):
         for name in names:
@@ -277,6 +279,10 @@ class fake_site:
     def request(self, method, url, headers=None, params=None, **kwargs):
         name = url.rsplit("/", 1)[-1]
         self.calls.append(name)
+        if self.budget is not None:
+            self.budget -= 1
+            if self.budget < 0:
+                return answer(429, {"message": "too many"})
         reply = self.replies.get(name)
         if isinstance(reply, Exception):
             raise reply
@@ -565,22 +571,26 @@ def test_a_login_rejected_during_the_sync_stops_it(conn, site, secrets):
 
 
 @pytest.mark.parametrize(
-    ("reply", "code"),
+    ("reply", "code", "tried"),
     [
-        ((403, BLOCK), "cloudflare_blocked"),
-        ((429, {"message": "too many"}), "iwara_rate_limited"),
-        (requests.ConnectionError("no route"), "iwara_unreachable"),
+        ((403, BLOCK), "cloudflare_blocked", 2),
+        ((429, {"message": "too many"}), "iwara_rate_limited", 1),
+        (requests.ConnectionError("no route"), "iwara_unreachable", 2),
     ],
 )
-def test_a_blocked_network_stops_the_sync(conn, site, secrets, reply, code):
+def test_a_blocked_network_stops_the_sync(conn, site, secrets, reply, code, tried):
     for key in ("a", "b", "c"):
         add_subscription(conn, kind="author", key=key)
     log_in(secrets)
     site.replies["videos"] = reply
     for key in ("a", "b", "c"):
         site.post(key, f"v-{key}")
-    assert errors(sync_site(conn)) == [code] * 3
-    assert site.count("videos") == 1
+    result = sync_site(conn)
+    assert errors(result) == [code] * 3
+    assert site.count("videos") == tried
+    assert [bool(r.get("skipped")) for r in result["results"]] == [n >= tried for n in range(3)]
+    # only what was tried counts as checked
+    assert len(checked(conn)) == tried
     assert queued(conn) == []
 
     del site.replies["videos"]
@@ -623,3 +633,133 @@ def test_a_problem_of_one_author_stops_nobody_else(conn, site, secrets):
     site.replies["broken"] = (500, "oops")
     sync_site(conn)
     assert queued(conn) == ["v-a", "v-z"]
+
+
+# ── everyone gets a turn ─────────────────────────────────────────────────────
+
+
+def checked(conn):
+    return {s.key for s in list_subscriptions(conn) if s.last_checked_at}
+
+
+def sync_order(result):
+    return [r["key"] for r in result["results"]]
+
+
+def later_sync(conn):
+    time.sleep(0.002)  # times are kept in milliseconds
+    return sync_site(conn)
+
+
+NO_ROUTE = requests.ConnectionError("timed out")
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"a1": NO_ROUTE},
+        {"a1": (403, BLOCK)},
+        {"a1": NO_ROUTE, "a4": (403, BLOCK)},
+        # next to each other, so they stop the first sync
+        {"a1": NO_ROUTE, "a2": (403, BLOCK)},
+        {f"a{n}": NO_ROUTE for n in range(5)},
+    ],
+)
+def test_authors_that_always_fail_do_not_keep_the_others_waiting(conn, site, broken):
+    keys = [f"a{n}" for n in range(8)]
+    for key in keys:
+        add_subscription(conn, kind="author", key=key)
+        site.post(key, f"{key}-0")
+    site.replies.update(broken)
+    healthy = [key for key in keys if key not in broken]
+    for n in range(1, 8):
+        later_sync(conn)
+        for key in keys:
+            site.post(key, f"{key}-{n}")
+    if len(broken) == 1:
+        # it stops nobody, and is tried once per sync
+        assert queued(conn) == sorted(f"{key}-{n}" for key in healthy for n in range(7))
+        assert site.count("a1") == 7
+    for _ in range(4):
+        later_sync(conn)
+    assert queued(conn) == sorted(f"{key}-{n}" for key in healthy for n in range(8))
+
+    site.replies.clear()
+    later_sync(conn)
+    assert queued(conn) == sorted(f"{key}-{n}" for key in keys for n in range(8))
+
+
+# one author takes two requests, so 12 are enough for six and the seventh fails: of
+# 7 or 14 authors always the same ones, if the interrupted one went to the end
+@pytest.mark.parametrize("budget", [2, 3, 12, 13])
+@pytest.mark.parametrize("count", [6, 7, 12, 14, 30])
+def test_a_limit_in_the_middle_of_every_sync_reaches_everyone(conn, site, budget, count):
+    keys = [f"a{n:02}" for n in range(count)]
+    for key in keys:
+        add_subscription(conn, kind="author", key=key)
+        site.post(key, f"{key}-0")
+    for n in range(1, 4):
+        site.budget = budget
+        later_sync(conn)
+        for key in keys:
+            site.post(key, f"{key}-{n}")
+    for _ in range(2 * count):
+        site.budget = budget
+        later_sync(conn)
+    assert queued(conn) == sorted(f"{key}-{n}" for key in keys for n in range(4))
+
+
+def test_an_author_that_is_always_limited_does_not_keep_the_others_waiting(conn, site):
+    keys = [f"a{n}" for n in range(6)]
+    for key in keys:
+        add_subscription(conn, kind="author", key=key)
+        site.post(key, f"v-{key}")
+    site.replies["a2"] = (429, {"message": "too many"})
+    for _ in range(3):
+        later_sync(conn)
+    assert queued(conn) == [f"v-{key}" for key in keys if key != "a2"]
+
+
+def test_an_outage_costs_two_requests(conn, site):
+    for n in range(20):
+        add_subscription(conn, kind="author", key=f"a{n:02}")
+        site.replies[f"a{n:02}"] = NO_ROUTE
+    result = sync_site(conn)
+    assert errors(result) == ["iwara_unreachable"] * 20
+    assert site.calls == ["a00", "a01"]
+    assert [r["key"] for r in result["results"] if not r.get("skipped")] == ["a00", "a01"]
+    assert checked(conn) == {"a00", "a01"}
+    later_sync(conn)
+    assert site.calls == ["a00", "a01", "a02", "a03"]
+
+
+def test_failures_with_an_answer_in_between_do_not_stop_the_sync(conn):
+    for key in ("a", "b", "c", "d", "e"):
+        add_subscription(conn, kind="author", key=key)
+    lost = "iwara_unreachable: could not reach Iwara (Timeout)"
+    result = sync(conn, a=[lost], b=["HTTP 404"], c=[lost], d=[["v"]], e=[lost])
+    assert not any(r.get("skipped") for r in result["results"])
+    assert queued(conn) == ["v"]
+
+
+def test_the_longest_unchecked_subscription_comes_first(conn):
+    everyone = {key: [[f"v-{key}"]] for key in ("a", "b", "c", "new")}
+    for key in ("a", "b", "c"):
+        add_subscription(conn, kind="author", key=key)
+    shown = [s.key for s in list_subscriptions(conn)]
+    assert shown == ["c", "b", "a"]
+    # a failure counts as a check, however it is reported
+    assert sync_order(sync(conn, **{**everyone, "a": [RuntimeError("x")]})) == ["a", "b", "c"]
+    stamps = {
+        "a": "2026-01-02 00:00:00",
+        "b": "2026-01-01 00:00:00.500",
+        "c": "2999-01-01 00:00:00",
+    }
+    assert checked(conn) == {"a", "b", "c"}
+    for key, stamp in stamps.items():
+        conn.execute(
+            "update iwara_subscriptions set last_checked_at = ? where key = ?", (stamp, key)
+        )
+    add_subscription(conn, kind="author", key="new")
+    # c: checked before the clock was put back
+    assert sync_order(sync(conn, **everyone)) == ["c", "new", "b", "a"]

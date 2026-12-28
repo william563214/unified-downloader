@@ -35,14 +35,16 @@ login_synced = 2  # and such a sync finished
 # pages with new videos that one sync reads to reach the last finished one
 catch_up_pages = 20
 
-# these concern the whole network, not one author; an HTTP 5xx, also
-# iwara_unreachable, can be about a single one
-shared_errors = (
+# the whole network, once two subscriptions in a row meet them; an HTTP 5xx, also
+# iwara_unreachable, is an answer about one
+network_errors = (
     "cloudflare_challenge:",
     "cloudflare_blocked:",
-    "iwara_rate_limited:",
     "iwara_unreachable: could not reach Iwara",
 )
+
+# last_checked_at; milliseconds keep the order of quick syncs
+_now = "strftime('%Y-%m-%d %H:%M:%f', 'now')"
 
 
 class iwara_sync_busy(RuntimeError):
@@ -602,9 +604,9 @@ def sync_subscription(
     if used_login:
         login_level = login_synced if finished and logged_in else login_used
     conn.execute(
-        """
+        f"""
         update iwara_subscriptions
-        set last_checked_at = datetime('now'),
+        set last_checked_at = {_now},
             last_seen_video_id = coalesce(?, last_seen_video_id),
             login_level = max(login_level, ?),
             new_count = (
@@ -646,12 +648,22 @@ def sync_all_subscriptions(
     quality: str | None = None,
 ) -> dict[str, Any]:
     with _sync_lock(conn):
+        started = conn.execute(f"select {_now}").fetchone()[0]
         subs = list_subscriptions(conn, enabled_only=True)
+        # longest unchecked first, so a sync that stops early goes on there next time;
+        # a time in the future (the clock was put back) says nothing
+        subs.sort(
+            key=lambda s: (
+                s.last_checked_at if s.last_checked_at and s.last_checked_at <= started else "",
+                s.id,
+            )
+        )
         results = []
         blocked: str | None = None
+        network_failures = 0
         for sub in subs:
             if blocked:
-                results.append(_failed(sub, blocked))
+                results.append({**_failed(sub, blocked), "skipped": True})
                 continue
             try:
                 result = sync_subscription(
@@ -667,13 +679,28 @@ def sync_all_subscriptions(
             except Exception as exc:  # noqa: BLE001
                 # one broken subscription must not stop the others
                 conn.rollback()
+                conn.execute(
+                    f"update iwara_subscriptions set last_checked_at = {_now} where id = ?",
+                    (sub.id,),
+                )
+                conn.commit()
                 result = _failed(sub, str(exc) or type(exc).__name__)
             results.append(result)
             error = str(result["error"] or "")
             login_failure = browser.extractor.login_failure
+            network_failures = network_failures + 1 if error.startswith(network_errors) else 0
+            rate_limited = error.startswith("iwara_rate_limited:")
             # every further request would meet the same obstacle
-            if login_failure or error.startswith(shared_errors):
+            if login_failure or rate_limited or network_failures == 2:
                 blocked = error
+            if rate_limited and len(results) > 1:
+                # the ones before used up the limit, maybe every time: it goes first next
+                # time. Limited as the first one, it does count as checked
+                conn.execute(
+                    "update iwara_subscriptions set last_checked_at = ? where id = ?",
+                    (sub.last_checked_at, sub.id),
+                )
+                conn.commit()
             if login_failure:
                 # there was a login: once it is gone, the next syncs must still say so
                 conn.execute(

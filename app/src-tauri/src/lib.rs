@@ -3479,6 +3479,8 @@ struct IwaraSyncState {
     enqueued_total: u64,
     /// subscriptions that failed
     failed: Vec<String>,
+    /// subscriptions without a turn, as the sync stopped before them
+    skipped: Vec<String>,
     /// first error
     error: Option<String>,
     /// subscriptions with more new videos than one sync reads
@@ -3541,9 +3543,13 @@ fn iwara_sync_outcome(
             &[]
         }
     };
-    state.subscriptions = rows.len();
     for row in rows {
         let key = row["key"].as_str().unwrap_or("?");
+        if row["skipped"] == true {
+            state.skipped.push(key.into());
+            continue;
+        }
+        state.subscriptions += 1;
         if row["incomplete"] == true {
             state.incomplete.push(key.into());
         }
@@ -3554,7 +3560,7 @@ fn iwara_sync_outcome(
     }
     // a manual sync restarts the interval only when it got something done; a
     // failed automatic one always does, or it would run again at once
-    if !auto && state.error.is_some() && state.failed.len() == rows.len() {
+    if !auto && state.error.is_some() && state.failed.len() == state.subscriptions {
         state.timer_from = previous.timer_from;
     }
     state
@@ -4284,6 +4290,10 @@ mod tests {
         let more = serde_json::json!({"key": "c", "error": null, "incomplete": true});
         let state = iwara_sync_outcome(&before, &payload(&[&ok, &more]), true, 9);
         assert_eq!((state.incomplete, state.error), (vec!["c".to_string()], None));
+        let late = serde_json::json!({"key": "d", "error": "HTTP 403", "skipped": true});
+        let state = iwara_sync_outcome(&before, &payload(&[&bad, &late]), false, 9);
+        assert_eq!((state.subscriptions, state.timer_from), (1, Some(1)));
+        assert_eq!((state.failed, state.skipped), (vec!["b".to_string()], vec!["d".to_string()]));
         let state = iwara_sync_outcome(&before, &offline, true, 9);
         assert_eq!(state.error.as_deref(), Some("udl exited Some(1): boom"));
         let odd = Ok(serde_json::json!({"ok": false, "error": "no"}));

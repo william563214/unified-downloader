@@ -9,6 +9,8 @@ export type SyncState = {
   enqueuedTotal: number;
   /** subscriptions that failed */
   failed: string[];
+  /** subscriptions without a turn, as the sync stopped before them */
+  skipped: string[];
   /** first error */
   error: string | null;
   /** subscriptions with more new videos than one sync reads */

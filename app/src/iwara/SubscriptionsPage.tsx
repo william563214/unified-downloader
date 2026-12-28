@@ -193,6 +193,7 @@ export function SubscriptionsPage({
   }
 
   const failed = syncState?.failed ?? [];
+  const skipped = syncState?.skipped ?? [];
   const incomplete = syncState?.incomplete ?? [];
   const names = (keys: string[]) =>
     keys.slice(0, 3).join("、") + (keys.length > 3 ? "…" : "");
@@ -286,6 +287,11 @@ export function SubscriptionsPage({
             ? `${failed.length} 個訂閱同步失敗（${names(failed)}）：`
             : "同步失敗："}
           {humanizeError(syncState.error)}
+        </p>
+      ) : null}
+      {skipped.length > 0 ? (
+        <p className="muted">
+          {`同步提早停止，${skipped.length} 個訂閱這次沒輪到（${names(skipped)}），下次優先檢查`}
         </p>
       ) : null}
       {error ? <p className="error-text">{error}</p> : null}
