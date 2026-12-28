@@ -228,3 +228,31 @@ def test_requeue_clears_old_error(conn):
     update_queue_status(conn, "j1", "queued")
     job = load_queue_job(conn, "j1")
     assert job.error_message is None and job.finished_at is None
+
+
+def test_only_writes_change_the_queue_files(env, tmp_path):
+    """the GUI skips starting the core while size and time of these files stay the same"""
+    db = tmp_path / "q.sqlite3"
+
+    def stamp():
+        stats = [f.stat() for f in (db, tmp_path / "q.sqlite3-wal") if f.exists()]
+        return [(s.st_size, s.st_mtime_ns) for s in stats]
+
+    def ask():
+        cmd = udl("queue", "schedule", "status", "--json", "--jobs")
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        return stamp()
+
+    idle = ask()
+    assert ask() == idle
+
+    # a running download or the MCP server keeps the database open
+    other = connect(env["UDL_DB"])
+    add_queue_jobs(other, [{"id": "j1", "url": "u", "output_dir": "o"}])
+    added = stamp()
+    assert added != idle
+    assert ask() == added
+
+    update_queue_status(other, "j1", "paused")
+    assert stamp() != added
+    other.close()

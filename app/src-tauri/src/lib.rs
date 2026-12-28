@@ -3,8 +3,9 @@
 mod hotkey;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -2748,6 +2749,38 @@ async fn queue_list(
         .map_err(|e| format!("parse queue JSON: {e}; raw={stdout}; err={stderr}"))
 }
 
+/// Same location rules as core/udl/paths.py.
+fn queue_db_path(
+    env: impl Fn(&str) -> Option<OsString>,
+    default_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(db) = env("UDL_DB") {
+        return Some(db.into());
+    }
+    let dir = env("UDL_DATA_DIR").map(PathBuf::from).or(default_dir)?;
+    Some(dir.join("udl.sqlite3"))
+}
+
+/// Size and time of the queue database: unchanged means no process wrote to it.
+fn queue_file_stamp(db: &Path) -> Option<String> {
+    // the core opens the resolved path, so -wal is next to the real file
+    let db = fs::canonicalize(db).ok()?;
+    // while the database is open, new writes only go to its -wal file
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    let stat = |path: PathBuf| {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    Some(format!("{:?} {:?}", stat(db)?, stat(wal.into())))
+}
+
+#[tauri::command]
+async fn queue_stamp(app: AppHandle) -> Option<String> {
+    let db = queue_db_path(|key| std::env::var_os(key), app_data_dir(&app).ok())?;
+    queue_file_stamp(&db)
+}
+
 #[tauri::command]
 async fn schedule_status(
     app: AppHandle,
@@ -3922,6 +3955,7 @@ pub fn run() {
             host_limits_list,
             host_limits_reset,
             queue_list,
+            queue_stamp,
             schedule_status,
             schedule_list,
             schedule_set,
@@ -3971,4 +4005,73 @@ pub fn run() {
                 stop_children_on_exit(app);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("udl-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn queue_db_path_follows_the_core_rules() {
+        let path = |vars: &[(&str, &str)]| {
+            queue_db_path(
+                |key| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.into()),
+                Some("app".into()),
+            )
+        };
+        assert_eq!(path(&[]), Some(Path::new("app").join("udl.sqlite3")));
+        let data = ("UDL_DATA_DIR", "data");
+        assert_eq!(path(&[data]), Some(Path::new("data").join("udl.sqlite3")));
+        assert_eq!(path(&[data, ("UDL_DB", "q.db")]), Some("q.db".into()));
+    }
+
+    #[test]
+    fn queue_file_stamp_changes_with_either_file() {
+        let dir = temp_dir();
+        let db = dir.join("udl.sqlite3");
+        assert_eq!(queue_file_stamp(&db), None);
+
+        fs::write(&db, "a").unwrap();
+        let mut seen = vec![queue_file_stamp(&db).unwrap()];
+        assert_eq!(queue_file_stamp(&db).as_ref(), seen.last());
+
+        fs::write(&db, "ab").unwrap();
+        seen.push(queue_file_stamp(&db).unwrap());
+        let wal = dir.join("udl.sqlite3-wal");
+        fs::write(&wal, "a").unwrap();
+        seen.push(queue_file_stamp(&db).unwrap());
+        // a full -wal is overwritten from the start: same size, new time
+        let file = fs::File::options().write(true).open(&wal).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        seen.push(queue_file_stamp(&db).unwrap());
+
+        for pair in seen.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_file_stamp_finds_the_wal_of_a_linked_database() {
+        let dir = temp_dir();
+        let real = dir.join("real.sqlite3");
+        let link = dir.join("udl.sqlite3");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // broken link: null, so the core is asked every time
+        assert_eq!(queue_file_stamp(&link), None);
+
+        fs::write(&real, "a").unwrap();
+        let before = queue_file_stamp(&link).unwrap();
+        fs::write(dir.join("real.sqlite3-wal"), "a").unwrap();
+        assert_ne!(queue_file_stamp(&link).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
