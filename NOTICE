@@ -48,6 +48,11 @@ upstream copyright and were adapted under compatible licenses.
   via `udl.secrets` (OS keychain); access token refresh uses `POST /user/token`.
   `X-Version` salts live in `iwara_xversion.py` as documented constants and
   raise a clear error when all salts are rejected (site rotation).
+  Telling Cloudflare's refusals from the site's own 403, token sign-in and
+  ending a revoked login follow the behaviour of upstream v1.6.6–v1.6.7
+  (commits f0747c3, 2d7e0cf, cfac076, b51e5d5), reimplemented here.
+  API and login requests use `curl_cffi` with a Chrome TLS handshake; it never
+  solves a challenge or changes the IP address.
   Cloudflare challenge bypass (`cloudscraper`) is **opt-in / off by default**.
   Upstream README also lists extra packaging usage terms outside the MIT
   LICENSE file; those are not part of the MIT grant and are noted here only.
@@ -227,7 +232,7 @@ app bundle by default; the optional download is user-initiated.
   curl_cffi, optional websockets). This is **not** a copy of yt-dlp sources;
   proxy, User-Agent, and rate limits are centralized in `udl.network`.
   curl_cffi browser impersonation is **opt-in / off by default** (same policy
-  as Cloudflare challenge bypass). No paywall, VIP, ToS, or DRM bypass.
+  as Cloudflare challenge bypass), except for the Iwara API as noted above. No paywall, VIP, ToS, or DRM bypass.
 
 ### omniget adaptive concurrency — `core/udl/network/adaptive.py`
 - Upstream inspiration: https://github.com/OpenSelena/omniget
@@ -264,6 +269,15 @@ app bundle by default; the optional download is user-initiated.
   only concepts and documented field forms are reimplemented under GPL-3.0-or-later.
 
 ## Runtime dependencies (not ported into this tree)
+
+### curl_cffi — `curl_cffi`
+- Upstream: https://github.com/lexiforest/curl_cffi
+- License: MIT (Copyright (c) 2018 multippt, 2022 curl_cffi developers)
+- Notes: Used for Iwara API and login requests, and for the opt-in
+  `--impersonate` handler. Its wheels include curl-impersonate (MIT;
+  https://github.com/lexiforest/curl-impersonate), which is built from curl
+  (curl license), BoringSSL and other permissively licensed libraries.
+  Bundled in the packaged sidecar; no sources are vendored.
 
 ### Model Context Protocol Python SDK — `mcp` (optional extra)
 - Upstream: https://github.com/modelcontextprotocol/python-sdk

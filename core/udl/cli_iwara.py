@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from udl.extractors.iwara_auth import iwara_auth_error
+from udl.extractors.iwara import iwara_access_error
 from udl.extractors.iwara_auth import login as iwara_login
+from udl.extractors.iwara_auth import login_with_token as iwara_login_with_token
 from udl.extractors.iwara_auth import logout as iwara_logout
 from udl.extractors.iwara_auth import whoami as iwara_whoami
 from udl.extractors.iwara_browse import annotate_local_status, iwara_browser
@@ -34,7 +35,9 @@ from udl.store.iwara_subs import (
 )
 
 
-def add_iwara_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_iwara_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> argparse._SubParsersAction[argparse.ArgumentParser]:
     p_iwara = sub.add_parser(
         "iwara",
         help="Iwara browse search subscribe sync login",
@@ -44,6 +47,11 @@ def add_iwara_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     p_login = iw_sub.add_parser("login", help="login and store tokens in OS keychain")
     p_login.add_argument("--email", default=None, help="email or username")
     p_login.add_argument("--password", default=None, help="password (prefer prompt)")
+    p_login.add_argument(
+        "--token-stdin",
+        action="store_true",
+        help="read the token of a signed-in browser from a prompt or stdin",
+    )
     p_login.add_argument("--cloudflare-bypass", action="store_true")
     p_login.add_argument("--json", action="store_true")
 
@@ -238,6 +246,7 @@ def add_iwara_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     p_sec_fetch.add_argument("--limit", type=int, default=32)
     p_sec_fetch.add_argument("--cloudflare-bypass", action="store_true")
     p_sec_fetch.add_argument("--token", default=None)
+    return iw_sub
 
 
 def _filters_from_ns(args: argparse.Namespace):
@@ -304,23 +313,30 @@ def cmd_iwara(args: argparse.Namespace) -> int:
     if cmd == "login":
         email = (args.email or "").strip()
         password = args.password
-        if not email:
+        token = ""
+        if args.token_stdin:
+            # never an argument: other programs can read those
+            if sys.stdin.isatty():
+                token = getpass.getpass("Iwara token: ")
+            else:
+                token = sys.stdin.readline()
+        elif not email:
             try:
                 email = input("Iwara email/username: ").strip()
             except EOFError:
                 email = ""
-        if not password:
+        if not password and not args.token_stdin:
             try:
                 password = getpass.getpass("Iwara password: ")
             except EOFError:
                 password = ""
         try:
-            account = iwara_login(
-                email,
-                password or "",
-                use_cloudflare_bypass=bool(args.cloudflare_bypass),
-            )
-        except iwara_auth_error as exc:
+            bypass = bool(args.cloudflare_bypass)
+            if args.token_stdin:
+                account = iwara_login_with_token(token, use_cloudflare_bypass=bypass)
+            else:
+                account = iwara_login(email, password or "", use_cloudflare_bypass=bypass)
+        except iwara_access_error as exc:
             _print({"ok": False, "error": str(exc)}, as_json=as_json)
             return 1
         payload = {"ok": True, "account": account.to_dict()}
@@ -337,7 +353,7 @@ def cmd_iwara(args: argparse.Namespace) -> int:
             account = iwara_whoami(
                 use_cloudflare_bypass=bool(args.cloudflare_bypass),
             )
-        except iwara_auth_error as exc:
+        except iwara_access_error as exc:
             _print({"ok": False, "error": str(exc), "logged_in": False}, as_json=as_json)
             return 1
         payload = {"ok": True, **account.to_dict()}
@@ -356,7 +372,7 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                     use_cloudflare_bypass=bool(args.cloudflare_bypass),
                     max_pages=int(args.max_pages),
                 )
-            except iwara_auth_error as exc:
+            except iwara_access_error as exc:
                 _print({"ok": False, "error": str(exc)}, as_json=as_json)
                 return 1
             if args.sync:

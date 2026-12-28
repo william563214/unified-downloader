@@ -208,7 +208,8 @@ def import_following_authors(
 
     account = whoami(use_cloudflare_bypass=use_cloudflare_bypass)
     if not account.logged_in or not account.user_id:
-        raise iwara_auth_error("Login required to import following")
+        message = account.warning or "iwara_login_required: login required to import following"
+        raise iwara_auth_error(*message.split(": ", 1))
 
     rows = list_following(
         account.user_id,

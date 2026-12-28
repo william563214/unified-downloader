@@ -17,6 +17,8 @@ _qrcode_mods = collect_submodules("qrcode")
 # Pillow plugins used when rendering QR PNG for bilibili login
 _pil_mods = collect_submodules("PIL")
 _udl_mods = collect_submodules("udl")
+# browser TLS for the Iwara API; its extension module loads through cffi
+_curl_mods = collect_submodules("curl_cffi", filter=lambda name: ".cli" not in name)
 # optional MCP extra (stdio server for AI clients); ignore if not installed
 try:
     _mcp_mods = collect_submodules("mcp")
@@ -52,6 +54,7 @@ a = Analysis(
         "PIL",
         "PIL.Image",
         "PIL.PngImagePlugin",
+        "_cffi_backend",
         "Crypto",
         "Crypto.Cipher",
         "Crypto.Cipher.AES",
@@ -61,6 +64,7 @@ a = Analysis(
         "Crypto.Util.Counter",
     ]
     + _udl_mods
+    + _curl_mods
     + _keyring_mods
     + _jaraco_mods
     + _qrcode_mods

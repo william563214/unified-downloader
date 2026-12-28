@@ -583,7 +583,12 @@ class iwara_browser:
                 "stream_url": stream_url,
                 "quality": quality,
                 "canonical_url": f"{iwara_origin}/video/{video_id}",
-                "headers": self._ext._download_headers(),
+                # printed as JSON: never the login token
+                "headers": {
+                    k: v
+                    for k, v in self._ext._download_headers().items()
+                    if k != "Authorization"
+                },
             }
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc), "video_id": video_id}

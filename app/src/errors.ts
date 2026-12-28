@@ -11,6 +11,21 @@ const code_messages: Record<string, string> = {
   paywall: "此內容受付費／大會員限制，無法下載",
   region_locked: "此內容有地區限制，無法下載",
   cloudflare: "遇到 Cloudflare 挑戰；可在設定中選用繞過（預設關閉）",
+  cloudflare_challenge:
+    "Cloudflare 要求真人驗證，程式無法代為通過。請換一個網路或代理節點；若只有登入被擋，可改用 Token 登入",
+  cloudflare_blocked:
+    "Cloudflare 封鎖了目前的網路。請換一個網路或代理節點；若只有登入被擋，可改用 Token 登入",
+  iwara_forbidden:
+    "Iwara 不允許目前的身分檢視此內容；若為私有或好友限定，請登入有權限的帳號",
+  iwara_login_expired: "Iwara 登入已失效並已登出，請重新登入",
+  iwara_login_required: "請先登入 Iwara",
+  iwara_unreachable: "Iwara 沒有正常回應，請檢查網路後重試；登入狀態不受影響",
+  iwara_bad_login: "Iwara 帳號或密碼錯誤",
+  iwara_login_refused: "Iwara 拒絕這次登入，請稍後再試或改用 Token 登入",
+  iwara_rate_limited: "登入嘗試次數過多，請稍後再試",
+  iwara_token_invalid:
+    "Iwara 不接受這個 Token，請在已登入的瀏覽器重新複製 token 的值（不是 accessToken）",
+  iwara_token_expired: "這個 Token 已過期，請在瀏覽器重新登入後再複製",
   mega_tool_missing: "找不到 MEGA 工具，請安裝 megatools 或 MEGAcmd（或改用內建後端）",
   mega_quota: "MEGA 傳輸配額已用盡，請等待重置（不支援繞過）",
   mega_integrity: "MEGA 檔案完整性檢查失敗（CBC-MAC）",
@@ -62,6 +77,9 @@ export function humanizeError(
   }
   const raw = (message || "").trim();
   if (!raw) return "發生未知錯誤";
+  // the core starts these messages with the code
+  const named = raw.match(/\b((?:iwara|cloudflare)_[a-z_]+):/);
+  if (named && code_messages[named[1]]) return code_messages[named[1]];
   for (const [re, text] of text_patterns) {
     if (re.test(raw)) return text;
   }
