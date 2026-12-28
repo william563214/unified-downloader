@@ -1938,6 +1938,11 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
     )
     if not args.json:
         print(f"done: ok={ok} failed={failed}", file=sys.stderr)
+        for video in ((meta_dict or {}).get("extra") or {}).get("skipped") or []:
+            print(
+                f"skipped: {video['title']} ({video['id']}): {video['reason']}",
+                file=sys.stderr,
+            )
 
     return 0 if failed == 0 else 1
 

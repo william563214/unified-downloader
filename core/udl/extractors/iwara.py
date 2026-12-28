@@ -16,6 +16,7 @@ Cloudflare challenge bypass (cloudscraper) is opt-in and off by default.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlparse
@@ -46,6 +47,11 @@ iwara_origin = "https://www.iwara.tv"
 # which 30 s would cut short on a slow proxy; _curl_session ends a stalled one
 iwara_timeout = (30.0, 60.0)
 iwara_stall_seconds = 30
+# one video of a list that keeps answering 5xx: later tries, seconds before each
+# round, and how many such videos a list may leave out
+iwara_video_retries = 2
+iwara_retry_pause = 2.0
+iwara_max_skipped = 3
 iwara_max_pages = 100
 iwara_page_limit = 32
 # quality ladder matches upstream VideoApiMixin._pick_download_quality
@@ -124,6 +130,14 @@ class iwara_access_error(RuntimeError):
 
 class iwara_unavailable_error(iwara_access_error):
     """no answer, or one that only says to come back later: 429 and 5xx."""
+
+
+class iwara_server_error(iwara_unavailable_error):
+    """HTTP 5xx: the only failure that one broken video can cause by itself."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__("iwara_unreachable", f"Iwara is not working (HTTP {status})")
+        self.status = status
 
 
 class iwara_forbidden_error(RuntimeError):
@@ -347,9 +361,7 @@ class iwara_extractor(extractor):
                     "iwara_rate_limited", "too many requests (HTTP 429); wait and retry"
                 )
             if resp.status_code >= 500:
-                raise iwara_unavailable_error(
-                    "iwara_unreachable", f"Iwara is not working (HTTP {resp.status_code})"
-                )
+                raise iwara_server_error(resp.status_code)
         except iwara_access_error:
             resp.close()
             raise
@@ -434,8 +446,10 @@ class iwara_extractor(extractor):
             try:
                 data = self._get_json(f"{root}/video/{video_id}")
             except iwara_unavailable_error as exc:
-                # the other host may work, but only this answer counts otherwise
-                error = error or exc
+                # the other host may work, but only this answer counts otherwise;
+                # a 5xx gives way to a failure that is not about this video
+                if error is None or isinstance(error, iwara_server_error):
+                    error = exc
                 continue
             except iwara_access_error:
                 raise
@@ -482,7 +496,8 @@ class iwara_extractor(extractor):
                     return [item for item in data if isinstance(item, dict)]
                 last_error = f"empty or non-list file sources: {data!r}"
             except iwara_unavailable_error as exc:
-                unavailable = exc
+                if unavailable is None or isinstance(unavailable, iwara_server_error):
+                    unavailable = exc
             except RuntimeError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -657,7 +672,7 @@ class iwara_extractor(extractor):
 
     def _resolve_playlist(self, playlist_id: str) -> extract_result:
         title, stubs = self._list_playlist_videos(playlist_id)
-        files = self._files_from_stubs(
+        files, skipped = self._files_from_stubs(
             stubs,
             relative_dir=sanitize_filename(title),
             collection=title,
@@ -678,7 +693,7 @@ class iwara_extractor(extractor):
                 title=title,
                 collection=title,
                 collection_id=playlist_id,
-                extra={"file_count": len(files)},
+                extra={"file_count": len(files), "skipped": skipped},
             ),
         )
 
@@ -686,7 +701,7 @@ class iwara_extractor(extractor):
         user_id = self._get_user_id(username)
         stubs = self._list_user_videos(user_id)
         folder = sanitize_filename(username)
-        files = self._files_from_stubs(
+        files, skipped = self._files_from_stubs(
             stubs,
             relative_dir=folder,
             collection=username,
@@ -708,7 +723,7 @@ class iwara_extractor(extractor):
                 author=username,
                 collection=username,
                 collection_id=user_id,
-                extra={"file_count": len(files)},
+                extra={"file_count": len(files), "skipped": skipped},
             ),
         )
 
@@ -719,33 +734,66 @@ class iwara_extractor(extractor):
         relative_dir: str,
         collection: str | None = None,
         collection_id: str | None = None,
-    ) -> list[extracted_file]:
-        files: list[extracted_file] = []
+    ) -> tuple[list[extracted_file], list[dict[str, str]]]:
+        """the files, and the videos left out because Iwara keeps answering 5xx.
+
+        A video is left out only when it alone is broken. The job fails when two
+        fail with no working video in between, when more than ``iwara_max_skipped``
+        fail, when a working one stopped working, and on any other failure that
+        is not about the video.
+        """
+        videos = [(vid, stub) for stub in stubs if (vid := self._stub_id(stub))]
+        files: dict[int, extracted_file] = {}
         errors: list[str] = []
-        for stub in stubs:
-            vid = self._stub_id(stub)
-            if not vid:
-                continue
-            try:
-                info = self._get_video_info(vid)
-                extracted = self._file_from_video_info(
-                    info,
-                    collection=collection,
-                    collection_id=collection_id,
-                )
-                extracted.relative_dir = relative_dir
-                files.append(extracted)
-            except iwara_access_error:
-                # not about this video: fail the job instead of dropping the video
-                raise
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{vid}: {exc}")
-                continue
+        broken: dict[int, iwara_server_error] = {}
+
+        def load(index: int) -> None:
+            extracted = self._file_from_video_info(
+                self._get_video_info(videos[index][0]),
+                collection=collection,
+                collection_id=collection_id,
+            )
+            extracted.relative_dir = relative_dir
+            files[index] = extracted
+
+        for attempt in range(1 + iwara_video_retries):
+            todo = sorted(broken) if attempt else range(len(videos))
+            if attempt and todo:
+                time.sleep(iwara_retry_pause)
+            previous_broken = False
+            for index in todo:
+                try:
+                    load(index)
+                    previous_broken = False
+                except iwara_server_error as exc:
+                    broken[index] = exc
+                    if not attempt and (previous_broken or len(broken) > iwara_max_skipped):
+                        raise
+                    previous_broken = True
+                    continue
+                except iwara_access_error:
+                    # not about this video: fail the job instead of dropping the video
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{videos[index][0]}: {exc}")
+                broken.pop(index, None)
+        if broken:
+            if not files:
+                raise next(iter(broken.values()))
+            load(max(files))  # raises when Iwara as a whole stopped working meanwhile
         if not files and errors:
             raise RuntimeError(
                 "no downloadable videos; first errors: " + "; ".join(errors[:3])
             )
-        return files
+        skipped = [
+            {
+                "id": videos[index][0],
+                "title": str(videos[index][1].get("title") or videos[index][0]),
+                "reason": f"HTTP {exc.status}",
+            }
+            for index, exc in sorted(broken.items())
+        ]
+        return [files[index] for index in sorted(files)], skipped
 
 
 def _int_or_none(value: Any) -> int | None:

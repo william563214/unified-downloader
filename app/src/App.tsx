@@ -18,7 +18,7 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newJobId } from "./jobTypes";
+import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
@@ -722,6 +722,7 @@ export default function App() {
               ...job,
               site: String(line.site ?? job.site),
               title: String(line.title ?? job.title),
+              skipped: skippedVideos(line.metadata),
             };
           }
           if (ev === "file") {
@@ -1323,7 +1324,10 @@ export default function App() {
       notifiedRef.current.add(key);
       if (!settings.notificationsEnabled) continue;
       if (job.status === "done") {
-        void notifyJob("下載完成", `${job.site} · ${job.title}`);
+        void notifyJob(
+          "下載完成",
+          [job.site, job.title, job.skipped].filter(Boolean).join(" · "),
+        );
       } else {
         void notifyJob("下載失敗", `${job.site} · ${job.message || job.title}`);
       }
@@ -2608,6 +2612,7 @@ export default function App() {
                   {(row.tags || []).length > 0 && (
                     <p className="hint">標籤：{(row.tags || []).join(", ")}</p>
                   )}
+                  {skippedVideos(row) && <p className="hint">{skippedVideos(row)}</p>}
                   {(row.files || []).length > 0 && (
                     <ul className="files">
                       {(row.files || []).slice(0, 8).map((f, idx) => (

@@ -582,8 +582,7 @@ def test_a_slow_answer_is_waited_for_and_a_stalled_one_is_not(local_server, monk
 UNAVAILABLE = [
     (requests.ConnectionError("down"), "iwara_unreachable"),
     (requests.ReadTimeout("slow"), "iwara_unreachable"),
-    (answer(500, {"message": "errors.internal"}), "iwara_unreachable"),
-    (answer(503, "<h1>Service Unavailable</h1>"), "iwara_unreachable"),
+    (answer(503, CHALLENGE, cf_mitigated="challenge"), "cloudflare_challenge"),
     (answer(429, "error code: 1015", Server="cloudflare"), "iwara_rate_limited"),
 ]
 GONE = [
@@ -624,6 +623,119 @@ def test_a_list_leaves_out_what_is_gone_or_private(serve, reply):
         serve(**listing(two=answers))
         result = iwara.iwara_extractor().resolve("https://www.iwara.tv/playlist/list")
         assert [f.meta["video_id"] for f in result.files] == ["one"]
+
+
+BROKEN = answer(500, {"message": "errors.internal"})
+
+
+@pytest.fixture
+def pauses(monkeypatch):
+    taken = []
+    monkeypatch.setattr(iwara.time, "sleep", taken.append)
+    return taken
+
+
+def videos(states):
+    """a playlist of v0, v1, …: "+" works, "-" is gone, "a" / "f" answers 5xx."""
+    stubs = [{"id": f"v{n}", "title": f"Video {n}"} for n in range(len(states))]
+    routes = {"list": answer(200, {"title": "L", "results": stubs})}
+    for n, state in enumerate(states):
+        info = {"id": f"v{n}", "fileUrl": f"https://files.iwara.tv/file/s{n}?expires=1"}
+        sources = [{"name": "Source", "src": {"download": f"//cdn/{n}.mp4"}}]
+        routes[f"v{n}"] = {"a": BROKEN, "-": GONE[0]}.get(state, answer(200, info))
+        routes[f"s{n}"] = BROKEN if state == "f" else answer(200, sources)
+    return routes
+
+
+def resolve_list(page="playlist/list"):
+    result = iwara.iwara_extractor().resolve(f"https://www.iwara.tv/{page}")
+    return [f.meta["video_id"] for f in result.files], result.metadata.extra["skipped"]
+
+
+@pytest.mark.parametrize("page", ["playlist/list", "profile/someone"])
+@pytest.mark.parametrize("step", ["two", "f2"])
+def test_one_broken_video_is_left_out_and_named(serve, pauses, page, step):
+    session = serve(**listing(**{step: BROKEN}))
+    assert resolve_list(page) == (["one"], [{"id": "two", "title": "two", "reason": "HTTP 500"}])
+    asked = [name for name, _ in session.calls]
+    assert asked.count(step) == 2 * 3  # two hosts or signatures, tried three times
+    assert asked.count("one") == 2  # once more, to see that Iwara still works
+    assert pauses == [2.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    ("states", "left_out"),
+    [("a++", [0]), ("+a+f+", [1, 3]), ("++f", [2]), ("+a+a+a+", [1, 3, 5]), ("+-a+", [2])],
+)
+def test_separate_broken_videos_are_left_out(serve, pauses, states, left_out):
+    serve(**videos(states))
+    kept, skipped = resolve_list()
+    assert kept == [f"v{n}" for n, state in enumerate(states) if state == "+"]
+    assert [video["title"] for video in skipped] == [f"Video {n}" for n in left_out]
+
+
+@pytest.mark.parametrize("states", ["+aa+", "+af+", "+a-a+", "+a+a+a+a+", "a", "-a"])
+def test_a_common_cause_fails_the_list(serve, pauses, states):
+    session = serve(**videos(states + "+" * 20 if "+" in states else states))
+    with pytest.raises(iwara.iwara_server_error, match="iwara_unreachable"):
+        resolve_list()
+    if "+" in states:  # given up at once: no retries, nothing asked after it
+        assert pauses == []
+        assert f"v{len(states)}" not in [name for name, _ in session.calls]
+
+
+@pytest.mark.parametrize("step", ["v1", "s1"])
+def test_a_video_that_recovers_keeps_its_place(serve, pauses, step):
+    routes = videos("+++")
+    # both hosts or signatures fail twice, then it works
+    serve(**{**routes, step: [BROKEN] * 4 + [routes[step]]})
+    assert resolve_list() == (["v0", "v1", "v2"], [])
+
+
+def test_a_video_that_turns_out_to_be_gone_is_not_called_broken(serve, pauses):
+    serve(**{**videos("+a+"), "v1": [BROKEN, BROKEN, GONE[0]]})
+    assert resolve_list() == (["v0", "v2"], [])
+
+
+def test_iwara_failing_from_the_last_video_on_fails_the_list(serve, pauses):
+    routes = videos("++a")
+    serve(**{**routes, "v1": [routes["v1"], BROKEN]})
+    with pytest.raises(iwara.iwara_server_error):
+        resolve_list()
+
+
+@pytest.mark.parametrize("step", ["v1", "s1"])
+@pytest.mark.parametrize(("reply", "code"), UNAVAILABLE)
+def test_a_5xx_does_not_hide_a_common_cause(serve, pauses, step, reply, code):
+    # from the other host or signature, in either order, and from a later try
+    for replies in ([BROKEN, reply, BROKEN], [reply, BROKEN], [BROKEN, BROKEN, reply]):
+        serve(**{**videos("+++"), step: replies})
+        with pytest.raises(iwara.iwara_access_error) as caught:
+            resolve_list()
+        assert caught.value.code == code
+        assert not isinstance(caught.value, iwara.iwara_server_error)
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_the_job_says_which_video_was_left_out(
+    serve, pauses, monkeypatch, tmp_path, capsys, as_json
+):
+    serve(**videos("+a+"))
+    monkeypatch.setattr(iwara.iwara_extractor, "download", lambda *_a, **_k: (2, 0))
+    db = str(tmp_path / "t.sqlite3")
+    argv = ["--db", db, "get", "https://www.iwara.tv/playlist/list", "-o", str(tmp_path / "out")]
+    assert main([*argv, *(["--json"] if as_json else [])]) == 0
+    captured = capsys.readouterr()
+    skipped = [{"id": "v1", "title": "Video 1", "reason": "HTTP 500"}]
+    if as_json:
+        events = [json.loads(line) for line in captured.out.splitlines()]
+        job = next(event for event in events if event["ev"] == "job")
+        assert job["files"] == 2
+        assert job["metadata"]["extra"]["skipped"] == skipped
+    else:
+        assert "skipped: Video 1 (v1): HTTP 500" in captured.err
+    assert main(["--db", db, "history", "list", "--json"]) == 0
+    assert '"Video 1"' in capsys.readouterr().out
 
 
 def test_the_second_host_can_answer_but_not_declare_a_video_gone(serve):
