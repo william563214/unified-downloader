@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +18,10 @@ from udl.extractors.iwara import iwara_origin
 from udl.extractors.iwara_browse import annotate_local_status, iwara_browser
 from udl.extractors.iwara_filters import apply_filters, browse_filters, filters_from_args
 from udl.store.queue import queue_job, save_queue_job
+
+
+class iwara_sync_busy(RuntimeError):
+    """another process is syncing the same database."""
 
 
 @dataclass
@@ -389,6 +395,27 @@ def _filters_from_stored(raw: dict[str, Any] | None) -> browse_filters | None:
     )
 
 
+@contextmanager
+def _sync_lock(conn: sqlite3.Connection) -> Iterator[None]:
+    """one sync at a time across the app, "import and sync" and the CLI.
+
+    The lock is an open transaction on a file next to the database, so the OS
+    releases it even when the process is killed.
+    """
+    db_file = conn.execute("pragma database_list").fetchone()[2]
+    lock = sqlite3.connect(f"{db_file}.iwara-sync", timeout=0, isolation_level=None)
+    try:
+        try:
+            lock.execute("begin exclusive")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            raise iwara_sync_busy("iwara sync already running") from exc
+        yield
+    finally:
+        lock.close()
+
+
 def sync_subscription(
     conn: sqlite3.Connection,
     browser: iwara_browser,
@@ -403,6 +430,7 @@ def sync_subscription(
     """fetch new videos since last_seen and optionally enqueue downloads."""
     filters = _filters_from_stored(sub.filter_json)
     new_items: list[dict[str, Any]] = []
+    found: set[str] = set()
     stop_id = (sub.last_seen_video_id or "").strip()
     newest_id: str | None = None
     error: str | None = None
@@ -436,8 +464,10 @@ def sync_subscription(
                 """,
                 (sub.id, vid),
             ).fetchone()
-            if exists:
+            # a page shifts when a video is posted meanwhile, repeating an item
+            if exists or vid in found:
                 continue
+            found.add(vid)
             new_items.append(item)
         if hit_stop or not result.has_more:
             break
@@ -459,7 +489,7 @@ def sync_subscription(
                 json.dumps(item, ensure_ascii=False),
             ),
         )
-        if enqueue and item.get("local_status") != "downloaded":
+        if enqueue and item.get("local_status") not in {"downloaded", "queued"}:
             job_id = str(uuid.uuid4())
             url = str(item.get("canonical_url") or f"{iwara_origin}/video/{vid}")
             save_queue_job(
@@ -506,7 +536,8 @@ def sync_subscription(
             updated_at = datetime('now')
         where id = ?
         """,
-        (newest_id, sub.id, sub.id),
+        # after an error the older pages are still missing: do not skip them next time
+        (None if error else newest_id, sub.id, sub.id),
     )
     conn.commit()
     return {
@@ -531,21 +562,31 @@ def sync_all_subscriptions(
     cloudflare_bypass: bool = False,
     quality: str | None = None,
 ) -> dict[str, Any]:
-    subs = list_subscriptions(conn, enabled_only=True)
-    results = []
-    for sub in subs:
-        results.append(
-            sync_subscription(
-                conn,
-                browser,
-                sub,
-                output_dir=output_dir,
-                enqueue=enqueue,
-                max_pages=max_pages,
-                cloudflare_bypass=cloudflare_bypass,
-                quality=quality,
-            )
-        )
+    with _sync_lock(conn):
+        subs = list_subscriptions(conn, enabled_only=True)
+        results = []
+        for sub in subs:
+            try:
+                result = sync_subscription(
+                    conn,
+                    browser,
+                    sub,
+                    output_dir=output_dir,
+                    enqueue=enqueue,
+                    max_pages=max_pages,
+                    cloudflare_bypass=cloudflare_bypass,
+                    quality=quality,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # one broken subscription must not stop the others
+                conn.rollback()
+                result = {
+                    "subscription_id": sub.id,
+                    "kind": sub.kind,
+                    "key": sub.key,
+                    "error": str(exc) or type(exc).__name__,
+                }
+            results.append(result)
     return {
         "subscriptions": len(subs),
         "new_total": sum(int(r.get("new_count") or 0) for r in results),

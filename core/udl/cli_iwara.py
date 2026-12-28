@@ -22,6 +22,7 @@ from udl.store.iwara_subs import (
     enqueue_videos,
     fetch_home_section,
     import_following_authors,
+    iwara_sync_busy,
     list_home_sections,
     list_new_items,
     list_subscriptions,
@@ -372,6 +373,9 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                         cloudflare_bypass=bool(args.cloudflare_bypass),
                         quality=args.quality,
                     )
+                except iwara_sync_busy as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
                 finally:
                     browser.close()
                 payload["sync"] = sync_payload
@@ -531,6 +535,9 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                 cloudflare_bypass=bool(args.cloudflare_bypass),
                 quality=args.quality,
             )
+        except iwara_sync_busy as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         finally:
             browser.close()
             conn.close()
