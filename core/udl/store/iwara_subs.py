@@ -12,12 +12,31 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import count
 from typing import Any
 
 from udl.extractors.iwara import iwara_origin
+from udl.extractors.iwara_auth import iwara_login_expired
 from udl.extractors.iwara_browse import annotate_local_status, iwara_browser
 from udl.extractors.iwara_filters import apply_filters, browse_filters, filters_from_args
 from udl.store.queue import queue_job, save_queue_job
+
+# iwara_subscription_items.settled: a finished sync covered everything down to
+# this item, so a later one stops here. Guests do not see private videos, so what
+# a guest finished says nothing to a sync with a login.
+unsettled = 0
+settled_guest = 1
+settled_login = 2
+
+# iwara_subscriptions.login_level
+login_used = 1  # synced with a login before: without one, say so
+login_synced = 2  # and such a sync finished
+
+# pages with new videos that one sync reads to reach the last finished one
+catch_up_pages = 20
+
+# these concern the whole network, not one author
+shared_errors = ("cloudflare_challenge:", "cloudflare_blocked:", "iwara_rate_limited:")
 
 
 class iwara_sync_busy(RuntimeError):
@@ -38,6 +57,7 @@ class subscription:
     new_count: int = 0
     created_at: str | None = None
     updated_at: str | None = None
+    login_level: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +130,7 @@ def _row_sub(row: sqlite3.Row) -> subscription:
         new_count=int(row["new_count"] or 0),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        login_level=row["login_level"],
     )
 
 
@@ -428,15 +449,32 @@ def sync_subscription(
     cloudflare_bypass: bool = False,
     quality: str | None = None,
 ) -> dict[str, Any]:
-    """fetch new videos since last_seen and optionally enqueue downloads."""
+    """fetch the videos added since the last finished sync and optionally enqueue them.
+
+    ``max_pages`` is how far a first sync reads. Later ones read on to a settled
+    item, at most ``catch_up_pages`` at a time; the next sync gets further, as
+    pages of known videos do not count.
+    """
     filters = _filters_from_stored(sub.filter_json)
     new_items: list[dict[str, Any]] = []
     found: set[str] = set()
-    stop_id = (sub.last_seen_video_id or "").strip()
+    on_pages: set[str] = set()
     newest_id: str | None = None
     error: str | None = None
+    incomplete = False
 
-    for page in range(max(1, max_pages)):
+    used_login = logged_in = browser.logged_in()
+    # the first sync with a login looks again at what a guest could not see
+    min_pages = max_pages if logged_in and sub.login_level < login_synced else 1
+    stop_level = settled_login if logged_in else settled_guest
+    first_sync = not conn.execute(
+        "select 1 from iwara_subscription_items where source_id = ? and settled > 0 limit 1",
+        (sub.id,),
+    ).fetchone()
+    reached = False
+    catch_up = max(catch_up_pages, max_pages)
+
+    for page in count():
         if sub.kind == "author":
             result = browser.author(sub.key, page=page, sort="date")
         else:
@@ -444,34 +482,53 @@ def sync_subscription(
         if result.error:
             error = result.error
             break
-        page_items = apply_filters(result.items, filters) if filters else list(result.items)
-        if not result.items:
+        # logged out meanwhile: this page may lack private videos
+        logged_in = logged_in and bool(browser.extractor.token)
+        ids = {str(item.get("video_id") or "") for item in result.items}
+        if ids <= on_pages:  # empty, or the site repeats its last page
             break
-        hit_stop = False
-        for item in page_items:
+        on_pages |= ids
+        fresh = False
+        for item in apply_filters(result.items, filters) if filters else result.items:
             vid = str(item.get("video_id") or "")
-            if not vid:
+            # a page shifts when a video is posted meanwhile, repeating an item
+            if not vid or vid in found:
                 continue
             if newest_id is None:
                 newest_id = vid
-            if stop_id and vid == stop_id:
-                hit_stop = True
-                break
-            # skip already known items
-            exists = conn.execute(
+            known = conn.execute(
                 """
-                select 1 from iwara_subscription_items
+                select settled from iwara_subscription_items
                 where source_id = ? and video_id = ?
                 """,
                 (sub.id, vid),
             ).fetchone()
-            # a page shifts when a video is posted meanwhile, repeating an item
-            if exists or vid in found:
-                continue
-            found.add(vid)
-            new_items.append(item)
-        if hit_stop or not result.has_more:
+            if known is None:
+                found.add(vid)
+                new_items.append(item)
+                fresh = True
+            elif known["settled"] >= stop_level:
+                reached = True
+                if page + 1 >= min_pages:
+                    break
+        if not result.has_more:
             break
+        if reached:
+            if page + 1 >= min_pages:
+                break
+        elif first_sync:
+            if page + 1 >= max_pages:
+                break
+        elif fresh:
+            catch_up -= 1
+            if catch_up <= 0:
+                incomplete = True
+                break
+
+    finished = newest_id is not None and not error and not incomplete
+    if not logged_in and (used_login or sub.login_level) and not error:
+        # public videos are still added, but what the login covered stays as it was
+        error = str(iwara_login_expired())
 
     annotate_local_status(conn, new_items)
     enqueued = 0
@@ -480,8 +537,8 @@ def sync_subscription(
         conn.execute(
             """
             insert or ignore into iwara_subscription_items (
-              source_id, video_id, title, payload_json, seen, enqueued
-            ) values (?, ?, ?, ?, 0, 0)
+              source_id, video_id, title, payload_json, seen, enqueued, settled
+            ) values (?, ?, ?, ?, 0, 0, 0)
             """,
             (
                 sub.id,
@@ -525,11 +582,25 @@ def sync_subscription(
             enqueued += 1
             item["local_status"] = "queued"
 
+    if finished:
+        # a first sync is where every later one stops, with or without a login
+        level = settled_login if logged_in or first_sync else settled_guest
+        conn.execute(
+            """
+            update iwara_subscription_items set settled = ?
+            where source_id = ? and settled < ?
+            """,
+            (level, sub.id, level),
+        )
+    login_level = 0
+    if used_login:
+        login_level = login_synced if finished and logged_in else login_used
     conn.execute(
         """
         update iwara_subscriptions
         set last_checked_at = datetime('now'),
             last_seen_video_id = coalesce(?, last_seen_video_id),
+            login_level = max(login_level, ?),
             new_count = (
               select count(*) from iwara_subscription_items
               where source_id = ? and seen = 0
@@ -537,8 +608,7 @@ def sync_subscription(
             updated_at = datetime('now')
         where id = ?
         """,
-        # after an error the older pages are still missing: do not skip them next time
-        (None if error else newest_id, sub.id, sub.id),
+        (newest_id if finished and not error else None, login_level, sub.id, sub.id),
     )
     conn.commit()
     return {
@@ -549,8 +619,14 @@ def sync_subscription(
         "enqueued": enqueued,
         "newest_video_id": newest_id,
         "error": error,
+        # older new videos remain; the next sync goes on with them
+        "incomplete": incomplete,
         "items": new_items,
     }
+
+
+def _failed(sub: subscription, error: str) -> dict[str, Any]:
+    return {"subscription_id": sub.id, "kind": sub.kind, "key": sub.key, "error": error}
 
 
 def sync_all_subscriptions(
@@ -566,7 +642,11 @@ def sync_all_subscriptions(
     with _sync_lock(conn):
         subs = list_subscriptions(conn, enabled_only=True)
         results = []
+        blocked: str | None = None
         for sub in subs:
+            if blocked:
+                results.append(_failed(sub, blocked))
+                continue
             try:
                 result = sync_subscription(
                     conn,
@@ -581,13 +661,20 @@ def sync_all_subscriptions(
             except Exception as exc:  # noqa: BLE001
                 # one broken subscription must not stop the others
                 conn.rollback()
-                result = {
-                    "subscription_id": sub.id,
-                    "kind": sub.kind,
-                    "key": sub.key,
-                    "error": str(exc) or type(exc).__name__,
-                }
+                result = _failed(sub, str(exc) or type(exc).__name__)
             results.append(result)
+            error = str(result["error"] or "")
+            login_failure = browser.extractor.login_failure
+            # every further request would meet the same obstacle
+            if login_failure or error.startswith(shared_errors):
+                blocked = error
+            if login_failure:
+                # there was a login: once it is gone, the next syncs must still say so
+                conn.execute(
+                    "update iwara_subscriptions set login_level = ? where login_level = 0",
+                    (login_used,),
+                )
+                conn.commit()
     return {
         "subscriptions": len(subs),
         "new_total": sum(int(r.get("new_count") or 0) for r in results),

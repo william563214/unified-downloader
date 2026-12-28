@@ -3481,6 +3481,8 @@ struct IwaraSyncState {
     failed: Vec<String>,
     /// first error
     error: Option<String>,
+    /// subscriptions with more new videos than one sync reads
+    incomplete: Vec<String>,
 }
 
 #[derive(Default)]
@@ -3541,8 +3543,12 @@ fn iwara_sync_outcome(
     };
     state.subscriptions = rows.len();
     for row in rows {
+        let key = row["key"].as_str().unwrap_or("?");
+        if row["incomplete"] == true {
+            state.incomplete.push(key.into());
+        }
         if let Some(error) = row["error"].as_str() {
-            state.failed.push(row["key"].as_str().unwrap_or("?").into());
+            state.failed.push(key.into());
             state.error.get_or_insert_with(|| last_line(error));
         }
     }
@@ -4275,6 +4281,9 @@ mod tests {
         assert_eq!((part.subscriptions, part.new_total, part.enqueued_total), (2, 3, 2));
         assert_eq!(part.failed, ["b"]);
         assert_eq!(part.error.as_deref(), Some("HTTP 403"));
+        let more = serde_json::json!({"key": "c", "error": null, "incomplete": true});
+        let state = iwara_sync_outcome(&before, &payload(&[&ok, &more]), true, 9);
+        assert_eq!((state.incomplete, state.error), (vec!["c".to_string()], None));
         let state = iwara_sync_outcome(&before, &offline, true, 9);
         assert_eq!(state.error.as_deref(), Some("udl exited Some(1): boom"));
         let odd = Ok(serde_json::json!({"ok": false, "error": "no"}));

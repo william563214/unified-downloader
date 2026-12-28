@@ -226,6 +226,8 @@ class iwara_extractor(extractor):
         self.extra_salts = tuple(extra_salts or ())
         self.max_pages = max(1, int(max_pages))
         self._login_error: Exception | None = None
+        # why the login could not be renewed; a subscription sync stops on it
+        self.login_failure: iwara_access_error | None = None
         self._session = _make_session(use_cloudflare_bypass=self.use_cloudflare_bypass)
 
     def configure(
@@ -264,9 +266,11 @@ class iwara_extractor(extractor):
                 session=self._session,
                 rejected=rejected,
             )
-        except iwara_login_expired as exc:
-            # the stored login is gone now; do not finish this job as a guest
-            self._login_error = exc
+        except iwara_access_error as exc:
+            self.login_failure = exc
+            if isinstance(exc, iwara_login_expired):
+                # the stored login is gone now; do not finish this job as a guest
+                self._login_error = exc
             raise
 
     def resolve(

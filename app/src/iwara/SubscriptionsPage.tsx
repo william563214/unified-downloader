@@ -193,6 +193,9 @@ export function SubscriptionsPage({
   }
 
   const failed = syncState?.failed ?? [];
+  const incomplete = syncState?.incomplete ?? [];
+  const names = (keys: string[]) =>
+    keys.slice(0, 3).join("、") + (keys.length > 3 ? "…" : "");
   const nextSync = nextSyncAt(syncState?.timerFrom ?? null, autoSyncMinutes, Date.now());
 
   const newIds = new Set(newItems.map((item) => item.video_id));
@@ -272,10 +275,15 @@ export function SubscriptionsPage({
                 nextSync <= Date.now() ? "即將開始" : formatLocalTime(nextSync)
               }`}
       </p>
+      {incomplete.length > 0 ? (
+        <p className="muted">
+          {`${incomplete.length} 個訂閱的新影片較多（${names(incomplete)}），這次先加入較新的部分，其餘在下次同步繼續補齊`}
+        </p>
+      ) : null}
       {syncState?.error ? (
         <p className="error-text">
           {failed.length > 0
-            ? `${failed.length} 個訂閱同步失敗（${failed.slice(0, 3).join("、")}${failed.length > 3 ? "…" : ""}）：`
+            ? `${failed.length} 個訂閱同步失敗（${names(failed)}）：`
             : "同步失敗："}
           {humanizeError(syncState.error)}
         </p>

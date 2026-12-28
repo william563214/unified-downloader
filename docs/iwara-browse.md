@@ -65,10 +65,16 @@ udl iwara section-remove ID --json
 
 - 本機訂閱作者／播放清單（SQLite `iwara_subscriptions`）。
 - `udl iwara import-following` 把帳號 Following 寫入同一張表；`--sync -o DIR` 可接著增量入佇列。
-- `udl iwara sync -o DIR` 依 `last_seen_video_id` 增量抓新片，套用訂閱篩選後寫入 `iwara_subscription_items`，並可 enqueue。
+- `udl iwara sync -o DIR` 只抓上次完成同步之後的新片，套用訂閱篩選後寫入 `iwara_subscription_items`，並可 enqueue。
 
 - 已下載或已在佇列中的影片不會再加入。
 - 單一訂閱失敗不影響其他訂閱；讀到一半失敗時，已讀到的影片照常加入，其餘的下次再補。
+- 從未同步過的訂閱只加入最近 5 頁。之後的同步會讀到上次完成的位置；一次最多讀 20 頁有新影片的內容（約 640 部），沒讀完時進度保留，下次接著補，訂閱頁會說明。
+- 上次的位置記在每部影片上（`iwara_subscription_items.settled`），最新一部被刪除或設為私有時，會停在下一部較舊的影片。
+- 登入無法更新、被 Cloudflare 攔截或限流時，這次同步立即停止，其餘訂閱標示同一原因，進度保留。
+- 曾以登入身分同步過的訂閱，登入失效或自行登出後：公開影片照常加入，但每次都會提示登入已失效，登入時的進度不變；重新登入後補齊期間的私有影片。不想再登入的人，可移除訂閱後重新加入，提示就會消失。
+- 一直以訪客使用時照常同步，沒有提示。第一次以登入身分同步時，會重新檢查最近 5 頁，補上訪客看不到的影片。
+- 從舊版升級的訂閱，無法得知以前是否登入過，因此視為訪客：不會顯示登入提示，但保留升級當時的進度，登入後從那裡補齊，並重新檢查最近 5 頁一次。舊版漏掉的影片若在 5 頁以前，不會補上。
 - 同一個資料庫一次只能有一個同步（介面、「匯入並同步」與終端機的 `udl iwara sync` 都算）。後來的會直接結束並回報 `iwara sync already running`。鎖定檔是資料庫旁的 `udl.sqlite3.iwara-sync`，程序結束時由系統釋放，不必手動刪除。
 
 ### 自動同步（GUI）
@@ -83,7 +89,7 @@ udl iwara section-remove ID --json
 - 沒有設定下載目錄時不執行。
 - 終端機的 `udl iwara sync` 不會更新介面上的時間與結果。
 
-設定值是 `settings.json` 的 `iwaraAutoSyncMinutes`（分鐘，0 為關閉；不在選單內的值視為關閉）。上次同步的時間與結果存在同目錄的 `iwara-sync.json`，資料庫結構沒有改變。
+設定值是 `settings.json` 的 `iwaraAutoSyncMinutes`（分鐘，0 為關閉；不在選單內的值視為關閉）。上次同步的時間與結果存在同目錄的 `iwara-sync.json`，自動同步的設定不寫入資料庫。
 
 ## 修復中心（Iwara）
 

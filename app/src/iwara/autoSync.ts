@@ -11,6 +11,8 @@ export type SyncState = {
   failed: string[];
   /** first error */
   error: string | null;
+  /** subscriptions with more new videos than one sync reads */
+  incomplete: string[];
 };
 
 /** 0 = off */

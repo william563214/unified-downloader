@@ -237,6 +237,15 @@ migrations: list[tuple[int, str]] = [
           on host_connection_limits(updated_at);
         """,
     ),
+    # see the constants in iwara_subs.py
+    (
+        6,
+        """
+        alter table iwara_subscriptions add column login_level integer not null default 0;
+        alter table iwara_subscription_items add column settled integer not null default 0;
+        update iwara_subscription_items set settled = 2;
+        """,
+    ),
 ]
 
 
@@ -345,6 +354,12 @@ def migrate(conn: sqlite3.Connection) -> None:
                 "create index if not exists idx_queue_jobs_queue_name "
                 "on queue_jobs(queue_name)"
             )
+        elif version == 6:
+            # the app starts several cores at once; only one may add the columns
+            conn.execute("begin immediate")
+            if "login_level" not in _table_columns(conn, "iwara_subscriptions"):
+                for statement in sql.split(";"):
+                    conn.execute(statement)
         else:
             conn.executescript(sql)
         conn.execute(

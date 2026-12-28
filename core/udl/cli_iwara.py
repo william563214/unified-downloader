@@ -207,7 +207,12 @@ def add_iwara_parser(
         help="output directory for enqueued downloads",
     )
     p_sync.add_argument("--json", action="store_true")
-    p_sync.add_argument("--max-pages", type=int, default=5)
+    p_sync.add_argument(
+        "--max-pages",
+        type=int,
+        default=5,
+        help="pages read for a subscription that was never synced",
+    )
     p_sync.add_argument("--no-enqueue", action="store_true")
     p_sync.add_argument("--quality", default=None)
     p_sync.add_argument("--cloudflare-bypass", action="store_true")

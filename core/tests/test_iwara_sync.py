@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
+from test_iwara_login import answer, jwt
 
-from udl.extractors.iwara_browse import browse_page
+from udl.extractors import iwara, iwara_auth
+from udl.extractors.iwara_browse import browse_page, iwara_browser
+from udl.store import db as store_db
 from udl.store.db import connect
 from udl.store.iwara_subs import (
     _sync_lock,
@@ -32,10 +38,17 @@ def video(vid):
 class fake_browser:
     """author name -> pages; a page is a list of ids, an error text or an exception."""
 
+    extractor = SimpleNamespace(login_failure=None, token=None)
+
     def __init__(self, **authors):
         self.authors = authors
+        self.asked = []
+
+    def logged_in(self):
+        return False
 
     def author(self, key, *, page=0, sort="date"):
+        self.asked.append((key, page))
         pages = self.authors[key]
         entry = pages[page]
         if isinstance(entry, Exception):
@@ -62,7 +75,8 @@ def sync(conn, **authors):
 
 
 def queued(conn):
-    return sorted(job.metadata["item_id"] for job in list_queue(conn))
+    rows = conn.execute("select metadata_json from queue_jobs").fetchall()
+    return sorted(json.loads(row[0])["item_id"] for row in rows)
 
 
 def last_seen(conn):
@@ -148,3 +162,427 @@ def test_cli_reports_a_running_sync(conn, db, tmp_path):
     assert (done.returncode, done.stdout) == (1, "")
     assert "iwara sync already running" in done.stderr
     assert subprocess.run(args, env=env, capture_output=True, timeout=60).returncode == 0
+
+
+# ── long gaps ────────────────────────────────────────────────────────────────
+
+
+def ids(first, last):
+    """newest first, as the site lists them; real ids are of one length, too."""
+    return [f"v{n:04}" for n in range(first, last - 1, -1)]
+
+
+def pages(videos, size=32):
+    return [videos[i : i + size] for i in range(0, len(videos), size)] or [[]]
+
+
+def run(conn, videos):
+    """one sync of author ``a``; the result and the number of pages read."""
+    browser = fake_browser(a=pages(videos))
+    result = sync_all_subscriptions(conn, browser, output_dir="/out")
+    return result["results"][0], len(browser.asked)
+
+
+def test_a_first_sync_reads_five_pages_only(conn):
+    add_subscription(conn, kind="author", key="a")
+    result, read = run(conn, ids(1000, 1))
+    assert (result["enqueued"], read, result["incomplete"]) == (160, 5, False)
+    # the older ones stay out later, too
+    result, read = run(conn, ids(1001, 1))
+    assert (result["enqueued"], read) == (1, 1)
+
+
+def test_more_than_five_pages_of_new_videos_are_all_added(conn):
+    add_subscription(conn, kind="author", key="a")
+    run(conn, ids(10, 1))
+    result, read = run(conn, ids(210, 1))
+    assert (result["enqueued"], read, result["incomplete"]) == (200, 7, False)
+
+
+def test_a_very_long_gap_is_closed_over_several_syncs(conn):
+    add_subscription(conn, kind="author", key="a")
+    run(conn, ids(10, 1))
+    result, read = run(conn, ids(1510, 1))
+    assert (result["enqueued"], read, result["incomplete"]) == (640, 20, True)
+    assert result["error"] is None
+    assert last_seen(conn) == "v0010"
+
+    # videos posted meanwhile do not hide the rest
+    result, _ = run(conn, ids(1520, 1))
+    assert result["incomplete"]
+    result, _ = run(conn, ids(1520, 1))
+    assert not result["incomplete"]
+    assert len(queued(conn)) == len(set(queued(conn))) == 1520
+    assert last_seen(conn) == "v1520"
+    assert run(conn, ids(1520, 1))[1] == 1
+
+
+def test_a_removed_last_video_does_not_cause_endless_reading(conn):
+    add_subscription(conn, kind="author", key="a")
+    run(conn, ids(1000, 1))
+    assert last_seen(conn) == "v1000"
+    # v1000 to v990 are gone; v989 marks the place as well
+    result, read = run(conn, ids(1003, 1001) + ids(989, 1))
+    assert (result["enqueued"], read) == (3, 1)
+    assert last_seen(conn) == "v1003"
+
+
+def test_reading_ends_when_every_known_video_is_gone(conn):
+    add_subscription(conn, kind="author", key="a")
+    run(conn, ids(10, 1))
+    result, read = run(conn, ids(100, 11))
+    assert (result["enqueued"], read, result["incomplete"]) == (90, 3, False)
+
+    class repeating(fake_browser):
+        """ignores the page number."""
+
+        def author(self, key, *, page=0, sort="date"):
+            self.asked.append(page)
+            assert page < 5
+            return browse_page(items=[video(v) for v in ids(200, 169)], has_more=True)
+
+    browser = repeating()
+    sync_all_subscriptions(conn, browser, output_dir="/out")
+    assert browser.asked == [0, 1]
+
+
+def test_an_empty_answer_does_not_finish_an_interrupted_sync(conn):
+    add_subscription(conn, kind="author", key="a")
+    sync(conn, a=[["v1"]])
+    sync(conn, a=[["v5", "v4"], "timeout"])
+    sync(conn, a=[[]])
+    sync(conn, a=[["v5", "v4"], ["v3", "v2"], ["v1"]])
+    assert queued(conn) == ["v1", "v2", "v3", "v4", "v5"]
+
+
+# ── login ────────────────────────────────────────────────────────────────────
+
+
+class fake_site:
+    """Iwara with public and private videos; tokens in ``revoked`` no longer work."""
+
+    def __init__(self):
+        self.videos = {}  # author -> [(id, private)], newest first
+        self.calls = []
+        self.replies = {}  # last part of the URL -> what to answer instead
+
+    def post(self, author, *names, private=False):
+        for name in names:
+            self.videos.setdefault(author, []).insert(0, (name, private))
+
+    def count(self, name):
+        return self.calls.count(name)
+
+    def request(self, method, url, headers=None, params=None, **kwargs):
+        name = url.rsplit("/", 1)[-1]
+        self.calls.append(name)
+        if name in self.replies:
+            return answer(*self.replies[name])
+        if name == "token":
+            return answer(200, {"accessToken": jwt("access")})
+        if "/profile/" in url:
+            return answer(200, {"user": {"id": name}})
+        listed = [
+            {"id": vid, "title": vid}
+            for vid, private in self.videos.get(params["user"], [])
+            if not private or (headers or {}).get("Authorization")
+        ]
+        start = params["page"] * params["limit"]
+        chunk = listed[start : start + params["limit"]]
+        return answer(200, {"results": chunk, "count": len(listed)})
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def secrets(monkeypatch):
+    """never the user's keychain."""
+    store = {}
+    monkeypatch.setattr(iwara_auth, "get_secret", store.get)
+    monkeypatch.setattr(iwara_auth, "set_secret", store.__setitem__)
+    monkeypatch.setattr(iwara_auth, "delete_secret", lambda key: store.pop(key, None) is not None)
+    return store
+
+
+@pytest.fixture
+def site(monkeypatch, secrets):
+    fake = fake_site()
+    monkeypatch.setattr(iwara, "_make_session", lambda **_: fake)
+    monkeypatch.setattr(iwara_auth, "_make_session", lambda **_: fake)
+    return fake
+
+
+def log_in(secrets, *, access_expires=3600):
+    secrets["iwara.user_token"] = jwt("user", 86400)
+    secrets["iwara.access_token"] = jwt("access", access_expires)
+
+
+def sync_site(conn):
+    """a sync as the app runs it: a new process each time."""
+    return sync_all_subscriptions(conn, iwara_browser(), output_dir="/out")
+
+
+def errors(result):
+    """the codes at the start of the messages."""
+    return [str(r["error"]).split(":")[0] for r in result["results"]]
+
+
+EXPIRED = "iwara_login_expired"
+
+
+def test_nothing_is_missed_while_the_login_is_gone(conn, site, secrets):
+    add_subscription(conn, kind="author", key="a")
+    site.post("a", "old")
+    log_in(secrets)
+    assert errors(sync_site(conn)) == ["None"]
+
+    # Iwara revokes the login
+    log_in(secrets, access_expires=-1)
+    site.replies["token"] = (403, {"message": "errors.forbidden"})
+    site.post("a", "private1", private=True)
+    site.post("a", "public1")
+    assert errors(sync_site(conn)) == [EXPIRED]
+    assert secrets == {}
+    assert queued(conn) == ["old"]
+
+    # nobody notices: the reason stays, public videos still come
+    for n in (2, 3):
+        site.post("a", f"private{n}", private=True)
+        site.post("a", f"public{n}")
+        assert errors(sync_site(conn)) == [EXPIRED]
+        assert last_seen(conn) == "old"
+    assert queued(conn) == ["old", "public1", "public2", "public3"]
+
+    del site.replies["token"]
+    log_in(secrets)
+    assert errors(sync_site(conn)) == ["None"]
+    everything = ["old", *(f"private{n}" for n in (1, 2, 3)), *(f"public{n}" for n in (1, 2, 3))]
+    assert queued(conn) == everything
+    assert last_seen(conn) == "public3"
+    sync_site(conn)
+    assert queued(conn) == everything
+
+
+def test_logging_out_and_in_again_misses_nothing(conn, site, secrets):
+    add_subscription(conn, kind="author", key="a")
+    site.post("a", "old")
+    log_in(secrets)
+    sync_site(conn)
+    iwara_auth.logout()
+    site.post("a", "private", private=True)
+    # more than the pages that a first sync with a login looks at again
+    site.post("a", *(f"p{n:03}" for n in range(200)))
+    assert errors(sync_site(conn)) == [EXPIRED]
+    assert errors(sync_site(conn)) == [EXPIRED]
+    assert len(queued(conn)) == 201
+
+    log_in(secrets)
+    assert errors(sync_site(conn)) == ["None"]
+    assert "private" in queued(conn)
+    assert len(queued(conn)) == len(set(queued(conn))) == 202
+
+
+def test_a_guest_syncs_without_complaints(conn, site, secrets):
+    add_subscription(conn, kind="author", key="a")
+    site.post("a", "private0", private=True)
+    site.post("a", "v0")
+    for n in range(1, 4):
+        assert errors(sync_site(conn)) == ["None"]
+        assert last_seen(conn) == f"v{n - 1}"
+        site.post("a", f"private{n}", private=True)
+        site.post("a", f"v{n}")
+    assert queued(conn) == ["v0", "v1", "v2"]
+
+    # the first login brings what a guest could not see
+    log_in(secrets)
+    assert errors(sync_site(conn)) == ["None"]
+    assert len(queued(conn)) == len(set(queued(conn))) == 8
+
+
+def test_a_first_login_does_not_queue_the_whole_history(conn, site, secrets):
+    add_subscription(conn, kind="author", key="a")
+    site.post("a", *ids(1000, 1)[::-1])
+    sync_site(conn)
+    assert len(queued(conn)) == 160
+    log_in(secrets)
+    for pages_read in (5, 1):
+        # five pages once, for what the guest could not see
+        site.calls.clear()
+        assert errors(sync_site(conn)) == ["None"]
+        assert site.count("videos") == pages_read
+    assert len(queued(conn)) == 160
+
+
+def test_a_logout_during_a_sync_does_not_count_as_a_login_sync(conn, site, secrets):
+    add_subscription(conn, kind="author", key="a")
+    site.post("a", "old")
+    log_in(secrets)
+    sync_site(conn)
+    site.post("a", "private", private=True)
+    site.post("a", *(f"p{n:03}" for n in range(40)))
+
+    class logs_out(iwara_browser):
+        def author(self, key, *, page=0, sort="date"):
+            if page == 1:
+                iwara_auth.logout()
+            return super().author(key, page=page, sort=sort)
+
+    result = sync_all_subscriptions(conn, logs_out(), output_dir="/out")
+    assert errors(result) == [EXPIRED]
+    assert "private" not in queued(conn)
+    log_in(secrets)
+    sync_site(conn)
+    assert "private" in queued(conn)
+    assert len(queued(conn)) == len(set(queued(conn))) == 42
+
+
+@pytest.mark.parametrize("logged_in_before", [True, False])
+def test_an_older_database_is_upgraded_without_missing_videos(
+    db, monkeypatch, site, secrets, logged_in_before
+):
+    with monkeypatch.context() as patch:
+        patch.setattr(store_db, "migrations", store_db.migrations[:5])
+        old = connect(db)
+    # as v0.9 left it: "missed" was already passed over by a guest sync
+    old.execute(
+        "insert into iwara_subscriptions (id, kind, key, last_seen_video_id)"
+        " values (1, 'author', 'a', 'v2')"
+    )
+    old.executemany(
+        "insert into iwara_subscription_items (source_id, video_id, enqueued) values (1, ?, 1)",
+        [("v1",), ("v2",)],
+    )
+    old.commit()
+    old.close()
+    site.post("a", "v1")
+    site.post("a", "missed", private=True)
+    site.post("a", "v2")
+
+    conn = connect(db)
+    try:
+        if logged_in_before:
+            # the login was revoked before the upgrade
+            log_in(secrets, access_expires=-1)
+            site.replies["token"] = (401, {"message": "errors.invalidToken"})
+            assert errors(sync_site(conn)) == [EXPIRED]
+            del site.replies["token"]
+        site.post("a", "private", private=True)
+        site.post("a", "v3")
+        assert errors(sync_site(conn)) == [EXPIRED if logged_in_before else "None"]
+        assert queued(conn) == ["v3"]
+
+        log_in(secrets)
+        assert errors(sync_site(conn)) == ["None"]
+        assert queued(conn) == ["missed", "private", "v3"]
+    finally:
+        conn.close()
+
+
+def test_an_upgraded_guest_goes_on_from_the_last_video(db, monkeypatch, site):
+    with monkeypatch.context() as patch:
+        patch.setattr(store_db, "migrations", store_db.migrations[:5])
+        old = connect(db)
+    old.execute(
+        "insert into iwara_subscriptions (id, kind, key, last_seen_video_id)"
+        " values (1, 'author', 'a', 'v1000')"
+    )
+    old.execute(
+        "insert into iwara_subscription_items (source_id, video_id) values (1, 'v1000')"
+    )
+    old.commit()
+    old.close()
+    site.post("a", *ids(1001, 1)[::-1])
+    conn = connect(db)
+    assert errors(sync_site(conn)) == ["None"]
+    assert queued(conn) == ["v1001"]
+    conn.close()
+
+
+def test_an_interrupted_upgrade_can_be_repeated(db):
+    connect(db).close()
+    raw = sqlite3.connect(db)
+    raw.execute("delete from schema_migrations where version = 6")
+    raw.commit()
+    raw.close()
+    conn = connect(db)
+    assert conn.execute("select max(version) from schema_migrations").fetchone()[0] == 6
+    conn.close()
+
+
+# ── one obstacle for all subscriptions ───────────────────────────────────────
+
+BLOCK = "<html><head><title>Attention Required! | Cloudflare</title>"
+
+
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        ((429, {"message": "too many"}), "iwara_rate_limited"),
+        ((403, BLOCK), "cloudflare_blocked"),
+        ((400, {"message": "errors.other"}), "iwara_login_refused"),
+        ((503, "busy"), "iwara_unreachable"),
+    ],
+)
+def test_a_login_that_cannot_be_renewed_is_tried_once(conn, site, secrets, reply, code):
+    for n in range(20):
+        add_subscription(conn, kind="author", key=f"a{n}")
+        site.post(f"a{n}", f"v{n:02}")
+    # the user token has run out, so the saved password is used
+    secrets["iwara.user_token"] = jwt("user", -1)
+    secrets["iwara.email"] = "me@example.com"
+    secrets["iwara.password"] = "pw"
+    saved = dict(secrets)
+    site.replies["login"] = reply
+    assert errors(sync_site(conn)) == [code] * 20
+    assert site.calls == ["login"]
+    assert secrets == saved
+    assert queued(conn) == []
+
+    # it works again: nothing was lost
+    del site.replies["login"]
+    log_in(secrets)
+    assert errors(sync_site(conn)) == ["None"] * 20
+    assert len(queued(conn)) == 20
+
+
+def test_a_login_rejected_during_the_sync_stops_it(conn, site, secrets):
+    for key in ("c", "b", "a"):
+        add_subscription(conn, kind="author", key=key)
+    log_in(secrets)
+    site.replies["videos"] = (401, {"message": "errors.unauthorized"})
+    site.replies["token"] = (503, "busy")
+    assert errors(sync_site(conn)) == ["iwara_unreachable"] * 3
+    assert site.count("token") == 1
+    assert site.count("videos") == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        ((403, BLOCK), "cloudflare_blocked"),
+        ((429, {"message": "too many"}), "iwara_rate_limited"),
+    ],
+)
+def test_a_blocked_network_stops_the_sync(conn, site, secrets, reply, code):
+    for key in ("a", "b", "c"):
+        add_subscription(conn, kind="author", key=key)
+    log_in(secrets)
+    site.replies["videos"] = reply
+    assert errors(sync_site(conn)) == [code] * 3
+    assert site.count("videos") == 1
+
+
+def test_a_problem_of_one_author_stops_nobody_else(conn, site, secrets):
+    for key in ("a", "hidden", "gone", "broken", "z"):
+        add_subscription(conn, kind="author", key=key)
+        site.post(key, f"v-{key}")
+    log_in(secrets)
+    site.replies["hidden"] = (403, {"message": "errors.privateProfile"})
+    site.replies["gone"] = (404, {"message": "errors.notFound"})
+    site.replies["broken"] = (500, "oops")
+    sync_site(conn)
+    assert queued(conn) == ["v-a", "v-z"]

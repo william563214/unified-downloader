@@ -20,6 +20,7 @@ const never: SyncState = {
   enqueuedTotal: 0,
   failed: [],
   error: null,
+  incomplete: [],
 };
 
 /** The app around the syncer: a clock, the kept state and a counter for core starts. */
