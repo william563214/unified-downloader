@@ -3,7 +3,10 @@
 import base64
 import io
 import json
+import multiprocessing
+import socket
 import sys
+import threading
 import time
 
 import pytest
@@ -160,7 +163,7 @@ def test_403_is_told_apart(serve, reply, code):
     assert str(caught.value).startswith(f"{code}: ")
 
 
-@pytest.mark.parametrize("status", [403, 502])
+@pytest.mark.parametrize("status", [401, 403])
 def test_a_page_from_something_else_is_neither(serve, status):
     serve(abc=answer(status, "<h1>Access denied</h1>", Server="squid"))
     with pytest.raises(RuntimeError) as caught:
@@ -347,16 +350,291 @@ def test_a_login_that_ran_out_is_renewed_with_the_saved_password(serve, secrets)
 
 def test_a_new_login_from_another_window_survives(serve, secrets):
     signed_in(secrets, access_expires=-5)
-    session = serve()
+    newer = {"iwara.user_token": jwt("newer"), "iwara.access_token": jwt("newer-access")}
+    while_renewing(serve(token=REVOKED[0]), secrets, newer)
+    assert iwara_auth.ensure_access_token() == newer["iwara.access_token"]
+    assert secrets == newer
 
-    def revoked_meanwhile(*args, **kwargs):
-        secrets["iwara.user_token"] = "newer"
-        return REVOKED[0]
 
-    session.request = revoked_meanwhile
-    with pytest.raises(iwara_auth.iwara_login_expired):
-        iwara_auth.ensure_access_token()
-    assert secrets["iwara.user_token"] == "newer"
+# ── the login changes while it is being renewed ──────────────────────────────
+
+
+def while_renewing(session, secrets, change):
+    """replace the stored login by ``change`` when Iwara has been asked."""
+    answer_of = session.request
+
+    def request(method, url, **kwargs):
+        reply = answer_of(method, url, **kwargs)
+        secrets.clear()
+        secrets.update(change)
+        return reply
+
+    session.request = request
+
+
+RENEWALS = [
+    {},  # with the user token
+    {"user_expires": -5, "password": "pw"},  # with the saved password
+]
+
+
+@pytest.mark.parametrize("how", RENEWALS)
+def test_logging_out_meanwhile_is_not_undone(serve, secrets, how):
+    routes = {
+        "login": answer(200, {"token": jwt("again")}),
+        "token": answer(200, {"accessToken": jwt("fresh")}),
+    }
+    signed_in(secrets, access_expires=-5, **how)
+    while_renewing(serve(**routes), secrets, {})
+    with pytest.raises(iwara.iwara_access_error) as caught:
+        iwara.iwara_extractor()._get_video_info("abc")  # not as a guest either
+    assert caught.value.code == "iwara_login_changed"
+    assert secrets == {}
+
+    signed_in(secrets, access_expires=-5, **how)
+    while_renewing(serve(**routes), secrets, {})
+    assert iwara_auth.whoami().logged_in is False
+    assert secrets == {}
+
+
+@pytest.mark.parametrize("how", RENEWALS)
+def test_another_account_meanwhile_is_not_overwritten(serve, secrets, how):
+    signed_in(secrets, access_expires=-5, **how)
+    other = {"iwara.user_token": jwt("other"), "iwara.access_token": jwt("other-access")}
+    while_renewing(
+        serve(
+            login=answer(200, {"token": jwt("again")}),
+            token=answer(200, {"accessToken": jwt("fresh")}),
+        ),
+        secrets,
+        other,
+    )
+    assert iwara_auth.ensure_access_token() == other["iwara.access_token"]
+    assert secrets == other
+
+
+def test_logout_waits_until_a_renewal_has_compared_and_written(serve, secrets, monkeypatch):
+    signed_in(secrets, access_expires=-5)
+    serve(token=answer(200, {"accessToken": jwt("fresh")}))
+    logout = threading.Thread(target=iwara_auth.logout)
+    write = iwara_auth.set_secret
+
+    def slow_write(key, value):
+        if not logout.ident:
+            logout.start()  # after the comparison, before the first write
+            logout.join(0.3)
+        write(key, value)
+
+    monkeypatch.setattr(iwara_auth, "set_secret", slow_write)
+    iwara_auth.ensure_access_token()
+    logout.join(5)
+    assert secrets == {}
+
+
+def test_logins_and_logout_take_the_lock_but_not_while_asking_iwara(serve, secrets):
+    from udl.secrets import secrets_lock
+
+    session = serve(
+        login=answer(200, {"token": jwt("t")}),
+        token=answer(200, {"accessToken": jwt("a")}),
+        user=answer(200, {"username": "me"}),
+    )
+    answer_of = session.request
+
+    def request(*args, **kwargs):
+        with secrets_lock("iwara-login", timeout=0):  # free while waiting for the network
+            return answer_of(*args, **kwargs)
+
+    session.request = request
+    actions = [
+        lambda: iwara_auth.login("me", "pw"),
+        lambda: iwara_auth.login_with_token(jwt("browser")),
+        iwara_auth.logout,
+    ]
+    for action in actions:
+        action()
+
+    kept = signed_in(secrets, access_expires=-5)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(iwara_auth, "secrets_lock", lambda name: secrets_lock(name, timeout=0))
+        with secrets_lock("iwara-login"):
+            for action in [*actions, iwara_auth.ensure_access_token]:
+                session.request = answer_of
+                with pytest.raises(iwara.iwara_access_error) as caught:
+                    action()
+                assert caught.value.code == "iwara_busy"
+    assert secrets == kept
+
+
+def _hold_lock(folder, ready):
+    from udl import secrets
+
+    secrets._app_data_dir = lambda: folder
+    with secrets.secrets_lock("iwara-login"):
+        ready.set()
+        time.sleep(60)
+
+
+def test_a_killed_process_does_not_keep_the_lock(private_store):
+    from udl.secrets import secrets_lock
+
+    context = multiprocessing.get_context("spawn")
+    ready = context.Event()
+    holder = context.Process(target=_hold_lock, args=(private_store.parent, ready))
+    holder.start()
+    try:
+        assert ready.wait(20)
+        with pytest.raises(TimeoutError), secrets_lock("iwara-login", timeout=0):
+            pass
+        holder.kill()
+        holder.join(5)
+        with secrets_lock("iwara-login", timeout=1):
+            pass
+    finally:
+        holder.kill()
+
+
+# ── no connection, and "come back later" ─────────────────────────────────────
+
+
+@pytest.fixture(params=["curl_cffi", "requests"])
+def real_session(request, monkeypatch, secrets):
+    """the real client, against this computer only."""
+    if request.param == "requests":
+        monkeypatch.setattr(iwara, "_curl_session", lambda: None)
+    ext = iwara.iwara_extractor()
+    assert type(ext._session).__module__.split(".")[0] == request.param
+    yield ext
+    ext._session.close()
+
+
+@pytest.fixture
+def local_server():
+    """serves one connection after another with the given function."""
+    sockets = []
+
+    def start(handle):
+        server = socket.create_server(("127.0.0.1", 0))
+        sockets.append(server)
+
+        def run():
+            while True:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                with client:
+                    try:
+                        client.recv(65536)
+                        handle(client)
+                    except OSError:
+                        pass
+
+        threading.Thread(target=run, daemon=True).start()
+        return server.getsockname()[1]
+
+    yield start
+    for server in sockets:
+        server.close()
+
+
+@pytest.mark.parametrize("problem", ["dns", "refused", "proxy", "tls", "timeout"])
+def test_a_failed_connection_has_one_code_and_no_client_text(
+    real_session, local_server, monkeypatch, problem
+):
+    monkeypatch.setattr(iwara, "iwara_timeout", (1, 1))
+    url = "https://127.0.0.1:1/x"
+    if problem == "dns":
+        url = "https://no-such-host.invalid/x"
+    elif problem == "proxy":
+        real_session._session.proxies = {"all": "http://user:hunter2@127.0.0.1:1"}
+    elif problem == "tls":
+        url = f"https://127.0.0.1:{local_server(lambda c: c.sendall(b'not tls' * 9))}/x"
+    elif problem == "timeout":
+        url = f"http://127.0.0.1:{local_server(lambda c: time.sleep(3))}/x"
+    with pytest.raises(iwara.iwara_access_error) as caught:
+        real_session._get_json(url)
+    text = str(caught.value)
+    assert caught.value.code == "iwara_unreachable"
+    assert text.startswith("iwara_unreachable: could not reach Iwara (")
+    assert "curl" not in text.lower() and "hunter2" not in text
+
+
+def test_a_slow_answer_is_waited_for_and_a_stalled_one_is_not(local_server, monkeypatch, secrets):
+    monkeypatch.setattr(iwara, "iwara_stall_seconds", 1)
+    monkeypatch.setattr(iwara, "iwara_timeout", (1, 20))
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n"
+
+    def slowly(client):
+        client.sendall(head)
+        for byte in b'{"a": 1}':
+            client.sendall(bytes([byte]))
+            time.sleep(0.3)
+
+    ext = iwara.iwara_extractor()
+    assert ext._get_json(f"http://127.0.0.1:{local_server(slowly)}/x") == {"a": 1}
+    start = time.monotonic()
+    with pytest.raises(iwara.iwara_unavailable_error):
+        ext._get_json(f"http://127.0.0.1:{local_server(lambda c: time.sleep(12))}/x")
+    assert time.monotonic() - start < 8
+
+
+UNAVAILABLE = [
+    (requests.ConnectionError("down"), "iwara_unreachable"),
+    (requests.ReadTimeout("slow"), "iwara_unreachable"),
+    (answer(500, {"message": "errors.internal"}), "iwara_unreachable"),
+    (answer(503, "<h1>Service Unavailable</h1>"), "iwara_unreachable"),
+    (answer(429, "error code: 1015", Server="cloudflare"), "iwara_rate_limited"),
+]
+GONE = [
+    answer(404, {"message": "errors.notFound"}),
+    answer(403, {"message": "errors.privateVideo"}),
+    answer(200, {"id": "two", "private": True}),
+]
+
+
+def listing(**routes):
+    return {
+        "list": answer(200, {"title": "L", "results": [{"id": "one"}, {"id": "two"}]}),
+        "someone": answer(200, {"user": {"id": "u1"}}),
+        "videos": answer(200, {"results": [{"id": "one"}, {"id": "two"}]}),
+        "one": answer(200, {"id": "one", "fileUrl": "https://files.iwara.tv/file/f1?expires=1"}),
+        "two": answer(200, {"id": "two", "fileUrl": "https://files.iwara.tv/file/f2?expires=1"}),
+        "f1": answer(200, [{"name": "Source", "src": {"download": "//cdn/1.mp4"}}]),
+        "f2": answer(200, [{"name": "Source", "src": {"download": "//cdn/2.mp4"}}]),
+        **routes,
+    }
+
+
+@pytest.mark.parametrize("page", ["playlist/list", "profile/someone"])
+@pytest.mark.parametrize("step", ["two", "f2"])
+@pytest.mark.parametrize(("reply", "code"), UNAVAILABLE)
+def test_a_list_fails_rather_than_drop_a_video(serve, page, step, reply, code):
+    serve(**listing(**{step: reply}))
+    with pytest.raises(iwara.iwara_access_error) as caught:
+        iwara.iwara_extractor().resolve(f"https://www.iwara.tv/{page}")
+    assert caught.value.code == code
+
+
+@pytest.mark.parametrize("reply", GONE)
+def test_a_list_leaves_out_what_is_gone_or_private(serve, reply):
+    down = requests.ConnectionError("down")
+    # also when the second host, asked after a refusal, cannot be reached
+    for answers in (reply, [reply, down]):
+        serve(**listing(two=answers))
+        result = iwara.iwara_extractor().resolve("https://www.iwara.tv/playlist/list")
+        assert [f.meta["video_id"] for f in result.files] == ["one"]
+
+
+def test_the_second_host_can_answer_but_not_declare_a_video_gone(serve):
+    down = requests.ConnectionError("down")
+    found = listing()["two"]
+    serve(**listing(two=[down, found]))
+    ext = iwara.iwara_extractor()
+    assert len(ext.resolve("https://www.iwara.tv/playlist/list").files) == 2
+    serve(**listing(two=[down, GONE[0]]))
+    with pytest.raises(iwara.iwara_access_error, match="iwara_unreachable"):
+        iwara.iwara_extractor().resolve("https://www.iwara.tv/playlist/list")
 
 
 # ── secrets stay out of output ───────────────────────────────────────────────

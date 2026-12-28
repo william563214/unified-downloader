@@ -42,7 +42,10 @@ from udl.network import (
 iwara_api = "https://api.iwara.tv"
 iwara_api_alt = "https://apiq.iwara.tv"
 iwara_origin = "https://www.iwara.tv"
-iwara_timeout = 30.0
+# connect, read. curl_cffi takes the sum as the limit for the whole request,
+# which 30 s would cut short on a slow proxy; _curl_session ends a stalled one
+iwara_timeout = (30.0, 60.0)
+iwara_stall_seconds = 30
 iwara_max_pages = 100
 iwara_page_limit = 32
 # quality ladder matches upstream VideoApiMixin._pick_download_quality
@@ -119,6 +122,10 @@ class iwara_access_error(RuntimeError):
         self.code = code
 
 
+class iwara_unavailable_error(iwara_access_error):
+    """no answer, or one that only says to come back later: 429 and 5xx."""
+
+
 class iwara_forbidden_error(RuntimeError):
     """Iwara itself refused: this account may not see the item."""
 
@@ -128,9 +135,16 @@ class iwara_forbidden_error(RuntimeError):
 def _curl_session() -> Any | None:
     """a curl_cffi session that connects like Chrome, or None when it cannot load."""
     try:
+        from curl_cffi import CurlOpt
         from curl_cffi import requests as curl_requests
 
-        session = curl_requests.Session(impersonate="chrome")
+        session = curl_requests.Session(
+            impersonate="chrome",
+            curl_options={
+                CurlOpt.LOW_SPEED_LIMIT: 1,
+                CurlOpt.LOW_SPEED_TIME: iwara_stall_seconds,
+            },
+        )
     except Exception:  # noqa: BLE001 — not installed, or its library does not load
         return None
     # curl_cffi sends the User-Agent that matches its handshake
@@ -308,27 +322,35 @@ class iwara_extractor(extractor):
     ) -> Response:
         """GET with the login attached; an access token Iwara rejects is renewed once."""
         auth = self._auth_headers()
-        resp = self._session.get(
-            url, params=params, headers={**auth, **(headers or {})}, timeout=iwara_timeout
-        )
-        try:
-            raise_if_cloudflare(resp)
-            if resp.status_code != 401 or not auth or self._token_override:
-                return resp
-            self._ensure_session_token(rejected=self.token)
-        except Exception:
-            resp.close()
-            raise
+        resp = self._get_once(url, params=params, headers={**auth, **(headers or {})})
+        if resp.status_code != 401 or not auth or self._token_override:
+            return resp
         resp.close()
-        resp = self._session.get(
-            url,
-            params=params,
-            headers={**self._auth_headers(), **(headers or {})},
-            timeout=iwara_timeout,
+        self._ensure_session_token(rejected=self.token)
+        return self._get_once(
+            url, params=params, headers={**self._auth_headers(), **(headers or {})}
         )
+
+    def _get_once(self, url: str, **kwargs: Any) -> Response:
+        """GET an answer about the item; anything else raises ``iwara_access_error``."""
+        try:
+            resp = self._session.get(url, timeout=iwara_timeout, **kwargs)
+        except OSError as exc:  # both requests and curl_cffi errors
+            # the type only: the text is curl's own and may name the proxy
+            raise iwara_unavailable_error(
+                "iwara_unreachable", f"could not reach Iwara ({type(exc).__name__})"
+            ) from None
         try:
             raise_if_cloudflare(resp)
-        except Exception:
+            if resp.status_code == 429:
+                raise iwara_unavailable_error(
+                    "iwara_rate_limited", "too many requests (HTTP 429); wait and retry"
+                )
+            if resp.status_code >= 500:
+                raise iwara_unavailable_error(
+                    "iwara_unreachable", f"Iwara is not working (HTTP {resp.status_code})"
+                )
+        except iwara_access_error:
             resp.close()
             raise
         return resp
@@ -407,14 +429,20 @@ class iwara_extractor(extractor):
         return title, videos
 
     def _get_video_info(self, video_id: str) -> dict[str, Any]:
-        last_error: Exception | None = None
+        error: Exception | None = None
         for root in (iwara_api, iwara_api_alt):
             try:
                 data = self._get_json(f"{root}/video/{video_id}")
+            except iwara_unavailable_error as exc:
+                # the other host may work, but only this answer counts otherwise
+                error = error or exc
+                continue
             except iwara_access_error:
                 raise
             except Exception as exc:  # noqa: BLE001
-                last_error = exc
+                error = error or exc
+                if isinstance(error, iwara_unavailable_error):
+                    continue
                 if "404" in str(exc) or "not found" in str(exc).lower():
                     raise RuntimeError(
                         "video not found or not visible without login "
@@ -424,7 +452,7 @@ class iwara_extractor(extractor):
             if not isinstance(data, dict):
                 raise RuntimeError(f"unexpected video response type: {type(data).__name__}")
             return data
-        raise last_error or RuntimeError(f"failed to fetch video {video_id}")
+        raise error or RuntimeError(f"failed to fetch video {video_id}")
 
     # ── quality / download URL ───────────────────────────────────────────────
 
@@ -432,6 +460,7 @@ class iwara_extractor(extractor):
         salts = merge_salts(self.extra_salts)
         last_error = ""
         saw_reject = False
+        unavailable: iwara_unavailable_error | None = None
         for _salt, x_version in iter_x_versions(file_url, salts):
             resp = None
             try:
@@ -452,8 +481,8 @@ class iwara_extractor(extractor):
                 if isinstance(data, list) and data:
                     return [item for item in data if isinstance(item, dict)]
                 last_error = f"empty or non-list file sources: {data!r}"
-            except iwara_xversion_error:
-                raise
+            except iwara_unavailable_error as exc:
+                unavailable = exc
             except RuntimeError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -461,6 +490,8 @@ class iwara_extractor(extractor):
             finally:
                 if resp is not None:
                     resp.close()
+        if unavailable is not None:
+            raise unavailable
         if saw_reject:
             raise iwara_xversion_error(x_version_rotate_hint)
         raise RuntimeError(
