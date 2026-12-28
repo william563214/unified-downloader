@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { humanizeError } from "../errors";
+import { formatLocalTime, formatUtcTime } from "../format";
 import { AccountSection } from "./AccountSection";
+import { auto_sync_labels, nextSyncAt, type SyncState } from "./autoSync";
 import { PreviewModal } from "./PreviewModal";
 import type { BrowsePage, IwaraSubscription, IwaraVideo } from "./types";
 import { VideoGrid } from "./VideoGrid";
@@ -9,12 +11,20 @@ import { VideoGrid } from "./VideoGrid";
 type Props = {
   downloadDir: string;
   cloudflareBypass: boolean;
+  /** 0 = off */
+  autoSyncMinutes: number;
+  /** a manual or automatic sync is running */
+  syncing: boolean;
+  onSync: () => Promise<SyncState | null>;
   onEnqueueStarted?: () => void;
 };
 
 export function SubscriptionsPage({
   downloadDir,
   cloudflareBypass,
+  autoSyncMinutes,
+  syncing,
+  onSync,
   onEnqueueStarted,
 }: Props) {
   const [subs, setSubs] = useState<IwaraSubscription[]>([]);
@@ -32,19 +42,21 @@ export function SubscriptionsPage({
   const [loadingWorks, setLoadingWorks] = useState(false);
   const [onlyMissing, setOnlyMissing] = useState(false);
   const requestRef = useRef(0);
-  const [syncSummary, setSyncSummary] = useState<string | null>(null);
+  const [syncState, setSyncState] = useState<SyncState | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (keepSelected = false) => {
     setBusy(true);
     setError(null);
     try {
-      const [list, news] = await Promise.all([
+      const [list, news, sync] = await Promise.all([
         invoke<IwaraSubscription[]>("iwara_subscriptions", {}),
         invoke<{ items: IwaraVideo[] }>("iwara_new_items", { limit: 500 }),
+        invoke<SyncState>("iwara_sync_state"),
       ]);
+      setSyncState(sync);
       setSubs(Array.isArray(list) ? list : []);
       setNewItems(Array.isArray(news?.items) ? news.items : []);
-      setSelected(new Set());
+      if (!keepSelected) setSelected(new Set());
     } catch (e) {
       setError(humanizeError(String(e)));
     } finally {
@@ -52,9 +64,11 @@ export function SubscriptionsPage({
     }
   }, []);
 
+  // on opening the page, and again after every sync; an automatic one can end
+  // while the user is picking videos
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!syncing) void refresh(true);
+  }, [refresh, syncing]);
 
   async function openSub(sub: IwaraSubscription | null, nextPage = 0) {
     // a slow reply for the previous subscription must not replace this one
@@ -124,27 +138,13 @@ export function SubscriptionsPage({
       setError("請先在設定中指定下載目錄");
       return;
     }
-    setBusy(true);
     setError(null);
-    setSyncSummary(null);
     try {
-      const result = await invoke<{
-        new_total: number;
-        enqueued_total: number;
-        subscriptions: number;
-      }>("iwara_sync", {
-        output: downloadDir,
-        cloudflareBypass,
-        maxPages: 5,
-      });
-      setSyncSummary(
-        `已檢查 ${result.subscriptions} 個訂閱：新內容 ${result.new_total}，已入佇列 ${result.enqueued_total}`,
-      );
-      onEnqueueStarted?.();
-      await refresh();
+      const result = await onSync();
+      // stay here otherwise: the result is shown on this page
+      if (result?.enqueuedTotal) onEnqueueStarted?.();
     } catch (e) {
       setError(humanizeError(String(e)));
-      setBusy(false);
     }
   }
 
@@ -191,6 +191,9 @@ export function SubscriptionsPage({
       setBusy(false);
     }
   }
+
+  const failed = syncState?.failed ?? [];
+  const nextSync = nextSyncAt(syncState?.timerFrom ?? null, autoSyncMinutes, Date.now());
 
   const newIds = new Set(newItems.map((item) => item.video_id));
   // two subscriptions can list the same video
@@ -243,15 +246,40 @@ export function SubscriptionsPage({
         <button type="button" className="primary" disabled={busy} onClick={() => void addSub()}>
           新增訂閱
         </button>
-        <button type="button" className="ghost" disabled={busy} onClick={() => void syncNow()}>
-          {busy ? "同步中…" : "立即同步"}
+        <button type="button" className="ghost" disabled={busy || syncing} onClick={() => void syncNow()}>
+          {syncing ? "同步中…" : "立即同步"}
         </button>
         <button type="button" className="ghost" disabled={busy} onClick={() => void refresh()}>
           重新整理
         </button>
       </div>
 
-      {syncSummary ? <p className="muted">{syncSummary}</p> : null}
+      <p className="muted">
+        上次同步：
+        {syncState?.finishedAt
+          ? `${formatLocalTime(syncState.finishedAt)}（${syncState.auto ? "自動" : "手動"}）` +
+            (syncState.error && syncState.subscriptions === 0
+              ? "，失敗"
+              : `，檢查 ${syncState.subscriptions} 個訂閱，新內容 ${syncState.newTotal}，加入佇列 ${syncState.enqueuedTotal}`)
+          : "尚無紀錄"}
+        <br />
+        自動同步：
+        {!autoSyncMinutes
+          ? "關閉，可在「設定 → 帳號 · Iwara」開啟"
+          : !downloadDir.trim()
+            ? "尚未設定下載目錄，不會執行"
+            : `${auto_sync_labels[autoSyncMinutes]}，下次預計 ${
+                nextSync <= Date.now() ? "即將開始" : formatLocalTime(nextSync)
+              }`}
+      </p>
+      {syncState?.error ? (
+        <p className="error-text">
+          {failed.length > 0
+            ? `${failed.length} 個訂閱同步失敗（${failed.slice(0, 3).join("、")}${failed.length > 3 ? "…" : ""}）：`
+            : "同步失敗："}
+          {humanizeError(syncState.error)}
+        </p>
+      ) : null}
       {error ? <p className="error-text">{error}</p> : null}
 
       <div className="iwara-sub-panes">
@@ -294,7 +322,7 @@ export function SubscriptionsPage({
             <div>
               <h3>{active ? active.title : "全部新內容"}</h3>
               {active?.last_checked_at ? (
-                <small className="muted">上次檢查 {active.last_checked_at}</small>
+                <small className="muted">上次檢查 {formatUtcTime(active.last_checked_at)}</small>
               ) : null}
             </div>
             {active ? (

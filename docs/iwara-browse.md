@@ -52,13 +52,31 @@ udl iwara section-remove ID --json
 - `udl iwara import-following` 把帳號 Following 寫入同一張表；`--sync -o DIR` 可接著增量入佇列。
 - `udl iwara sync -o DIR` 依 `last_seen_video_id` 增量抓新片，套用訂閱篩選後寫入 `iwara_subscription_items`，並可 enqueue。
 
+- 已下載或已在佇列中的影片不會再加入。
+- 單一訂閱失敗不影響其他訂閱；讀到一半失敗時，已讀到的影片照常加入，其餘的下次再補。
+- 同一個資料庫一次只能有一個同步（介面、「匯入並同步」與終端機的 `udl iwara sync` 都算）。後來的會直接結束並回報 `iwara sync already running`。鎖定檔是資料庫旁的 `udl.sqlite3.iwara-sync`，程序結束時由系統釋放，不必手動刪除。
+
+### 自動同步（GUI）
+
+在「設定 → 帳號 · Iwara → 訂閱自動同步」選擇間隔，預設關閉。沿用手動同步的邏輯與各訂閱的篩選條件。
+
+- 只在程式開啟時執行，不會安裝背景服務。每 30 秒檢查一次是否到期，檢查時只讀狀態檔，不啟動核心。
+- 間隔跨啟動累計。啟動時已到期，約 30 秒後同步一次；錯過多次也只補一次。從未同步過視為已到期。
+- 手動同步也會重新計時；全部失敗的手動同步則不影響原定時間。
+- 自動同步失敗時，要等下一個間隔才會再試。
+- 系統時間被往回調、上次同步變成未來時間時，視為已到期。
+- 沒有設定下載目錄時不執行。
+- 終端機的 `udl iwara sync` 不會更新介面上的時間與結果。
+
+設定值是 `settings.json` 的 `iwaraAutoSyncMinutes`（分鐘，0 為關閉；不在選單內的值視為關閉）。上次同步的時間與結果存在同目錄的 `iwara-sync.json`，資料庫結構沒有改變。
+
 ## 修復中心（Iwara）
 
 過期下載 URL 不需站點專用修補：對缺失／半成品／hash 不符的 history 列執行 `udl repair fix requeue`（GUI「修復」→ 重新入佇列）即可。佇列重跑時 extractor 會重新 resolve，並自動使用 keychain session（含私有片）。
 
 ## GUI
 
-- **設定 → Iwara**：畫質、Cloudflare、帳號登入／登出／檢查工作階段
+- **設定 → Iwara**：畫質、Cloudflare、訂閱自動同步、帳號登入／登出／檢查工作階段
 - **Iwara → 訂閱**：匯入 Following、匯入並同步、本機訂閱列表、新內容
 - **Iwara → 瀏覽／首頁**：瀏覽網格、SFW／NSFW、自訂區塊、HTML5 預覽
 

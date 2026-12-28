@@ -203,6 +203,9 @@ struct AppSettings {
     minimize_to_tray: bool,
     #[serde(default = "default_theme_mode")]
     theme_mode: String,
+    // Iwara subscription auto sync: minutes between two syncs, 0 = off
+    #[serde(default)]
+    iwara_auto_sync_minutes: u32,
     // MCP stdio server for AI clients (off by default)
     #[serde(default)]
     mcp_enabled: bool,
@@ -459,6 +462,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             minimize_to_tray: false,
             theme_mode: default_theme_mode(),
+            iwara_auto_sync_minutes: 0,
             mcp_enabled: false,
             checksum_auto: default_checksum_auto(),
             av_hook_enabled: false,
@@ -3440,14 +3444,129 @@ async fn iwara_subscriptions(app: AppHandle) -> Result<serde_json::Value, String
     .await
 }
 
+/// Last subscription sync, kept between starts so the interval goes on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct IwaraSyncState {
+    /// the next automatic sync is one interval after this (ms, clock time)
+    timer_from: Option<u64>,
+    finished_at: Option<u64>,
+    auto: bool,
+    subscriptions: usize,
+    new_total: u64,
+    enqueued_total: u64,
+    /// subscriptions that failed
+    failed: Vec<String>,
+    /// first error
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct IwaraSyncStore(Mutex<Option<IwaraSyncState>>);
+
+impl IwaraSyncStore {
+    fn get(&self, file: &Path) -> IwaraSyncState {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get_or_insert_with(|| {
+            fs::read_to_string(file)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default()
+        })
+        .clone()
+    }
+
+    /// Kept in memory too: a disk that cannot be written must not cause a sync on every check.
+    fn set(&self, file: &Path, state: &IwaraSyncState) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+        let raw = serde_json::to_string_pretty(state).unwrap_or_default();
+        if let Err(e) = fs::write(file, raw) {
+            eprintln!("save iwara sync state: {e}");
+        }
+    }
+}
+
+fn iwara_sync_outcome(
+    previous: &IwaraSyncState,
+    result: &Result<serde_json::Value, String>,
+    auto: bool,
+    now: u64,
+) -> IwaraSyncState {
+    let last_line = |text: &str| text.trim().lines().last().unwrap_or_default().to_string();
+    let mut state = IwaraSyncState {
+        timer_from: Some(now),
+        finished_at: Some(now),
+        auto,
+        ..Default::default()
+    };
+    let rows = match result {
+        Ok(payload) => match payload["results"].as_array() {
+            Some(rows) => {
+                state.new_total = payload["new_total"].as_u64().unwrap_or(0);
+                state.enqueued_total = payload["enqueued_total"].as_u64().unwrap_or(0);
+                rows.as_slice()
+            }
+            None => {
+                let error = payload["error"].as_str().unwrap_or("unexpected sync result");
+                state.error = Some(last_line(error));
+                &[]
+            }
+        },
+        Err(error) => {
+            state.error = Some(last_line(error));
+            &[]
+        }
+    };
+    state.subscriptions = rows.len();
+    for row in rows {
+        if let Some(error) = row["error"].as_str() {
+            state.failed.push(row["key"].as_str().unwrap_or("?").into());
+            state.error.get_or_insert_with(|| last_line(error));
+        }
+    }
+    // a manual sync restarts the interval only when it got something done; a
+    // failed automatic one always does, or it would run again at once
+    if !auto && state.error.is_some() && state.failed.len() == rows.len() {
+        state.timer_from = previous.timer_from;
+    }
+    state
+}
+
+fn save_iwara_sync(
+    app: &AppHandle,
+    result: &Result<serde_json::Value, String>,
+    auto: bool,
+) -> Result<IwaraSyncState, String> {
+    let file = iwara_sync_path(app)?;
+    let store = app.state::<IwaraSyncStore>();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |passed| passed.as_millis() as u64);
+    let state = iwara_sync_outcome(&store.get(&file), result, auto, now);
+    store.set(&file, &state);
+    Ok(state)
+}
+
+fn iwara_sync_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("iwara-sync.json"))
+}
+
+/// Asked on every check, so it must not start the core.
+#[tauri::command]
+async fn iwara_sync_state(app: AppHandle) -> Result<IwaraSyncState, String> {
+    Ok(app.state::<IwaraSyncStore>().get(&iwara_sync_path(&app)?))
+}
+
+/// A failed sync is part of the returned state, not an error.
 #[tauri::command]
 async fn iwara_sync(
     app: AppHandle,
+    auto: bool,
     output: String,
     cloudflare_bypass: Option<bool>,
     max_pages: Option<u32>,
     quality: Option<String>,
-) -> Result<serde_json::Value, String> {
+) -> Result<IwaraSyncState, String> {
     let settings = load_settings_file(&app);
     let mut args = vec![
         "iwara".into(),
@@ -3468,7 +3587,8 @@ async fn iwara_sync(
     if cloudflare_bypass.unwrap_or(settings.iwara_cloudflare_bypass) {
         args.push("--cloudflare-bypass".into());
     }
-    run_udl_json(&app, args).await
+    let result = run_udl_json(&app, args).await;
+    save_iwara_sync(&app, &result, auto)
 }
 
 #[tauri::command]
@@ -3752,7 +3872,11 @@ async fn iwara_import_following(
         args.push("-o".into());
         args.push(out);
     }
-    run_udl_json(&app, args).await
+    let payload = run_udl_json(&app, args).await?;
+    if payload["sync"].is_object() {
+        save_iwara_sync(&app, &Ok(payload["sync"].clone()), false)?;
+    }
+    Ok(payload)
 }
 
 #[derive(Clone, Serialize)]
@@ -3877,7 +4001,8 @@ pub fn run() {
         .plugin(hotkey::init_plugin().build())
         .manage(JobState {
             children: Mutex::new(HashMap::new()),
-        });
+        })
+        .manage(IwaraSyncStore::default());
 
     if updater_enabled {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -3979,6 +4104,7 @@ pub fn run() {
             iwara_unsubscribe,
             iwara_subscriptions,
             iwara_sync,
+            iwara_sync_state,
             iwara_new_items,
             iwara_mark_seen,
             iwara_sections,
@@ -4073,5 +4199,72 @@ mod tests {
         fs::write(dir.join("real.sqlite3-wal"), "a").unwrap();
         assert_ne!(queue_file_stamp(&link).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn iwara_sync_outcome_restarts_the_interval_only_when_it_should() {
+        let before = IwaraSyncState {
+            timer_from: Some(1),
+            ..Default::default()
+        };
+        let ok = serde_json::json!({"key": "a", "error": null});
+        let bad = serde_json::json!({"key": "b", "error": "Traceback\nHTTP 403"});
+        let payload = |rows: &[&serde_json::Value]| {
+            Ok(serde_json::json!({"new_total": 3, "enqueued_total": 2, "results": rows}))
+        };
+        let offline = Err("udl exited Some(1): boom\n".to_string());
+        // result, automatic, interval restarts, failed subscriptions
+        let cases = [
+            (payload(&[&ok]), false, true, 0),
+            (payload(&[]), false, true, 0),
+            (payload(&[&ok, &bad]), false, true, 1),
+            (payload(&[&bad]), false, false, 1),
+            (payload(&[&bad]), true, true, 1),
+            (offline.clone(), false, false, 0),
+            (offline.clone(), true, true, 0),
+        ];
+        for (result, auto, restarts, failed) in cases {
+            let state = iwara_sync_outcome(&before, &result, auto, 9);
+            assert_eq!(state.timer_from, Some(if restarts { 9 } else { 1 }));
+            assert_eq!(state.finished_at, Some(9));
+            assert_eq!(state.failed.len(), failed);
+        }
+
+        let part = iwara_sync_outcome(&before, &payload(&[&ok, &bad]), true, 9);
+        assert_eq!((part.subscriptions, part.new_total, part.enqueued_total), (2, 3, 2));
+        assert_eq!(part.failed, ["b"]);
+        assert_eq!(part.error.as_deref(), Some("HTTP 403"));
+        let state = iwara_sync_outcome(&before, &offline, true, 9);
+        assert_eq!(state.error.as_deref(), Some("udl exited Some(1): boom"));
+        let odd = Ok(serde_json::json!({"ok": false, "error": "no"}));
+        assert_eq!(iwara_sync_outcome(&before, &odd, true, 9).error.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn iwara_sync_state_survives_a_restart_and_a_broken_disk() {
+        let dir = temp_dir();
+        let file = dir.join("iwara-sync.json");
+        let state = IwaraSyncState {
+            timer_from: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(IwaraSyncStore::default().get(&file), IwaraSyncState::default());
+        IwaraSyncStore::default().set(&file, &state);
+        assert_eq!(IwaraSyncStore::default().get(&file), state);
+        fs::write(&file, "{").unwrap();
+        assert_eq!(IwaraSyncStore::default().get(&file), IwaraSyncState::default());
+
+        let store = IwaraSyncStore::default();
+        let missing = dir.join("missing").join("iwara-sync.json");
+        store.set(&missing, &state);
+        assert_eq!(store.get(&missing), state);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn iwara_auto_sync_is_off_by_default() {
+        assert_eq!(AppSettings::default().iwara_auto_sync_minutes, 0);
+        let old: AppSettings = serde_json::from_str(r#"{"downloadDir": "/d"}"#).unwrap();
+        assert_eq!(old.iwara_auto_sync_minutes, 0);
     }
 }
