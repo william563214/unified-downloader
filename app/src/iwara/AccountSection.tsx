@@ -121,7 +121,11 @@ export function AccountSection({
     setError(null);
     setMessage(null);
     try {
-      await invoke("iwara_logout", {});
+      const result = await invoke<{ error?: string }>("iwara_logout", {});
+      if (result?.error) {
+        setError(humanizeError(result.error));
+        return;
+      }
       setAccount({ logged_in: false });
       setMessage("已登出並清除鑰匙圈中的 Iwara 憑證");
     } catch (e) {

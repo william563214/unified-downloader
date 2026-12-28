@@ -19,6 +19,7 @@ udl iwara import-following [--sync -o DIR] --json
 - **Token 登入**：帳密登入被 Cloudflare 擋下、瀏覽器卻能登入時使用。在電腦瀏覽器登入 www.iwara.tv，按 F12 → 「應用程式」（Firefox 為「儲存空間」）→「本機儲存空間」，複製 `token` 的值（不是 `accessToken`）。Token 等同密碼；保存位置與帳密相同，登入成功後會移除先前保存的帳密，過期後需重新貼上。Token 只經 stdin 傳給核心，不放在命令列參數。
 - Access token 過期時會用 user token 呼叫 `POST /user/token` 刷新；user token 到期則用保存的帳密重新登入，沒有帳密就登出。
 - **登入被 Iwara 作廢**（刷新時回 401 或 `errors.forbidden`）：清除本機登入資料並提示重新登入，不會自動用帳密重登。斷線、逾時、5xx、429 與 Cloudflare 攔截只回報錯誤，登入資料不動。
+- 更新登入途中若已登出或換帳號，以後來的狀態為準，不寫回舊登入。比對與寫入由跨程序的鎖保護（檔案後備資料夾內的 `iwara-login.lock`），等待網路時不持有，程序結束時由系統釋放。
 - CLI／GUI 下載與 browse／search／preview／sync 在未傳 `--token` 時會自動帶上 keychain session，因此帳號可見的私有／好友影片與搜尋結果會反映登入態。
 - Cloudflare bypass 仍為 opt-in（`--cloudflare-bypass`／設定），預設關閉。
 
@@ -32,7 +33,13 @@ API 與登入請求用 curl_cffi 以 Chrome 的 TLS 握手連線，無法載入�
 | Cloudflare 封鎖目前網路 | `cloudflare_blocked` | 同上 |
 | Iwara 本身拒絕 | `iwara_forbidden` | 用有權限的帳號登入 |
 
-不會自動通過真人驗證，也不會更換 IP 或輪替代理。解析播放清單或作者頁時遇到前兩種情況，整個任務會失敗並可重試，不會當成影片不可下載而略過。
+不會自動通過真人驗證，也不會更換 IP 或輪替代理。
+
+其他連線問題也有固定的錯誤碼：斷線、DNS、代理、TLS、逾時與 5xx 為 `iwara_unreachable`，429 為 `iwara_rate_limited`。
+
+解析播放清單或作者頁時，遇到 Cloudflare 攔截或上述連線問題，整個任務會失敗並可重試。只有已刪除或沒有權限的影片會略過。
+
+逾時：連線 30 秒；用 curl_cffi 時整個請求最多 90 秒，資料停滯約 30 秒就中止，慢速代理因此不會在 30 秒時被切斷。
 
 ## CLI（瀏覽／訂閱）
 

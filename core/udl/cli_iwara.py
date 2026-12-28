@@ -349,7 +349,11 @@ def cmd_iwara(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "logout":
-        iwara_logout()
+        try:
+            iwara_logout()
+        except iwara_access_error as exc:
+            _print({"ok": False, "error": str(exc)}, as_json=as_json)
+            return 1
         _print({"ok": True, "logged_out": True}, as_json=as_json)
         return 0
 

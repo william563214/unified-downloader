@@ -23,6 +23,16 @@ test("a core message starting with its code reads the same with and without the 
   assert.match(humanizeError("iwara_unreachable: HTTP 503; the login is kept"), /不受影響/);
 });
 
+test("a failed connection reads the same for downloads and lists", () => {
+  const message = "iwara_unreachable: could not reach Iwara (DNSError)";
+  for (const code of [null, "iwara_unreachable"]) {
+    const text = humanizeError(message, code);
+    assert.match(text, /連不上.*網路或代理/);
+    assert.doesNotMatch(text, /DNSError|curl|[（(]/);
+  }
+  assert.match(humanizeError("iwara_rate_limited: HTTP 429"), /限制了請求次數/);
+});
+
 test("other messages are mapped as before", () => {
   assert.equal(humanizeError("request timed out"), "連線逾時，請檢查網路後重試");
   assert.equal(humanizeError("some_other_code: text"), "some_other_code: text");

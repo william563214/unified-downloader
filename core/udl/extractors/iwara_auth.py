@@ -13,6 +13,8 @@ import base64
 import json
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,7 +28,7 @@ from udl.extractors.iwara import (
     iwara_timeout,
     raise_if_cloudflare,
 )
-from udl.secrets import delete_secret, get_secret, set_secret
+from udl.secrets import delete_secret, get_secret, secrets_lock, set_secret
 
 # well-known keychain keys (lowercase per project convention)
 iwara_email_key = "iwara.email"
@@ -162,7 +164,28 @@ def stored_email() -> str | None:
     return value.strip() if value and value.strip() else None
 
 
-def clear_iwara_secrets() -> None:
+@contextmanager
+def _login_lock() -> Iterator[None]:
+    """hold while changing the stored login; never while waiting for Iwara."""
+    try:
+        with secrets_lock("iwara-login"):
+            yield
+    except TimeoutError:
+        raise iwara_auth_error(
+            "iwara_busy", "another process is changing the Iwara login; try again"
+        ) from None
+
+
+def _stored_login() -> tuple[str | None, str | None, str | None]:
+    """what tells one login from another: email, password and user token."""
+    return (
+        get_secret(iwara_email_key),
+        get_secret(iwara_password_key),
+        get_secret(iwara_user_token_key),
+    )
+
+
+def _clear_login() -> None:
     for key in (
         iwara_email_key,
         iwara_password_key,
@@ -170,13 +193,6 @@ def clear_iwara_secrets() -> None:
         iwara_access_token_key,
     ):
         delete_secret(key)
-
-
-def _store_tokens(*, email: str, password: str, user_token: str, access_token: str) -> None:
-    set_secret(iwara_email_key, email)
-    set_secret(iwara_password_key, password)
-    set_secret(iwara_user_token_key, user_token)
-    set_secret(iwara_access_token_key, access_token)
 
 
 def _send_json(
@@ -205,6 +221,21 @@ def _send_json(
         resp.close()
 
 
+def _password_login(session: Session, email: str, password: str) -> tuple[str, str]:
+    """email/password → user token and access token; stores nothing."""
+    status, data = _send_json(
+        session,
+        "POST",
+        f"{iwara_api}/user/login",
+        json={"email": email, "password": password},
+    )
+    user_token = data.get("token") if isinstance(data, dict) else None
+    if not (200 <= status < 300 and isinstance(user_token, str) and user_token.strip()):
+        raise _login_failure(_api_message(data), status)
+    user_token = user_token.strip()
+    return user_token, refresh_access_token(user_token, session=session)
+
+
 def login(
     email: str,
     password: str,
@@ -221,32 +252,13 @@ def login(
     owns = session is None
     sess = session or _make_session(use_cloudflare_bypass=use_cloudflare_bypass)
     try:
-        status, data = _send_json(
-            sess,
-            "POST",
-            f"{iwara_api}/user/login",
-            json={"email": credential, "password": secret},
-        )
-        user_token = data.get("token") if isinstance(data, dict) else None
-        if not (200 <= status < 300 and isinstance(user_token, str) and user_token.strip()):
-            raise _login_failure(_api_message(data), status)
-        user_token = user_token.strip()
-        access = refresh_access_token(
-            user_token,
-            session=sess,
-            use_cloudflare_bypass=use_cloudflare_bypass,
-        )
-        _store_tokens(
-            email=credential,
-            password=secret,
-            user_token=user_token,
-            access_token=access,
-        )
-        return whoami(
-            access_token=access,
-            session=sess,
-            use_cloudflare_bypass=use_cloudflare_bypass,
-        )
+        user_token, access = _password_login(sess, credential, secret)
+        with _login_lock():
+            set_secret(iwara_email_key, credential)
+            set_secret(iwara_password_key, secret)
+            set_secret(iwara_user_token_key, user_token)
+            set_secret(iwara_access_token_key, access)
+        return whoami(access_token=access, session=sess)
     finally:
         if owns:
             sess.close()
@@ -273,9 +285,12 @@ def login_with_token(
             raise iwara_auth_error(
                 "iwara_token_invalid", "Iwara did not accept this token; copy `token` again"
             ) from None
-        # a saved password may belong to another account and would sign in to it later
-        delete_secret(iwara_email_key)
-        delete_secret(iwara_password_key)
+        with _login_lock():
+            # a saved password may belong to another account and would sign in to it later
+            delete_secret(iwara_email_key)
+            delete_secret(iwara_password_key)
+            set_secret(iwara_user_token_key, token)
+            set_secret(iwara_access_token_key, access)
         return whoami(access_token=access, session=sess)
     finally:
         if owns:
@@ -290,8 +305,8 @@ def refresh_access_token(
 ) -> str:
     """POST /user/token with user Bearer → accessToken (media/API bearer).
 
-    Raises ``iwara_login_expired`` when Iwara rejects the token, without
-    touching the stored login: the caller knows whose token it was.
+    Raises ``iwara_login_expired`` when Iwara rejects the token. The stored
+    login is left to the caller: it may have changed while waiting.
     """
     token = (user_token or "").strip()
     if not token:
@@ -312,24 +327,15 @@ def refresh_access_token(
         access = data.get("accessToken") or data.get("token")
         if not (200 <= status < 300 and isinstance(access, str) and access.strip()):
             raise _unreachable(f"HTTP {status}")
-        access = access.strip()
-        set_secret(iwara_access_token_key, access)
-        set_secret(iwara_user_token_key, token)
-        return access
+        return access.strip()
     finally:
         if owns:
             sess.close()
 
 
 def logout() -> None:
-    clear_iwara_secrets()
-
-
-def _end_login(user_token: str | None) -> iwara_login_expired:
-    """clear the stored login, unless another process has signed in meanwhile."""
-    if get_secret(iwara_user_token_key) == user_token:
-        clear_iwara_secrets()
-    return iwara_login_expired()
+    with _login_lock():
+        _clear_login()
 
 
 def ensure_access_token(
@@ -343,36 +349,52 @@ def ensure_access_token(
     ``rejected`` is an access token the API refused, to be replaced. A login that
     has run out is renewed with the saved password. One that Iwara revoked is
     cleared and raises ``iwara_login_expired``. Anything else that goes wrong
-    raises ``iwara_access_error`` and leaves the login alone.
+    raises ``iwara_access_error`` and leaves the login alone. A logout or another
+    login that happened meanwhile wins over the outcome.
     """
     access = get_secret(iwara_access_token_key)
     if access and access.strip() != rejected and not token_expired(access):
         return access.strip()
 
-    user_token = get_secret(iwara_user_token_key)
-    email = get_secret(iwara_email_key)
-    password = get_secret(iwara_password_key)
+    if not access and not any(_stored_login()):
+        return None
+    with _login_lock():
+        stored = _stored_login()
+    email, password, user_token = stored
     if not (access or user_token or (email and password)):
         return None
 
     owns = session is None
     sess = session or _make_session(use_cloudflare_bypass=use_cloudflare_bypass)
     try:
-        if user_token and not token_expired(user_token):
-            try:
-                return refresh_access_token(user_token, session=sess)
-            except iwara_login_expired:
-                raise _end_login(user_token) from None
-        if not (email and password):
-            raise _end_login(user_token)
+        renewed: tuple[str, str] | None = None  # None: Iwara ended this login
         try:
-            login(email, password, session=sess)
+            if user_token and not token_expired(user_token):
+                renewed = user_token, refresh_access_token(user_token, session=sess)
+            elif email and password:
+                renewed = _password_login(sess, email, password)
         except iwara_auth_error as exc:
-            if exc.code in {"iwara_bad_login", "iwara_login_expired"}:
-                raise _end_login(user_token) from None
-            raise
-        access = get_secret(iwara_access_token_key)
-        return access.strip() if access else None
+            if exc.code not in {"iwara_bad_login", "iwara_login_expired"}:
+                raise
+        with _login_lock():
+            unchanged = _stored_login() == stored
+            if unchanged and renewed:
+                set_secret(iwara_user_token_key, renewed[0])
+                set_secret(iwara_access_token_key, renewed[1])
+            elif unchanged:
+                _clear_login()
+        if not unchanged:
+            # use the login that replaced this one, if any
+            access = ensure_access_token(session=sess, rejected=rejected)
+            if access:
+                return access
+            if renewed:
+                raise iwara_auth_error(
+                    "iwara_login_changed", "logged out while the login was being renewed"
+                )
+        if not renewed:
+            raise iwara_login_expired()
+        return renewed[1]
     finally:
         if owns:
             sess.close()
@@ -407,6 +429,8 @@ def whoami(
         except iwara_login_expired:
             raise
         except iwara_access_error as exc:
+            if not any(_stored_login()):  # logged out meanwhile
+                return iwara_account(logged_in=False)
             warning = str(exc)
             # what the token itself says about the account
             data = jwt_payload(token or "") or {}
