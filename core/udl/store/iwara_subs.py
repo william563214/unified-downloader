@@ -35,8 +35,14 @@ login_synced = 2  # and such a sync finished
 # pages with new videos that one sync reads to reach the last finished one
 catch_up_pages = 20
 
-# these concern the whole network, not one author
-shared_errors = ("cloudflare_challenge:", "cloudflare_blocked:", "iwara_rate_limited:")
+# these concern the whole network, not one author; an HTTP 5xx, also
+# iwara_unreachable, can be about a single one
+shared_errors = (
+    "cloudflare_challenge:",
+    "cloudflare_blocked:",
+    "iwara_rate_limited:",
+    "iwara_unreachable: could not reach Iwara",
+)
 
 
 class iwara_sync_busy(RuntimeError):

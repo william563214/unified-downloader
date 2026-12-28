@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import requests
 from test_iwara_login import answer, jwt
 
 from udl.extractors import iwara, iwara_auth
@@ -276,8 +277,11 @@ class fake_site:
     def request(self, method, url, headers=None, params=None, **kwargs):
         name = url.rsplit("/", 1)[-1]
         self.calls.append(name)
-        if name in self.replies:
-            return answer(*self.replies[name])
+        reply = self.replies.get(name)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply:
+            return answer(*reply)
         if name == "token":
             return answer(200, {"accessToken": jwt("access")})
         if "/profile/" in url:
@@ -565,6 +569,7 @@ def test_a_login_rejected_during_the_sync_stops_it(conn, site, secrets):
     [
         ((403, BLOCK), "cloudflare_blocked"),
         ((429, {"message": "too many"}), "iwara_rate_limited"),
+        (requests.ConnectionError("no route"), "iwara_unreachable"),
     ],
 )
 def test_a_blocked_network_stops_the_sync(conn, site, secrets, reply, code):
@@ -572,8 +577,40 @@ def test_a_blocked_network_stops_the_sync(conn, site, secrets, reply, code):
         add_subscription(conn, kind="author", key=key)
     log_in(secrets)
     site.replies["videos"] = reply
+    for key in ("a", "b", "c"):
+        site.post(key, f"v-{key}")
     assert errors(sync_site(conn)) == [code] * 3
     assert site.count("videos") == 1
+    assert queued(conn) == []
+
+    del site.replies["videos"]
+    assert errors(sync_site(conn)) == ["None"] * 3
+    assert queued(conn) == ["v-a", "v-b", "v-c"]
+
+
+@pytest.mark.parametrize("code", ["iwara_login_changed", "iwara_busy", "iwara_unreachable"])
+def test_a_login_changed_by_another_process_stops_the_sync(
+    conn, site, secrets, monkeypatch, code
+):
+    for key in ("a", "b", "c"):
+        add_subscription(conn, kind="author", key=key)
+        site.post(key, f"old-{key}")
+    log_in(secrets)
+    sync_site(conn)
+    site.calls.clear()
+    asked = []
+
+    def fail(**kwargs):
+        asked.append(1)
+        raise iwara_auth.iwara_auth_error(code, "x")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(iwara_auth, "ensure_access_token", fail)
+        site.post("c", "new")
+        assert errors(sync_site(conn)) == [code] * 3
+    assert (len(asked), site.calls) == (1, [])
+    sync_site(conn)
+    assert "new" in queued(conn)
 
 
 def test_a_problem_of_one_author_stops_nobody_else(conn, site, secrets):

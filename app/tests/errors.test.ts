@@ -37,3 +37,18 @@ test("other messages are mapped as before", () => {
   assert.equal(humanizeError("request timed out"), "連線逾時，請檢查網路後重試");
   assert.equal(humanizeError("some_other_code: text"), "some_other_code: text");
 });
+
+test("every reason a subscription sync stops for is shown in Chinese", () => {
+  for (const code of [
+    "iwara_login_expired",
+    "iwara_login_changed",
+    "iwara_busy",
+    "iwara_unreachable",
+    "iwara_rate_limited",
+    "iwara_login_refused",
+    "cloudflare_challenge",
+    "cloudflare_blocked",
+  ]) {
+    assert.match(humanizeError(`${code}: some English text`), /^[^a-z]*(Iwara|Cloudflare)?[^a-z]*(Token[^a-z]*)?$/);
+  }
+});
