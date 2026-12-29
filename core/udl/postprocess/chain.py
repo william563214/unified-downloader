@@ -26,7 +26,7 @@ from udl.checksum import (
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
 from udl.metadata import item_metadata
-from udl.naming import detect_media_type, resolve_output_path
+from udl.naming import detect_media_type, resolve_output_path, unique_path
 from udl.postprocess.artifacts import artifact_result, run_postprocess
 from udl.postprocess.hook import hook_options, hook_result, run_hook
 from udl.postprocess.options import postprocess_options
@@ -215,6 +215,7 @@ def run_postprocessor_chain(
     )
     checksum_results: list[checksum_result] = []
     all_artifacts: list[artifact_result] = []
+    written = {_path_key(s.path) for s in states}
 
     if emit is not None:
         emit.postprocess(
@@ -241,6 +242,7 @@ def run_postprocessor_chain(
                 output_dir=output_dir,
                 job_id=job_id,
                 emit=emit,
+                written=written,
             )
         elif step == "nfo":
             arts = _run_artifact_step(
@@ -258,6 +260,7 @@ def run_postprocessor_chain(
                 failed_indexes={s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
+            written.update(_path_key(a.path) for a in arts)
             _attach_artifacts(states, arts)
         elif step == "cover":
             arts = _run_artifact_step(
@@ -275,6 +278,7 @@ def run_postprocessor_chain(
                 failed_indexes={s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
+            written.update(_path_key(a.path) for a in arts)
             _attach_artifacts(states, arts)
         elif step == "move":
             _run_move_step(
@@ -284,6 +288,7 @@ def run_postprocessor_chain(
                 job_id=job_id,
                 emit=emit,
                 source_url=result.url,
+                written=written,
             )
         elif step == "exec":
             _run_exec_step(states, opts, job_id=job_id, emit=emit)
@@ -458,6 +463,7 @@ def _run_extract_step(
     output_dir: Path,
     job_id: str,
     emit: emitter | None,
+    written: set[str],
 ) -> None:
     for state in states:
         if not state.ok:
@@ -476,6 +482,7 @@ def _run_extract_step(
             move_template=opts.move_template or None,
             name_conflict=opts.name_conflict,
             na_placeholder=opts.outtmpl_na_placeholder,
+            written=written,
         )
         state.extract = extract_res
         if extract_res is None:
@@ -489,6 +496,7 @@ def _run_extract_step(
                 },
             )
             continue
+        written.update(_path_key(Path(p)) for p in extract_res.extracted_paths)
         state.metadata.extra["extract"] = extract_res.to_dict()
 
 
@@ -559,6 +567,34 @@ def _attach_artifacts(
         state.artifacts.extend(by_media.get(state.file_id, []))
 
 
+def _path_key(path: Path) -> str:
+    return str(path.resolve()).casefold()
+
+
+def move_file(source: Path, target: Path, name_conflict: str, written: set[str]) -> Path:
+    """move source to target or, when that is taken, to what name_conflict allows.
+
+    written: files of the running job; "overwrite" replaces only older ones.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # the same file: the new name differs only in case
+    if target.exists() and not target.samefile(source):
+        if name_conflict == "error":
+            raise FileExistsError(str(target))
+        if name_conflict == "rename" or _path_key(target) in written:
+            target = unique_path(target)
+        else:
+            target.unlink()
+    shutil.move(str(source), str(target))
+    written.add(_path_key(target))
+    return target
+
+
+def _archive_is_gone(state: chain_file_state) -> bool:
+    """true after "delete ZIP"; extract_zip has already placed what was in it."""
+    return state.extract is not None and state.extract.deleted_archive
+
+
 def _run_move_step(
     states: list[chain_file_state],
     opts: chain_options,
@@ -567,9 +603,10 @@ def _run_move_step(
     job_id: str,
     emit: emitter | None,
     source_url: str | None = None,
+    written: set[str],
 ) -> None:
     for state in states:
-        if not state.ok:
+        if not state.ok or _archive_is_gone(state):
             continue
         target = _resolve_move_target(
             state,
@@ -580,18 +617,8 @@ def _run_move_step(
         if target is None or _already_at(state.path, target):
             continue
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                if opts.name_conflict == "error":
-                    raise FileExistsError(str(target))
-                if opts.name_conflict == "rename":
-                    from udl.naming import unique_path
-
-                    target = unique_path(target)
-                else:
-                    target.unlink()
             old = state.path
-            shutil.move(str(old), str(target))
+            target = move_file(old, target, opts.name_conflict, written)
             state.moved_from = str(old)
             state.path = target
             # move sidecar artifacts that share the old stem in the same dir
@@ -726,6 +753,18 @@ def _run_exec_step(
     for state in states:
         if not state.ok:
             continue
+        if _archive_is_gone(state):
+            if emit is not None:
+                emit.postprocess(
+                    job=job_id,
+                    step="exec",
+                    file=state.file_id,
+                    path=str(state.path),
+                    role="exec",
+                    message="exec skipped: archive deleted after extraction",
+                    ok=True,
+                )
+            continue
         if emit is not None:
             emit.postprocess(
                 job=job_id,
@@ -795,11 +834,15 @@ def classify_and_move_paths(
     name_conflict: str = "rename",
     na_placeholder: str = "",
     source_url: str | None = None,
+    written: set[str] | None = None,
 ) -> list[tuple[Path, Path]]:
     """apply classification / move_template to a list of paths.
 
+    written: see ``move_file``; the paths themselves are added to it.
     returns list of (old, new) for files that moved.
     """
+    written = set() if written is None else written
+    written.update(_path_key(p) for p in paths)
     if not paths:
         return []
     if not rules and not (move_template or "").strip():
@@ -845,17 +888,7 @@ def classify_and_move_paths(
         if _already_at(path, target):
             continue
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() and name_conflict == "overwrite":
-                target.unlink()
-            elif target.exists() and name_conflict == "rename":
-                from udl.naming import unique_path
-
-                target = unique_path(target)
-            elif target.exists():
-                continue
-            shutil.move(str(path), str(target))
-            moved.append((path, target))
+            moved.append((path, move_file(path, target, name_conflict, written)))
         except OSError:
             continue
     return moved

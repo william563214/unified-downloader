@@ -37,7 +37,7 @@ def test_extracts_into_folder_named_after_archive(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name", ["../evil.txt", "a/../../evil.txt", "/evil.txt", "C:/evil.txt", "..\\evil.txt"]
+    "name", ["../evil.txt", "a/../../evil.txt", "/evil.txt", "C:/evil.txt", "..\\evil.txt", "."]
 )
 def test_paths_outside_the_folder_are_refused(tmp_path, name):
     archive = make_zip(tmp_path / "x.zip", (name, "x"))
@@ -168,3 +168,116 @@ def test_shift_jis_names_are_decoded(tmp_path):
     archive.write_bytes(archive.read_bytes().replace(b"XXXXXX", "初音ミ".encode("cp932")))
     assert extract_zip(archive, options()).ok
     assert files_under(tmp_path) == ["x.zip", "x/初音ミ.txt"]
+
+
+def test_second_archive_of_the_same_name_gets_its_own_folder(tmp_path):
+    for content in ("album A", "album B"):
+        archive = make_zip(tmp_path / "photos.zip", ("001.jpg", content))
+        assert extract_zip(archive, options(delete_zip=True)).deleted_archive
+    assert (tmp_path / "photos/001.jpg").read_text() == "album A"
+    assert (tmp_path / "photos (1)/001.jpg").read_text() == "album B"
+
+
+def test_an_empty_folder_of_that_name_is_used(tmp_path):
+    (tmp_path / "Vol.1").mkdir()
+    archive = make_zip(tmp_path / "Vol.1.zip", ("a.txt", "1"))
+    for _ in range(2):
+        assert extract_zip(archive, options()).ok
+    assert files_under(tmp_path) == ["Vol.1 (1)/a.txt", "Vol.1.zip", "Vol.1/a.txt"]
+
+
+def test_members_differing_only_in_case_are_both_kept(tmp_path):
+    archive = make_zip(tmp_path / "x.zip", ("README", "upper"), ("readme", "lower"))
+    result = extract_zip(archive, options(delete_zip=True))
+    assert result.ok
+    contents = sorted(p.read_text() for p in (tmp_path / "x").iterdir())
+    assert contents == ["lower", "upper"]
+
+
+@pytest.mark.parametrize("destination", ["subfolder", "same_folder"])
+def test_failure_part_way_removes_only_what_it_wrote(tmp_path, destination):
+    archive = tmp_path / "x.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("new/good.txt", "fine")
+        zf.writestr("mine/also.txt", "fine")
+        zf.writestr("mine/v.bin", b"A" * 5000)
+    archive.write_bytes(archive.read_bytes().replace(b"A" * 5000, b"A" * 4999 + b"B"))
+    for folder in ("mine", "x/mine"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "v.bin").write_text("mine")
+    before = sorted(tmp_path.rglob("*"))
+    result = extract_zip(archive, options(destination=destination, delete_zip=True))
+    assert (result.ok, result.code) == (False, "extract_failed")
+    assert sorted(tmp_path.rglob("*")) == before
+    assert (tmp_path / "x/mine/v.bin").read_text() == "mine"
+
+
+@pytest.mark.parametrize("name", ["report.docx", "book.epub", "app.apk", "comic.cbz"])
+def test_documents_that_happen_to_be_zips_are_left_alone(tmp_path, name):
+    archive = make_zip(tmp_path / name, ("a.xml", "1"))
+    assert extract_zip(archive, options(delete_zip=True)) is None
+    assert files_under(tmp_path) == [name]
+
+
+@pytest.mark.parametrize("name", ["download", "download.bin", "My album Vol. 1", "x.ZIP"])
+def test_unnamed_archives_are_recognized_by_content(tmp_path, name):
+    assert zip_extract.is_zip_candidate(make_zip(tmp_path / name, ("a.txt", "1")))
+
+
+def test_member_names_windows_cannot_store(tmp_path, monkeypatch):
+    members = [
+        ("Episode 1: Foo.mp4", "1"),
+        ("What?.mp3", "2"),
+        ("What*.mp3", "3"),
+        ("dir. /aux.txt", "4"),
+        ("ab:c/", ""),
+        (".htaccess", "5"),
+    ]
+    archive = make_zip(tmp_path / "x.zip", *members)
+    monkeypatch.setattr(zip_extract.sys, "platform", "win32")
+    result = extract_zip(archive, options())
+    monkeypatch.undo()
+    assert result.ok, result
+    assert files_under(tmp_path / "x") == [
+        ".htaccess",
+        "Episode 1_ Foo.mp4",
+        "What_ (1).mp3",
+        "What_.mp3",
+        "dir/_aux.txt",
+    ]
+    assert (tmp_path / "x/ab_c").is_dir()
+
+
+def test_paths_outside_the_folder_are_refused_on_windows_too(tmp_path, monkeypatch):
+    archive = make_zip(tmp_path / "x.zip", ("a/../../evil.txt", "x"))
+    monkeypatch.setattr(zip_extract.sys, "platform", "win32")
+    assert extract_zip(archive, options()).code == "zip_slip"
+
+
+@pytest.mark.parametrize(
+    ("encoding", "name"),
+    [
+        ("gbk", "测试文件.txt"),
+        ("gbk", "新建文件夹/图片.jpg"),
+        ("gbk", "第一章.mp4"),
+        ("cp950", "測試檔案.txt"),
+        ("cp950", "說明.txt"),
+        ("cp950", "功能.txt"),
+        ("cp932", "ソフト.txt"),
+        ("cp932", "表示.txt"),
+        ("cp932", "ｱｲｳ.txt"),
+    ],
+)
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_old_style_names_are_decoded(monkeypatch, encoding, name, sep):
+    # on Windows zipfile replaces every 0x5C byte in ZipInfo.filename
+    monkeypatch.setattr(zipfile.os, "sep", sep)
+    info = zipfile.ZipInfo(name.encode(encoding).decode("cp437"))
+    monkeypatch.undo()
+    assert zip_extract.decode_zip_filename(info) == name
+
+
+def test_unicode_path_extra_field_wins_over_the_old_name():
+    info = zipfile.ZipInfo("測試.txt".encode("cp950").decode("cp437"))
+    info.filename = "測試.txt"  # what zipfile does with that field
+    assert zip_extract.decode_zip_filename(info) == "測試.txt"

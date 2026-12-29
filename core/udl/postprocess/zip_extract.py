@@ -2,21 +2,24 @@
 
 Runs after download completes and checksum / AV hook (if configured) pass.
 Guards against zip-slip absolute paths symlinks and zip bombs.
-Filename encoding: UTF-8 flag then cp437 with cp932/gbk detection for CJK names.
+Filename encoding: UTF-8 flag then cp437 with cp932/gbk/cp950 detection for CJK names.
 Encrypted archives are not cracked; status needs_password when password required.
 """
 
 from __future__ import annotations
 
+import re
 import stat
+import sys
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any, Literal
 
 from udl.events import emitter
-from udl.naming import unique_path
+from udl.naming import _file_ext_re, _windows_reserved, unique_path
 from udl.postprocess.zip_passwords import passwords_for_try, promote_password
 
 # lowercase constants per project convention
@@ -188,12 +191,18 @@ class extract_result:
 
 
 def is_zip_candidate(path: str | Path) -> bool:
-    """true when filename ends with .zip or file starts with ZIP local-file magic."""
+    """true for .zip, and for ZIP content when the name says nothing about the type.
+
+    .docx, .epub, .apk and .cbz are ZIP files too, but not archives to unpack.
+    """
     target = Path(path)
     if not target.is_file():
         return False
     if target.suffix.lower() == ".zip":
         return True
+    ext = _file_ext_re.search(target.name)
+    if ext and ext.group().lower() != ".bin":
+        return False
     try:
         with target.open("rb") as fh:
             head = fh.read(4)
@@ -226,11 +235,15 @@ def resolve_password_candidates(
 
 
 def decode_zip_filename(info: zipfile.ZipInfo) -> str:
-    """decode member name: UTF-8 flag else cp437 bytes with cp932/gbk fallback."""
-    if info.flag_bits & 0x800:
+    """decode member name: UTF-8 flag else cp437 bytes with cp932/gbk/cp950 fallback."""
+    # on Windows zipfile has turned every 0x5C byte of .filename into "/", even
+    # the second half of a Shift-JIS or Big5 character
+    original = info.orig_filename.split("\0")[0]
+    if info.flag_bits & 0x800 or info.filename.replace("\\", "/") != original.replace("\\", "/"):
+        # the second case: the archive also has the name as UTF-8 (extra field 0x7075)
         return info.filename.replace("\\", "/")
     try:
-        raw = info.filename.encode("cp437")
+        raw = original.encode("cp437")
     except UnicodeEncodeError:
         return info.filename.replace("\\", "/")
     # prefer utf-8 if the bytes happen to be utf-8
@@ -240,7 +253,7 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
         pass
     best = raw.decode("cp437", errors="replace").replace("\\", "/")
     best_score = _cjk_score(best)
-    for enc in ("cp932", "gbk"):
+    for enc in ("cp932", "gbk", "cp950"):
         try:
             text = raw.decode(enc).replace("\\", "/")
         except UnicodeDecodeError:
@@ -252,8 +265,8 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
     return best
 
 
-def _cjk_score(text: str) -> int:
-    score = 0
+def _cjk_score(text: str) -> float:
+    score = 0.0
     for ch in text:
         code = ord(ch)
         if ch == "\ufffd":
@@ -263,9 +276,11 @@ def _cjk_score(text: str) -> int:
             0x3040 <= code <= 0x30FF
             or 0x3400 <= code <= 0x9FFF
             or 0xF900 <= code <= 0xFAFF
-            or 0xFF66 <= code <= 0xFF9D
         ):
             score += 2
+        elif 0xFF66 <= code <= 0xFF9D:
+            # half-width katakana: what Chinese bytes look like when read as cp932
+            score += 0.5
         elif code < 32 and ch not in "\t\n\r":
             score -= 4
     return score
@@ -295,6 +310,19 @@ def _is_unsafe_member_name(name: str) -> bool:
     return False
 
 
+def _windows_member_name(name: str) -> str:
+    """replace what Windows cannot store; ":" would even hide the data in a stream."""
+    parts = []
+    for part in name.split("/"):
+        if part in {"", "."}:
+            continue
+        part = re.sub(r'[:<>|"?*\x00-\x1f]', "_", part).rstrip(". ") or "_"
+        if part.split(".")[0].rstrip().upper() in _windows_reserved:
+            part = f"_{part}"
+        parts.append(part)
+    return "/".join(parts)
+
+
 def destination_dir(archive: Path, destination: extract_destination) -> Path:
     if destination == "same_folder":
         return archive.parent
@@ -302,8 +330,35 @@ def destination_dir(archive: Path, destination: extract_destination) -> Path:
     folder = archive.parent / archive.stem
     if folder.is_file():
         # an archive without a suffix would have to be its own folder
-        return archive.parent / f"{archive.name}_extracted"
+        folder = archive.parent / f"{archive.name}_extracted"
+    base = folder
+    numbers = count(1)
+    # another archive of that name, or the user, may have files there
+    while folder.exists() and not (folder.is_dir() and not any(folder.iterdir())):
+        folder = base.with_name(f"{base.name} ({next(numbers)})")
     return folder
+
+
+def _make_dirs(folder: Path, created: list[Path]) -> None:
+    missing = []
+    while not folder.exists():
+        missing.append(folder)
+        folder = folder.parent
+    for path in reversed(missing):
+        path.mkdir(exist_ok=True)
+        created.append(path)
+
+
+def _remove_created(created: list[Path]) -> None:
+    """undo a failed extraction, so a retry does not leave half a copy behind."""
+    for path in reversed(created):
+        try:
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def after_extract_classify_hook(
@@ -321,6 +376,7 @@ def after_extract_classify_hook(
     emit: emitter | None = None,
     job: str | None = None,
     file: str | None = None,
+    written: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """apply folder classification and optional move_template after ZIP extract.
 
@@ -365,6 +421,7 @@ def after_extract_classify_hook(
             name_conflict=name_conflict,
             na_placeholder=na_placeholder,
             source_url=source_url,
+            written=written,
         )
         for old, new in extra:
             moved.append({"from": str(old), "to": str(new), "via": "move_template"})
@@ -396,8 +453,12 @@ def extract_zip(
     move_template: str | None = None,
     name_conflict: str = "rename",
     na_placeholder: str = "",
+    written: set[str] | None = None,
 ) -> extract_result | None:
-    """extract one archive when enabled and recognized. returns None when skipped."""
+    """extract one archive when enabled and recognized. returns None when skipped.
+
+    written: see ``chain.move_file``.
+    """
     if not options.resolved_enabled():
         return None
     archive = Path(path)
@@ -422,11 +483,13 @@ def extract_zip(
             ok=None,
         )
 
+    created: list[Path] = []
     try:
         result = _extract_safe(
             archive,
             dest_root,
             options=options,
+            created=created,
         )
     except Exception as exc:  # noqa: BLE001
         result = extract_result(
@@ -436,6 +499,9 @@ def extract_zip(
             code="extract_failed",
             message=str(exc),
         )
+
+    if not result.ok:
+        _remove_created(created)
 
     if result.ok:
         hook = classify_hook or after_extract_classify_hook
@@ -454,6 +520,7 @@ def extract_zip(
                 emit=emit,
                 job=job,
                 file=file,
+                written=written,
             )
             if isinstance(moved, list) and moved:
                 result.extracted_paths = [
@@ -565,7 +632,9 @@ def _extract_safe(
     dest_root: Path,
     *,
     options: extract_options,
+    created: list[Path],
 ) -> extract_result:
+    """extract into dest_root; ``created`` collects every new file and folder."""
     if not archive.is_file():
         return extract_result(
             ok=False,
@@ -695,12 +764,15 @@ def _extract_safe(
                     password_count=password_count,
                 )
 
-        dest_root.mkdir(parents=True, exist_ok=True)
+        _make_dirs(dest_root, created)
         dest_resolved = dest_root.resolve()
 
         for info in infos:
             name = decode_zip_filename(info)
-            if name.endswith("/"):
+            is_dir = name.endswith("/")
+            if sys.platform == "win32":
+                name = _windows_member_name(name)
+            if is_dir:
                 target = dest_resolved / name.rstrip("/")
                 if not _is_within_dir(dest_resolved, target):
                     return extract_result(
@@ -710,11 +782,11 @@ def _extract_safe(
                         code="zip_slip",
                         message=f"zip-slip blocked: {name}",
                     )
-                target.mkdir(parents=True, exist_ok=True)
+                _make_dirs(target, created)
                 continue
 
             target = dest_resolved / name
-            if not _is_within_dir(dest_resolved, target):
+            if target == dest_resolved or not _is_within_dir(dest_resolved, target):
                 return extract_result(
                     ok=False,
                     path=str(archive),
@@ -722,10 +794,11 @@ def _extract_safe(
                     code="zip_slip",
                     message=f"zip-slip blocked: {name}",
                 )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if options.destination == "same_folder":
-                # that folder holds the user's other downloads and the archive itself
-                target = unique_path(target)
+            _make_dirs(target.parent, created)
+            # same_folder holds the user's other downloads and the archive itself;
+            # anywhere, two members may differ only in case or share a name
+            target = unique_path(target)
+            created.append(target)
             complete = False
             try:
                 with zf.open(info, "r", pwd=pwd_bytes) as src, target.open("wb") as out:

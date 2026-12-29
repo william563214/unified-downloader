@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from udl.events import emitter
@@ -116,16 +116,74 @@ class hook_result:
         }
 
 
-def hook_argv(template: str, path: str | Path) -> list[str]:
-    """split the command first, so the file path always stays one argument."""
+def _split_command(template: str) -> list[str]:
     if sys.platform == "win32":
         # shlex would drop the backslashes of C:\Tools\scan.exe
         template = re.sub(r'\\(?!")', r"\\\\", template)
     argv = shlex.split(template)
     if argv and "{path}" not in template:
         argv.append("{path}")
+    return argv
+
+
+def hook_argv(template: str, path: str | Path) -> list[str]:
+    """split the command first, so the file path always stays one argument."""
     target = str(Path(path).resolve())
-    return [arg.replace("{path}", target) for arg in argv]
+    return [arg.replace("{path}", target) for arg in _split_command(template)]
+
+
+def hook_command(template: str, path: str | Path) -> list[str] | str:
+    """what to start: an argument list, or a whole command line for cmd.exe.
+
+    Windows runs batch files through cmd.exe, and Python does not quote an
+    argument for it. Raises ValueError for a path that quotes cannot protect.
+    """
+    argv = hook_argv(template, path)
+    if sys.platform != "win32" or not argv:
+        return argv
+    name = PureWindowsPath(argv[0]).name.lower().rstrip(". ")
+    args = _split_command(template)
+    if name in {"cmd", "cmd.exe"}:
+        shell, *args = args
+        run_at = next((i for i, a in enumerate(args) if a[:2].lower() in {"/c", "/k"}), 0)
+        switches = args[:run_at]
+        if args[run_at][:2].lower() in {"/c", "/k"}:
+            args[run_at] = args[run_at][2:]
+        args = [a for a in args[run_at:] if a]
+        # a single argument is a command line the user has quoted as a whole
+        inner = args[0] if len(args) == 1 else subprocess.list2cmdline(args)
+    elif name.endswith((".bat", ".cmd")):
+        shell, switches = os.environ.get("ComSpec") or "cmd.exe", []
+        inner = f'"{args[0]}" {subprocess.list2cmdline(args[1:])}'.rstrip()
+    else:
+        return argv
+
+    target = str(Path(path).resolve())
+    delayed = any(s.lower().startswith("/v") for s in switches)
+    for char in '%"!' if delayed else '%"':
+        if char in target:
+            raise ValueError(
+                f"post-download command not run: Windows would misread {char} in the file path; "
+                "rename the file or use a program that is not a batch file"
+            )
+    before, *rest = inner.split("{path}")
+    for after in rest:
+        before += (target if _inside_quotes(before) else f'"{target}"') + after
+    # /s strips exactly the outer quotes; /v:off keeps ! from being expanded
+    options = ["/d", "/s", *switches] if delayed else ["/d", "/s", *switches, "/v:off"]
+    return f'{subprocess.list2cmdline([shell, *options])} /c "{before}"'
+
+
+def _inside_quotes(text: str) -> bool:
+    """true when cmd.exe is within double quotes after reading text."""
+    inside = False
+    chars = iter(text)
+    for char in chars:
+        if char == '"':
+            inside = not inside
+        elif char == "^" and not inside:
+            next(chars, None)
+    return inside
 
 
 def run_hook(
@@ -156,6 +214,22 @@ def run_hook(
 
     argv = hook_argv(template, target)
     rendered = subprocess.list2cmdline(argv)
+    try:
+        command = hook_command(template, target)
+    except ValueError as exc:
+        result = hook_result(
+            ok=False,
+            command=rendered,
+            exit_code=None,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+            message=str(exc),
+        )
+        _emit(emit, job=job, file=file, path=str(target), result=result)
+        return result
+    if isinstance(command, str):
+        rendered = command
     if not argv:
         result = hook_result(
             ok=False,
@@ -172,7 +246,7 @@ def run_hook(
     started = time.monotonic()
     try:
         proc = subprocess.run(
-            argv,
+            command,
             capture_output=True,
             text=True,
             errors="replace",

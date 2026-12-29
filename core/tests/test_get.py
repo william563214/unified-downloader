@@ -110,6 +110,20 @@ def test_move_template_runs_after_the_download(site, get):
     assert (code, files) == (0, ["Moved/clip.mp4"])
 
 
+def test_zip_deleted_after_extraction_does_not_fail_the_job(site, get):
+    _root, base = site
+    code, events, files = get(
+        f"{base}/pack.zip",
+        "--auto-extract",
+        "--extract-delete-zip",
+        "--exec-cmd",
+        "no-such-program {path}",
+        rules={"move_template": "{title}.{ext}"},
+    )
+    assert (code, len(files)) == (0, 1)
+    assert "error" not in {e["ev"] for e in events}
+
+
 def test_db_option_leaves_the_default_store_alone(site, get, private_store):
     _root, base = site
     assert get(f"{base}/clip.mp4")[0] == 0
