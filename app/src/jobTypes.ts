@@ -96,6 +96,16 @@ export function finishedJob(job: JobRow, line: Record<string, unknown>): JobRow 
   };
 }
 
+/** true when this line ends a job with every file there: that uses up a run-once queue */
+export function completesRun(job: JobRow, line: Record<string, unknown>): boolean {
+  return (
+    line.ev === "done" &&
+    !line.file &&
+    (job.status === "running" || job.status === "queued") &&
+    finishedJob(job, line).status === "done"
+  );
+}
+
 export type QueueFilter =
   | "all"
   | "active"

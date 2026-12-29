@@ -21,6 +21,7 @@ import {
 import {
   type JobRow,
   type QueueFilter,
+  completesRun,
   finishedJob,
   newJobId,
   skippedVideos,
@@ -422,7 +423,7 @@ export default function App() {
   const notifiedRef = useRef<Set<string>>(new Set());
   // queues that had unfinished jobs and have not run their after-action yet
   const busyQueuesRef = useRef<Set<string>>(new Set());
-  // queues that ran at least one job since they last finished
+  // queues that completed at least one job since they last finished
   const ranQueuesRef = useRef<Set<string>>(new Set());
   // limit being written to the default queue, and how many writes have ended
   const wantedLimitRef = useRef<number | null>(null);
@@ -749,6 +750,10 @@ export default function App() {
       // a queue snapshot taken before this must not requeue a finished job
       if (ev === "done" || ev === "error") {
         touchedRef.current.set(job_id, Date.now());
+      }
+      const target = jobsRef.current.find((j) => j.id === job_id);
+      if (target && completesRun(target, line)) {
+        ranQueuesRef.current.add(target.queueName || "default");
       }
       setJobs((prev) =>
         prev.map((job) => {
@@ -1369,15 +1374,10 @@ export default function App() {
       // counts down again once that work has finished
       busyQueuesRef.current.add(pending);
     }
-    for (const job of jobs) {
-      if (job.status === "running") {
-        ranQueuesRef.current.add(job.queueName || "default");
-      }
-    }
     for (const runtime of finishedQueues(busyQueuesRef.current, jobs, queues)) {
       const name = runtime.name;
       beginAfterAction(runtime.after_completion, name);
-      // cancelling waiting jobs does not use up the single run
+      // cancelled and failed jobs do not use up the single run
       const ran = ranQueuesRef.current.delete(name);
       if (ran && runtime.queue.repeat_mode === "once") {
         void invoke("schedule_complete_once", { name })
