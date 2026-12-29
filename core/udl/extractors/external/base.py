@@ -21,10 +21,18 @@ class external_extractor(extractor):
     transport: str = "external"
 
 
+def is_inside(path: str | Path, folder: Path) -> bool:
+    """true when `path` really is below `folder`, links and ".." included."""
+    # gallery-dl marks long Windows paths like this
+    text = str(path).replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
+    return Path(os.path.realpath(folder)) in Path(os.path.realpath(text)).parents
+
+
 def place_file(
     path: Path,
     idx: int,
     result: extract_result,
+    output_dir: Path,
     overrides: dict[int, Path] | None,
     skip_indexes: set[int] | None,
 ) -> Path:
@@ -33,8 +41,8 @@ def place_file(
     The real path goes back into `overrides`, where post-processing and history
     look for the file.
     """
-    if not path.is_file():
-        return path
+    if not path.is_file() or not is_inside(path, output_dir):
+        return path  # never touch a file the tool cannot have written
     planned = overrides.get(idx) if overrides is not None else None
     in_place = planned is None or (planned.exists() and os.path.samefile(path, planned))
     if skip_indexes and idx in skip_indexes:

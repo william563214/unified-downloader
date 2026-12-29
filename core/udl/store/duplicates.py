@@ -86,6 +86,7 @@ def find_duplicate(
         where f.job_id = history_jobs.id and f.status = 'skipped' and f.path is null
     )"""
     if site and item_id:
+        row = None
         # mega: match node handle + size when size is known
         if site == "mega" and size is not None and size > 0:
             row = conn.execute(
@@ -113,20 +114,21 @@ def find_duplicate(
                 """,
                 (site, item_id, job_id, file_id),
             ).fetchone()
-            if row is None and site != "mega":
-                row = conn.execute(
-                    f"""
-                    select id as job_id, null as file_id, output_dir as path,
-                           site, item_id, status, null as size, null as sha256
-                    from history_jobs
-                    where site = ? and item_id = ? and {whole_job}
-                    order by updated_at desc
-                    limit 1
-                    """,
-                    (site, item_id),
-                ).fetchone()
-            if row is not None:
-                return _hit("site_item_id", row)
+        if row is None:
+            # external tools leave no file row; the job itself is this very item
+            row = conn.execute(
+                f"""
+                select id as job_id, null as file_id, null as path,
+                       site, item_id, status, null as size, null as sha256
+                from history_jobs
+                where site = ? and item_id = ? and {whole_job}
+                order by updated_at desc
+                limit 1
+                """,
+                (site, item_id),
+            ).fetchone()
+        if row is not None:
+            return _hit("site_item_id", row)
 
     if canonical_url:
         # files of one folder share its URL, so a different item id wins
@@ -145,7 +147,7 @@ def find_duplicate(
         if row is None and not item_id:
             row = conn.execute(
                 f"""
-                select id as job_id, null as file_id, output_dir as path,
+                select id as job_id, null as file_id, null as path,
                        site, item_id, status, null as size, null as sha256
                 from history_jobs
                 where (canonical_url = ? or source_url = ?)

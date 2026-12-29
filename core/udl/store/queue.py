@@ -296,6 +296,13 @@ def requested_stop(conn: sqlite3.Connection, job_id: str) -> str | None:
     return row["status"] if row and row["status"] in stop_statuses else None
 
 
+def status_after_stop(conn: sqlite3.Connection, job_id: str) -> str | None:
+    """what a stopped job becomes: "queued" when it was resumed in the meantime."""
+    row = conn.execute("select status from queue_jobs where id = ?", (job_id,)).fetchone()
+    kept = (*stop_statuses, "queued")
+    return row["status"] if row and row["status"] in kept else None
+
+
 def load_queue_job(conn: sqlite3.Connection, job_id: str) -> queue_job | None:
     row = conn.execute(
         "select * from queue_jobs where id = ?",

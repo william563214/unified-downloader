@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +20,6 @@ from udl.naming import (
     resolve_output_path,
     sanitize_component,
     sanitize_relative_path,
-    unique_path,
 )
 from udl.postprocess.chain import (
     chain_options,
@@ -28,7 +30,7 @@ from udl.postprocess.hook import hook_options
 from udl.postprocess.options import postprocess_options
 from udl.postprocess.zip_extract import extract_options
 from udl.rules import apply_rules
-from udl.store.claims import live_claims, path_key
+from udl.store.claims import live_claims, normalized, path_key
 from udl.store.db import connect
 from udl.store.duplicates import duplicate_mode, resolve_duplicate
 from udl.store.hashutil import hash_file_for_history
@@ -38,6 +40,7 @@ from udl.store.queue import (
     queue_job,
     requested_stop,
     save_queue_job,
+    status_after_stop,
     update_queue_status,
 )
 
@@ -53,29 +56,62 @@ class _destination_picker:
     to the same path right now; neither shows on disk yet.
     """
 
-    def __init__(self, conflict: str, claims: live_claims | None) -> None:
+    def __init__(
+        self,
+        conflict: str,
+        claims: live_claims | None,
+        planned: Iterable[Path],
+        *,
+        replace: bool = False,
+    ) -> None:
+        """`replace`: files on disk are downloaded again, so their names are free."""
         self._conflict = conflict
         self._claims = claims
+        self._replace = replace
         self._owners: dict[str, int] = {}
+        self._folder_keys: dict[Path, str] = {}
+        # where numbering stopped, or a thousand equal names take a million tries
+        self._last: dict[str, int] = {}
+        # no file may take the name of a folder another file needs
+        folders = {folder for path in planned for folder in path.parents}
+        self._folders = {self._key(folder) for folder in folders if folder.name}
+
+    def _key(self, path: Path) -> str:
+        """like path_key, but asks the disk only once per folder."""
+        folder = self._folder_keys.get(path.parent)
+        if folder is None:
+            folder = self._folder_keys[path.parent] = path_key(path.parent)
+        return folder.rstrip(os.sep) + os.sep + normalized(path.name)
 
     def keep(self, idx: int, path: str | Path) -> None:
         """`path` belongs to file `idx`; -1 for a file that is not in the job now."""
-        self._owners[path_key(path)] = idx
+        self._owners[self._key(Path(path))] = idx
 
-    def pick(self, idx: int, path: Path) -> Path:
-        def taken(candidate: Path) -> bool:
-            key = path_key(candidate)
-            if self._owners.get(key, idx) != idx:
-                return True
-            return self._claims is not None and not self._claims.take(f"file|{key}")
+    def pick(self, idx: int, path: Path, recorded: Path | None = None) -> Path:
+        """`recorded`: where an earlier run put this file."""
+
+        def is_free(candidate: Path) -> bool:
+            key = self._key(candidate)
+            if key in self._folders or self._owners.get(key, idx) != idx:
+                return False
+            return self._claims is None or self._claims.take(f"file|{key}")
 
         if self._conflict == "error":
-            if path.exists() or taken(path):
+            if path.exists() or not is_free(path):
                 raise FileExistsError(str(path))
             return path
-        if self._conflict == "overwrite" and not taken(path):
-            return path
-        return unique_path(path, taken=taken)
+        if self._replace and recorded is not None and is_free(recorded):
+            return recorded
+        base = self._key(path)
+        n = self._last.get(base, 0)
+        while True:
+            candidate = path.with_name(f"{path.stem} ({n}){path.suffix}") if n else path
+            may_exist = self._replace or (self._conflict == "overwrite" and not n)
+            on_disk = candidate.is_dir() if may_exist else candidate.exists()
+            if not on_disk and is_free(candidate):
+                self._last[base] = n
+                return candidate
+            n += 1
 
 
 def _render_destinations(
@@ -163,7 +199,10 @@ def plan_file_destinations(
     planned, explicit, decisions = _render_destinations(
         result, output_dir, cfg=cfg, name_template=name_template, job_url=source_url
     )
-    picker = _destination_picker(_conflict_mode(cfg, on_duplicate), claims)
+    replace = on_duplicate == "overwrite"
+    picker = _destination_picker(
+        _conflict_mode(cfg, on_duplicate), claims, planned.values(), replace=replace
+    )
     overrides: dict[int, Path] = {}
     for idx, path in planned.items():
         dest = picker.pick(idx, path)
@@ -247,9 +286,17 @@ def prepare_download(
     )
     rule_skips = set(decisions) - set(planned)
     overrides: dict[int, Path] = {}
-    picker = _destination_picker(_conflict_mode(cfg, on_duplicate), claims)
-    for idx, path in _earlier_paths(conn, job_id, result):
+    replace = on_duplicate == "overwrite"
+    picker = _destination_picker(
+        _conflict_mode(cfg, on_duplicate), claims, planned.values(), replace=replace
+    )
+    recorded = _recorded_paths(conn, result, planned) if replace else {}
+    for idx, path in recorded.items():
         picker.keep(idx, path)
+    own_files = _earlier_paths(conn, job_id, result)
+    for idx, path in own_files:
+        picker.keep(idx, path)
+    downloaded = {idx for idx, _ in own_files}
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
@@ -282,6 +329,8 @@ def prepare_download(
                 size=f.size,
                 metadata=file_meta,
                 compute_hash=False,
+                # the path of a failed attempt is not a downloaded file
+                clear_path=idx not in downloaded,
             )
             continue
 
@@ -294,7 +343,7 @@ def prepare_download(
             continue
 
         # before resolve_duplicate: overwrite mode deletes what is at `dest`
-        dest = picker.pick(idx, planned[idx])
+        dest = picker.pick(idx, planned[idx], recorded.get(idx))
         action = resolve_duplicate(
             conn,
             site=result.site,
@@ -312,9 +361,12 @@ def prepare_download(
         if idx in explicit or dest != output_dir / f.relative_dir / f.name:
             overrides[idx] = dest
         skipped = action.action == "skip" and action.already_downloaded
-        picker.keep(
-            idx, action.hit.path if skipped and action.hit and action.hit.path else dest
-        )
+        hit = action.hit
+        existing_path = hit.path if skipped and hit else None
+        if existing_path and Path(existing_path).is_file():
+            # external tools fetch it again; place_file drops that copy
+            overrides[idx] = Path(existing_path)
+        picker.keep(idx, existing_path or dest)
         # a new name or folder alone does not make a file a duplicate
         if emit and action.hit is not None:
             message = action.message
@@ -325,34 +377,62 @@ def prepare_download(
                 file=f"{job_id}:{idx}",
                 action=action.action,
                 message=message,
-                path=str(dest),
+                path=str(overrides.get(idx, dest)),
                 matched_by=action.hit.matched_by,
                 already_downloaded=action.already_downloaded,
                 metadata=file_meta.to_dict(omit_empty=True) if file_meta else None,
             )
         if skipped:
             skip_indexes.add(idx)
-            hit = action.hit
-            # downloaded, extracted and deleted: this entry has no file either
-            file_removed = hit is not None and hit.status == "done" and hit.path is None
+            # downloaded, but no file to name: an archive deleted after extraction,
+            # or whatever an external tool wrote
+            no_file = hit is not None and hit.path is None
             record_file_done(
                 conn,
                 job_id=job_id,
                 site=result.site,
                 file_id=f"{job_id}:{idx}",
                 name=f.name,
-                path=None if file_removed else (hit.path if hit and hit.path else dest),
-                status="done" if file_removed else "skipped",
+                path=None if no_file else (existing_path or dest),
+                status="done" if no_file else "skipped",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
                 size=f.size,
                 metadata=file_meta,
                 compute_hash=False,
-                file_removed=file_removed,
+                clear_path=no_file,
             )
 
     all_skipped = bool(result.files) and len(skip_indexes) == len(result.files)
     return skip_indexes, overrides, all_skipped, fetched
+
+
+def _recorded_paths(
+    conn: sqlite3.Connection, result: extract_result, planned: dict[int, Path]
+) -> dict[int, Path]:
+    """where any earlier job put these files, if only the number differs from now."""
+    out: dict[int, Path] = {}
+    for idx, plan in planned.items():
+        meta = result.files[idx].metadata
+        if meta is None or not meta.item_id:
+            continue
+        row = conn.execute(
+            """
+            select path from history_files
+            where site = ? and item_id = ? and path is not null
+              and (status = 'done' or (status = 'skipped' and sha256 is not null))
+            order by updated_at desc, id desc
+            limit 1
+            """,
+            (result.site, meta.item_id),
+        ).fetchone()
+        if row is None:
+            continue
+        path = Path(row["path"])
+        numbered = re.escape(plan.stem) + r"( \(\d+\))?" + re.escape(plan.suffix)
+        if path.parent == plan.parent and re.fullmatch(numbered, path.name):
+            out[idx] = path
+    return out
 
 
 def _earlier_paths(
@@ -365,7 +445,8 @@ def _earlier_paths(
     }
     rows = conn.execute(
         "select file_id, item_id, path from history_files"
-        " where job_id = ? and path is not null",
+        # no size: the download failed, so a file there now is not ours
+        " where job_id = ? and path is not null and size is not null",
         (job_id,),
     ).fetchall()
     out: list[tuple[int, str]] = []
@@ -393,6 +474,8 @@ def _unfinished_files(
         # no size: the download itself failed, so the file there is not ours
         and row["size"] is not None
         and Path(row["path"]).is_file()
+        # damaged since then: download it again
+        and Path(row["path"]).stat().st_size == row["size"]
     }
 
 
@@ -507,7 +590,7 @@ def finalize_download(
                 size=f.size,
                 metadata=file_meta,
                 compute_hash=False,
-                file_removed=True,
+                clear_path=True,
             )
         elif failed > 0:
             record_file_done(
@@ -541,7 +624,7 @@ def finalize_download(
     )
     if cancelled:
         # keep "paused"; a host shutdown goes back to "queued" so it resumes
-        status = requested_stop(conn, job_id) or ("queued" if interrupted else status)
+        status = status_after_stop(conn, job_id) or ("queued" if interrupted else status)
     update_queue_status(
         conn,
         job_id,

@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
-from udl.extractors.external.base import external_extractor, place_file
+from udl.extractors.external.base import external_extractor, is_inside, place_file
 from udl.metadata import item_metadata
 from udl.network import (
     active_network,
@@ -984,9 +984,9 @@ class gallerydl_extractor(external_extractor):
             str(max(0, int(retries))),
             # emit machine-readable lines for completed files
             "--Print",
-            "file:{category}\t{id}\t{_path}\t{filename}.{extension}\t{file_size!s}\t{num}",
+            f"file:{_print_format('file')}",
             "--Print",
-            "after:{_path}",
+            f"after:{_print_format('after')}",
             url,
         ]
 
@@ -1060,6 +1060,8 @@ class gallerydl_extractor(external_extractor):
 
         # announced by the tool, but maybe still under a temporary name
         pending: dict[str, tuple[int | None, str]] = {}
+        # path a page was announced with; its extension may be corrected later
+        announced: dict[tuple[str, ...], str] = {}
 
         def finish(path: str) -> None:
             """one file is complete: put it where it was planned and report it."""
@@ -1070,7 +1072,7 @@ class gallerydl_extractor(external_extractor):
             final = Path(path)
             if idx is not None:
                 final = place_file(
-                    final, idx, result, file_dest_overrides, skip_indexes
+                    final, idx, result, output_dir, file_dest_overrides, skip_indexes
                 )
             if skip_indexes and idx in skip_indexes:
                 refetched.add(path)
@@ -1079,7 +1081,12 @@ class gallerydl_extractor(external_extractor):
                 emit.done(job=job, file=fid, path=str(final))
 
         def announce(path: str, name: str, *, gid: str, num: str, size: int | None) -> None:
-            if path in pending or path in finished:
+            if path in pending or path in finished or not is_inside(path, output_dir):
+                return
+            before = announced.get((gid, num, Path(name).stem))
+            announced[(gid, num, Path(name).stem)] = path
+            if before in pending:
+                pending[path] = pending.pop(before)
                 return
             idx = _planned_index(result, filled, gid=gid, num=num, name=name, path=path)
             if idx is None:
@@ -1088,33 +1095,27 @@ class gallerydl_extractor(external_extractor):
             filled.add(idx)
             pending[path] = (idx, f"{job}:{idx}")
 
-        def handle_line(line: str) -> None:
+        def handle_output(line: str) -> None:
+            """only our own lines name files; everything else may quote the site."""
+            event = _parse_print_line(line)
+            if event is None:
+                handle_log(line)
+                return
+            if cancel is not None and cancel.is_set():
+                return
+            kind, path, name, gid, num, size = event
+            with state_lock:
+                announce(path, name, gid=gid, num=num, size=size)
+                if kind == "after" and path in pending:
+                    finish(path)
+
+        def handle_log(line: str) -> None:
             nonlocal last_emit
             if cancel is not None and cancel.is_set():
                 return
             stripped = line.strip()
-            if not stripped:
-                return
             with state_lock:
-                if "\t" in stripped and not stripped.startswith("["):
-                    parts = stripped.split("\t")
-                    if len(parts) >= 3:
-                        gid, path = parts[1], parts[2]
-                        name = parts[3] if len(parts) > 3 else Path(path).name
-                        size = _int_or_none(parts[4]) if len(parts) > 4 else None
-                        num = parts[5] if len(parts) > 5 else ""
-                        if path:
-                            announce(path, name, gid=gid, num=num, size=size)
-                        return
-                # after:path
-                if stripped in pending:
-                    finish(stripped)
-                    return
-                if output_dir in Path(stripped).parents:
-                    announce(stripped, Path(stripped).name, gid="", num="", size=None)
-                    finish(stripped)
-                    return
-                # rough progress from stderr
+                # rough progress
                 if emit and active_fid and re_progress.search(stripped):
                     now = time.monotonic()
                     if now - last_emit >= 0.5:
@@ -1141,12 +1142,12 @@ class gallerydl_extractor(external_extractor):
         assert proc.stderr is not None
         t_out = Thread(
             target=_reader,
-            args=(proc.stdout, stdout_lines, handle_line),
+            args=(proc.stdout, stdout_lines, handle_output),
             daemon=True,
         )
         t_err = Thread(
             target=_reader,
-            args=(proc.stderr, stderr_lines, handle_line),
+            args=(proc.stderr, stderr_lines, handle_log),
             daemon=True,
         )
         t_out.start()
@@ -1172,7 +1173,8 @@ class gallerydl_extractor(external_extractor):
             raise InterruptedError("cancelled")
 
         if proc.returncode != 0:
-            detail = "\n".join(stderr_lines[-20:] + stdout_lines[-10:]).strip()
+            # stdout only has our own lines and paths, which hide the reason
+            detail = "\n".join(stderr_lines[-20:] or stdout_lines[-10:]).strip()
             # redact password-looking fragments
             detail = re.sub(r"(--password\s+)\S+", r"\1***", detail, flags=re.I)
             if len(detail) > 1200:
@@ -1191,6 +1193,27 @@ class gallerydl_extractor(external_extractor):
             ok = skipped + len(found)
         failed = 0 if ok > skipped or proc.returncode == 0 else 1
         return max(ok, skipped), failed
+
+
+def _print_format(event: str) -> str:
+    """one JSON list per file: names from the site can hold tabs and line breaks."""
+    fields = ("_path", "filename", "extension", "id", "num", "file_size")
+    return f'["{event}",' + ",".join(f"{{{name}!j}}" for name in fields) + "]"
+
+
+def _parse_print_line(line: str) -> tuple[str, str, str, str, str, int | None] | None:
+    """(event, path, name, id, num, size) of a line `_print_format` asked for."""
+    if not line.startswith(('["file",', '["after",')):
+        return None
+    try:
+        event, path, name, ext, gid, num, size = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(path, str) or not path:
+        return None
+    name = f"{name}.{ext}" if name is not None and ext else str(name or Path(path).name)
+    gid, num = ("" if v is None else str(v) for v in (gid, num))
+    return event, path, name, gid, num, _int_or_none(size)
 
 
 def _split_shared_ids(files: list[extracted_file]) -> None:

@@ -62,6 +62,7 @@ from udl.store.queue import (
     list_queue,
     load_queue_job,
     requested_stop,
+    status_after_stop,
     update_queue_status,
 )
 
@@ -1805,7 +1806,7 @@ def _run_get(
                 },
                 failed_indexes=failed_indexes,
             )
-            stop = requested_stop(conn, job_id) or stop
+            stop = status_after_stop(conn, job_id) or stop
             conn.close()
         if stop == "cancelled" and not interrupted.is_set():
             _drop_partial_streams(result, out, job_id, overrides)

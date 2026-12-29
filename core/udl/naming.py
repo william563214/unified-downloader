@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -21,13 +20,16 @@ _windows_reserved = frozenset(
         "PRN",
         "AUX",
         "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in "123456789¹²³"),
+        *(f"LPT{i}" for i in "123456789¹²³"),
     }
 )
 
 # illegal on windows + macOS (colon is illegal on both for path components)
-_illegal_chars_re = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# plus lone halves of a surrogate pair, which no file system can store
+_illegal_chars_re = re.compile(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]')
 _whitespace_collapse_re = re.compile(r"\s+")
 # legacy simple form kept for reference; render_template uses _brace_field_re
 _placeholder_re = re.compile(
@@ -139,8 +141,8 @@ def sanitize_component(value: str | None, *, replacement: str = "_") -> str:
         if len(parts[1]) <= 12 and parts[1].isalnum():
             stem, suffix = parts[0], parts[1]
     stem = stem.rstrip(" .") or "unnamed"
-    # windows reserved names (with or without extension)
-    check = stem.upper()
+    # windows reserved names, also in front of any extension: NUL.tar.gz
+    check = stem.split(".", 1)[0].rstrip().upper()
     if check in _windows_reserved:
         stem = f"_{stem}"
     if suffix:
@@ -421,23 +423,16 @@ def _keep_extension(relative: str, original_name: str, template: str) -> str:
     return sanitize_relative_path(f"{relative}{ext}")
 
 
-def unique_path(path: Path, *, taken: Callable[[Path], bool] | None = None) -> Path:
-    """return path or path with (n) suffix before extension if taken.
-
-    `taken` knows about files that are planned but not on disk yet.
-    """
-
-    def is_free(candidate: Path) -> bool:
-        return not candidate.exists() and not (taken is not None and taken(candidate))
-
-    if is_free(path):
+def unique_path(path: Path) -> Path:
+    """return path or path with (n) suffix before extension if taken."""
+    if not path.exists():
         return path
     stem = path.stem
     suffix = path.suffix
     parent = path.parent
     for n in range(1, 10_000):
         candidate = parent / f"{stem} ({n}){suffix}"
-        if is_free(candidate):
+        if not candidate.exists():
             return candidate
     raise OSError(f"could not find unique name for {path}")
 

@@ -11,16 +11,25 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import sys
 import unicodedata
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from udl.paths import app_data_dir
 
+damaged_codes = {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}
+
+
+def normalized(name: str) -> str:
+    """equal for every spelling of one name on Windows and macOS."""
+    return unicodedata.normalize("NFC", name).casefold()
+
 
 def path_key(path: str | Path) -> str:
     """equal for every spelling of one file on Windows and macOS."""
-    return unicodedata.normalize("NFC", os.path.realpath(path)).casefold()
+    return normalized(os.path.realpath(path))
 
 
 class live_claims:
@@ -31,6 +40,7 @@ class live_claims:
         self._owner = uuid.uuid4().hex
         self._table: sqlite3.Connection | None = None
         self._alive: sqlite3.Connection | None = None
+        self._broken = False
 
     def __enter__(self) -> live_claims:
         return self
@@ -73,8 +83,32 @@ class live_claims:
         return False
 
     def take(self, name: str) -> bool:
-        """hold `name`; False while another live job holds it."""
+        """hold `name`; False while another live job holds it.
+
+        Claims only guard against rare clashes, so a job goes on without them when
+        they cannot be stored.
+        """
         key = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()
+        if self._broken:
+            return True
+        try:
+            try:
+                return self._take(key)
+            except sqlite3.DatabaseError as exc:
+                if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in damaged_codes:
+                    raise
+                self.close()
+                (self._folder / "claims.sqlite3").unlink()  # only throwaway data
+                return self._take(key)
+        except (sqlite3.Error, OSError) as exc:
+            self.close()
+            self._broken = True
+            print(
+                f"warning: cannot lock files against other downloads: {exc}", file=sys.stderr
+            )
+            return True
+
+    def _take(self, key: str) -> bool:
         table = self._open()
         table.execute("begin immediate")
         try:
@@ -88,13 +122,17 @@ class live_claims:
                 table.execute("insert into claims values (?, ?)", (key, self._owner))
             return True
         finally:
-            table.execute("commit")
+            if table.in_transaction:
+                table.execute("commit")
 
     def close(self) -> None:
-        if self._table is None or self._alive is None:
-            return
-        self._table.execute("delete from claims where owner = ?", (self._owner,))
-        self._table.close()
-        self._alive.close()
-        self._lock_path(self._owner).unlink(missing_ok=True)
+        with suppress(sqlite3.Error, OSError):
+            if self._table is not None:
+                self._table.execute("delete from claims where owner = ?", (self._owner,))
+        for lock in (self._table, self._alive):
+            if lock is not None:
+                lock.close()
+        if self._alive is not None:
+            with suppress(OSError):
+                self._lock_path(self._owner).unlink(missing_ok=True)
         self._table = self._alive = None

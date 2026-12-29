@@ -855,6 +855,7 @@ class ytdlp_extractor(external_extractor):
         finished: set[str] = set()
         filled: set[int] = set()
         refetched: set[str] = set()
+        on_disk = set(output_dir.rglob("*")) if skip_indexes else set()
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         last_emit = 0.0
@@ -972,10 +973,18 @@ class ytdlp_extractor(external_extractor):
                             else:
                                 filled.add(idx)
                                 fid = f"{job}:{idx}"
-                                final = place_file(
-                                    final, idx, result, file_dest_overrides, skip_indexes
-                                )
-                                if skip_indexes and idx in skip_indexes:
+                                skipped_before = bool(skip_indexes and idx in skip_indexes)
+                                # yt-dlp also names files it left as they were
+                                if not (skipped_before and final in on_disk):
+                                    final = place_file(
+                                        final,
+                                        idx,
+                                        result,
+                                        output_dir,
+                                        file_dest_overrides,
+                                        skip_indexes,
+                                    )
+                                if skipped_before:
                                     refetched.add(path_s)
                                     return
                             if emit:
@@ -1029,7 +1038,9 @@ class ytdlp_extractor(external_extractor):
             raise InterruptedError("cancelled")
 
         if proc.returncode != 0:
-            detail = "\n".join(stderr_lines[-20:] + stdout_lines[-10:]).strip()
+            # our own progress lines would push the reason out of the message
+            said = [line for line in stdout_lines if '"udl"' not in line]
+            detail = "\n".join(stderr_lines[-20:] or said[-10:]).strip()
             detail = re.sub(r"(--password\s+)\S+", r"\1***", detail, flags=re.I)
             detail = re.sub(r"(--cookies\s+)\S+", r"\1***", detail, flags=re.I)
             if len(detail) > 1200:

@@ -9,7 +9,14 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import { humanizeError, statusLabel } from "./errors";
-import { formatBytes, formatUtcTime, parseSegments, siteTone } from "./format";
+import {
+  formatBytes,
+  formatUtcTime,
+  keptFilesNote,
+  parseSegments,
+  requeueNote,
+  siteTone,
+} from "./format";
 import {
   binding_from_event,
   default_audio_binding,
@@ -350,6 +357,8 @@ export default function App() {
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyCovers, setHistoryCovers] = useState<Record<string, string>>({});
   const [selectedHistory, setSelectedHistory] = useState<Set<string>>(new Set());
+  const [historyNote, setHistoryNote] = useState("");
+  const [repairNote, setRepairNote] = useState("");
   const [namingPreview, setNamingPreview] = useState<string>("");
   const [namingPreviewBusy, setNamingPreviewBusy] = useState(false);
   const [rulesTestUrl, setRulesTestUrl] = useState("");
@@ -1928,11 +1937,13 @@ export default function App() {
   async function deleteSelectedHistory(deleteFiles: boolean) {
     if (selectedHistory.size === 0) return;
     setHistoryBusy(true);
+    setHistoryNote("");
     try {
-      await invoke("history_delete", {
+      const result = await invoke<{ kept_files?: string[] }>("history_delete", {
         ids: Array.from(selectedHistory),
         deleteFiles,
       });
+      setHistoryNote(keptFilesNote(result.kept_files));
       await refreshHistory();
     } catch (e) {
       setError(humanizeError(String(e)));
@@ -2145,8 +2156,9 @@ export default function App() {
     }
     setRepairBusy(true);
     setError(null);
+    setRepairNote("");
     try {
-      await invoke("repair_fix", {
+      const result = await invoke<{ skipped?: { reason: string; paths: string[] }[] }>("repair_fix", {
         action,
         issues: selected,
         jobIds: selected.map((i) => i.job_id).filter(Boolean),
@@ -2165,6 +2177,7 @@ export default function App() {
             ? extractPasswordLabel.trim()
             : undefined,
       });
+      setRepairNote(requeueNote(result.skipped));
       if (action === "retry-extract") {
         await refreshZipPasswords();
       }
@@ -2591,6 +2604,7 @@ export default function App() {
             </button>
           </div>
           {error && <p className="error">{error}</p>}
+          {historyNote && <p className="hint warn">{historyNote}</p>}
           {historyRows.length === 0 ? (
             <div className="empty">
               <p>尚無歷史紀錄，完成下載後會出現在這裡。</p>
@@ -2781,6 +2795,7 @@ export default function App() {
             </div>
           </label>
           {error && <p className="error">{error}</p>}
+          {repairNote && <p className="hint warn">{repairNote}</p>}
           {repairResult ? (
             <>
               <p className="hint">

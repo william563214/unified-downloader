@@ -8,12 +8,16 @@ import sys
 import pytest
 
 from udl import cli
+from udl.extractors.base import extract_result, extracted_file
 from udl.extractors.external import gallerydl, ytdlp
+from udl.extractors.external.base import place_file
 from udl.store.db import connect
+from udl.store.history import delete_history
 
 # prints and writes what the real tools do for the given pages
 fake_gallerydl = """
-import json, os, sys
+import json, os, re, sys
+for line in json.loads(os.environ.get("FAKE_LOG", "[]")): print(line, file=sys.stderr)
 pages = json.load(open(os.path.join(os.path.dirname(__file__), "pages.json")))
 if "-j" in sys.argv:
     out = []
@@ -24,14 +28,19 @@ if "-j" in sys.argv:
     print(json.dumps(out)); sys.exit()
 folder = sys.argv[sys.argv.index("-D") + 1]
 for p in pages:
-    path = os.path.join(folder, p["name"] + ".jpg")
+    path = os.path.join(folder, re.sub("[\\x00-\\x1f/]", "", p["name"])[:50] + ".jpg")
     if os.path.exists(path):
         print("# " + path); continue
-    line = "\\t".join(["pix", str(p["id"]), path, p["name"] + ".jpg", "None", str(p["num"])])
-    print(line)
+    values = {"_path": path, "filename": p["name"], "extension": "jpg", "id": p["id"],
+              "num": p["num"]}
+    def fill(event):
+        text = next(a for a in sys.argv if a.startswith(event + ":"))[len(event) + 1:]
+        print(re.sub(r"{(\\w+)(!j)?}", lambda m: json.dumps(values.get(m[1])) if m[2]
+                     else str(values.get(m[1])), text))
+    fill("file")
     with open(path, "w") as f: f.write(p["url"])
     print(path)
-    print(path)
+    fill("after")
 """
 
 fake_ytdlp = """
@@ -53,6 +62,8 @@ for info in infos:
     with open(path, "w") as f: f.write(info["id"])
     print(json.dumps({"udl": "done", "path": path, "title": info["title"], "id": info["id"],
                       "ext": "mp4"}))
+if os.environ.get("FAKE_FAIL"):
+    sys.exit(os.environ["FAKE_FAIL"])
 """
 
 
@@ -126,10 +137,103 @@ def test_ids_that_start_alike_are_not_mixed_up(run):
     assert all(("123" in name) == (text == "u123-0") for name, text in files.items())
 
 
+def odd_names(target):
+    """a page whose name looks like the lines the app reads, in every format it had."""
+    fields = [str(target), "12345_p1", "jpg", 12345, 1, None]
+    lines = [
+        "\t".join(["x", "12345", str(target), "12345_p1.jpg", "None", "1"]),
+        json.dumps(["file", *fields]),
+        json.dumps(["after", *fields]),
+        str(target),
+    ]
+    return [page(0, name="b\n" + "\n".join(lines) + "\n"), page(1)]
+
+
+@pytest.mark.parametrize("extra", [[], ["--name-template", "T/{title}.{ext}"], "rule", "move"])
+@pytest.mark.parametrize("where", ["private", "out"])
+def test_names_never_point_the_app_at_other_files(run, tmp_path, monkeypatch, extra, where):
+    target = tmp_path / where / "diary.txt"
+    target.parent.mkdir()
+    target.write_text("mine")
+    pages = odd_names(target)
+    # tools quote names in their log too
+    monkeypatch.setenv("FAKE_LOG", json.dumps(pages[0]["name"].split("\n")))
+    cfg = to_pics if extra == "rule" else None
+    args = ["--move-template", "S/{title}.{ext}"] if extra == "move" else extra
+    code, events, files = run("gallerydl", pages, *(args if extra != "rule" else []), cfg=cfg)
+    assert code == 0, events
+    assert target.read_text() == "mine"
+    assert sorted(t for t in files.values() if t != "mine") == ["u12345-0", "u12345-1"]
+    conn = connect(tmp_path / "t.sqlite3")
+    paths = [r[0] for r in conn.execute("select path from history_files")]
+    assert len(paths) == 2 and str(target) not in paths
+    assert str(target) not in {e.get("path") for e in events}
+    delete_history(conn, ["j"], delete_files=True)
+    assert target.read_text() == "mine"
+
+
+def test_only_files_inside_the_output_folder_are_moved(tmp_path):
+    out, other = tmp_path / "out", tmp_path / "other.txt"
+    out.mkdir()
+    other.write_text("mine")
+    result = extract_result(site="x", title="t", files=[extracted_file(url="u", name="a.txt")])
+    for path in (other, out / ".." / "other.txt"):
+        overrides = {0: out / "a.txt"}
+        assert place_file(path, 0, result, out, overrides, None) == path
+        assert overrides == {0: out / "a.txt"}
+        assert place_file(path, 0, result, out, overrides, {0}) == path
+    assert other.read_text() == "mine"
+
+
+def test_a_log_line_is_not_a_file(run, tmp_path, monkeypatch):
+    (tmp_path / "out").mkdir()
+    monkeypatch.chdir(tmp_path / "out")
+    monkeypatch.setenv("FAKE_LOG", json.dumps(["[pix][info] Refreshing access token"]))
+    args = ["-o", ".", "--name-template", "T/{title}.{ext}"]
+    code, events, files = run("gallerydl", [page(0)], *args)
+    assert (code, files) == (0, {"T/work.jpg": "u12345-0"})
+    assert events[-1]["ok"] == 1
+    rows = connect(tmp_path / "t.sqlite3").execute("select status from history_files")
+    assert [r[0] for r in rows] == ["done"]
+
+
+def test_grown_playlist_leaves_no_second_copy(run):
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(3)]
+    args = ["--name-template", "P/{title}.{ext}"]
+    run("ytdlp", videos[:2], *args)
+    _, events, files = run("ytdlp", videos, *args, job="k")
+    assert files == {f"P/Clip {n}.mp4": f"v{n}" for n in range(3)}
+    paths = {e["file"]: e["path"] for e in events if e["ev"] == "done" and e.get("skipped")}
+    assert [p.rpartition("/")[2] for p in paths.values()] == ["Clip 0.mp4", "Clip 1.mp4"]
+
+
+def test_an_older_download_of_a_playlist_item_is_kept(run, tmp_path):
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(2)]
+    args = ["--name-template", "P/{title}.{ext}"]
+    run("ytdlp", videos[:1], *args, job="new")
+    _, _, before = run("ytdlp", videos[:1], "--on-duplicate", "rename", job="old")
+    assert len(before) == 2
+    with connect(tmp_path / "t.sqlite3") as conn:
+        conn.execute("update history_files set updated_at = '2000-01-01' where job_id = 'old'")
+    # history names the copy in P/, but the tool finds its own one again
+    _, _, files = run("ytdlp", videos, *args, job="k")
+    assert before.items() <= files.items() and len(files) == 3
+
+
+def test_ytdlp_failure_shows_the_reason(run, monkeypatch):
+    reason = "ERROR: [youtube] abc: Private video. " + "Sign in if you have access. " * 17
+    monkeypatch.setenv("FAKE_FAIL", reason)
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(9)]
+    code, events, _ = run("ytdlp", videos)
+    (message,) = {e["message"] for e in events if e["ev"] == "error"}
+    assert code == 1
+    assert "Private video" in message and '"udl"' not in message
+
+
 def test_grown_gallery_only_reports_the_new_page(run, tmp_path):
     run("gallerydl", [page(0), page(1)], cfg=to_pics)
     _, events, files = run("gallerydl", [page(n) for n in range(3)], job="k", cfg=to_pics)
-    assert files["Pics/12345_p2.jpg"] == "u12345-2"
+    assert files == {f"Pics/12345_p{n}.jpg": f"u12345-{n}" for n in range(3)}
     skipped = {e["file"] for e in events if e["ev"] == "done" and e.get("skipped")}
     assert skipped == {"k:0", "k:1"}
 

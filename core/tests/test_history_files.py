@@ -20,7 +20,14 @@ from udl.repair import apply_repair_actions, scan_repair
 from udl.rules import parse_rules
 from udl.session import finalize_download, prepare_download
 from udl.store.db import connect
-from udl.store.history import delete_history, update_file_sha256
+from udl.store.duplicates import find_duplicate
+from udl.store.history import (
+    delete_history,
+    record_file_done,
+    record_job_finished,
+    record_job_started,
+    update_file_sha256,
+)
 
 folder_url = "https://example.invalid/folder"
 
@@ -30,7 +37,7 @@ def conn(tmp_path):
     return connect(tmp_path / "t.sqlite3")
 
 
-def run_job(conn, out, job_id, names, *, site="mega", rules=None, **cfg):
+def run_job(conn, out, job_id, names, *, site="mega", rules=None, mode="skip", **cfg):
     """one job whose missing files all arrive; returns the skipped indexes."""
     result = extract_result(
         site=site,
@@ -49,7 +56,7 @@ def run_job(conn, out, job_id, names, *, site="mega", rules=None, **cfg):
     )
     skip, overrides, all_skipped, _ = prepare_download(
         conn, job_id=job_id, url=folder_url, output_dir=out, result=result,
-        config=udl_config(rules=parse_rules(rules or []), **cfg),
+        on_duplicate=mode, config=udl_config(rules=parse_rules(rules or []), **cfg),
     )  # fmt: skip
     for i, f in enumerate(result.files):
         if i not in skip:
@@ -115,11 +122,163 @@ def test_requeue_for_a_leftover_partial_keeps_good_files(conn, tmp_path):
     (out / "a.bin.part").write_bytes(b"x")
     issues = [i.to_dict() for i in scan_repair(conn, include_orphans=False).issues]
     assert [i["kind"] for i in issues] == ["partial"]
-    apply_repair_actions(conn, action="requeue", issues=issues)
+    # what the app sends
+    apply_repair_actions(
+        conn, action="requeue", issues=issues, job_ids=["j1"],
+        file_row_ids=[i["file_row_id"] for i in issues],
+    )  # fmt: skip
     assert run_job(conn, out, "j2", ["a.bin"]) == {0}
 
 
+def scan(conn):
+    return [i.to_dict() for i in scan_repair(conn, include_orphans=False).issues]
+
+
+def test_requeue_happens_once_and_leaves_good_copies_alone(conn, tmp_path):
+    out = tmp_path / "out"
+    run_job(conn, out, "j1", ["f.bin"])
+    (out / "f.bin").write_bytes(b"cut")
+    fixed = apply_repair_actions(conn, action="requeue", issues=scan(conn))
+    job_id = fixed["ok"][0]["queue"]["id"]
+    assert run_job(conn, out, job_id, ["f.bin"]) == set()
+    assert scan(conn) == []
+
+    # asked for again: the good copy is named, nothing is queued or marked
+    before = conn.execute("select count(*) from queue_jobs").fetchone()[0]
+    again = apply_repair_actions(conn, action="requeue", job_ids=["j1"])
+    copy = str(out / "f (1).bin")
+    assert (again["ok"], again["errors"]) == ([], [])
+    assert [(s["job_id"], s["paths"]) for s in again["skipped"]] == [("j1", [copy])]
+    assert conn.execute("select count(*) from queue_jobs").fetchone()[0] == before
+    status = conn.execute("select status from history_jobs where id = ?", (job_id,)).fetchone()
+    assert status[0] == "done"
+    assert ((job_id, "done", copy)) in rows(conn)
+
+
+def test_requeue_of_a_job_with_one_copied_and_one_lost_file(conn, tmp_path):
+    out, other = tmp_path / "out", tmp_path / "other"
+    run_job(conn, out, "j1", ["a.bin", "b.bin"])
+    run_job(conn, other, "j2", ["a.bin"], mode="overwrite")
+    (out / "a.bin").unlink()
+    (out / "b.bin").unlink()
+    fixed = apply_repair_actions(conn, action="requeue", issues=scan(conn))
+    job_id = fixed["ok"][0]["queue"]["id"]
+    assert run_job(conn, out, job_id, ["a.bin", "b.bin"]) == {0}
+    assert ("j2", "done", str(other / "a.bin")) in rows(conn)
+    assert scan(conn) == []
+
+
+def test_requeue_is_not_offered_for_an_nfo(conn, tmp_path):
+    out = tmp_path / "out"
+    run_job(conn, out, "j1", ["v.mp4"])
+    record_file_done(
+        conn, job_id="j1", site="mega", file_id="j1:0:nfo", name="v.nfo", role="nfo",
+        path=out / "v.nfo", item_id="h-v.mp4",
+    )  # fmt: skip
+    (issue,) = scan(conn)
+    assert issue["suggested_actions"] == ["relink", "remove_stale"]
+    # the app sends the job ids as well
+    result = apply_repair_actions(conn, action="requeue", issues=[issue], job_ids=["j1"])
+    assert (result["ok"], len(result["skipped"])) == ([], 1)
+    # a damaged video is still fetched again although its NFO is fine
+    (out / "v.nfo").write_text("x")
+    (out / "v.mp4").unlink()
+    result = apply_repair_actions(conn, action="requeue", job_ids=["j1"])
+    assert run_job(conn, out, result["ok"][0]["queue"]["id"], ["v.mp4"]) == set()
+
+
+# --- the external MEGA tool leaves no file row ---
+
+
+@pytest.mark.parametrize("kind", ["file", "folder"])
+def test_link_of_the_external_mega_tool_is_known(conn, tmp_path, kind):
+    def add(job_id):
+        meta = item_metadata(site="mega", item_id="H", canonical_url="https://mega.nz/x#k")
+        f = extracted_file(
+            url="u", name=f"MEGA {kind} H", meta={"kind": kind}, metadata=meta
+        )
+        result = extract_result(site="mega", title="M", kind=kind, metadata=meta, files=[f])
+        skip, overrides, all_skipped, _ = prepare_download(
+            conn, job_id=job_id, url="https://mega.nz/x#k", output_dir=tmp_path,
+            result=result, config=udl_config(),
+        )  # fmt: skip
+        finalize_download(
+            conn, job_id=job_id, result=result, output_dir=tmp_path, ok=1, failed=0,
+            skip_indexes=skip, file_dest_overrides=overrides,
+        )  # fmt: skip
+        return all_skipped
+
+    assert [add(j) for j in ("a", "b", "c")] == [False, True, True]
+    assert scan(conn) == []
+    assert delete_history(conn, ["b"], delete_files=True)["kept_files"] == []
+
+
+def test_mega_zip_deleted_by_an_older_version_is_known(conn, tmp_path):
+    meta = item_metadata(site="mega", item_id="H", canonical_url="u")
+    record_job_started(
+        conn, job_id="old", site="mega", source_url="u", output_dir=tmp_path, metadata=meta
+    )
+    record_job_finished(conn, job_id="old", status="done", ok=1, failed=0)
+    hit = find_duplicate(conn, site="mega", item_id="H", canonical_url="u", size=10)
+    assert hit is not None and hit.path is None
+    # another file of a folder with that link is not covered
+    assert find_duplicate(conn, site="mega", item_id="I", canonical_url="u", size=10) is None
+
+
 # --- delete entries with their files ---
+
+
+def test_failed_entry_does_not_own_the_file_at_its_path(conn, tmp_path):
+    path = tmp_path / "m.mp4"
+    for job_id, status in (("a", "error"), ("b", "done")):
+        record_job_started(
+            conn, job_id=job_id, site="x", source_url="u", output_dir=tmp_path, metadata=None
+        )
+        if status == "done":
+            path.write_text("video")
+        record_file_done(
+            conn, job_id=job_id, site="x", file_id=f"{job_id}:0", name="m.mp4", path=path,
+            status=status,
+        )  # fmt: skip
+    result = delete_history(conn, ["a"], delete_files=True)
+    assert (result["removed_files"], result["kept_files"]) == ([], [str(path)])
+    assert path.is_file()
+
+
+def test_deleting_a_failed_entry_keeps_a_file_put_there_later(conn, tmp_path):
+    path = tmp_path / "v.bin"
+    record_job_started(
+        conn, job_id="a", site="x", source_url="u", output_dir=tmp_path, metadata=None
+    )
+    record_file_done(
+        conn, job_id="a", site="x", file_id="a:0", name="v.bin", path=path, status="error"
+    )
+    path.write_text("mine")
+    result = delete_history(conn, ["a"], delete_files=True)
+    assert (result["removed_files"], result["kept_files"]) == ([], [str(path)])
+    assert path.read_text() == "mine"
+
+
+def test_failed_entry_does_not_keep_the_file_of_another(conn, tmp_path):
+    test_failed_entry_does_not_own_the_file_at_its_path(conn, tmp_path)
+    record_job_started(
+        conn, job_id="a", site="x", source_url="u", output_dir=tmp_path, metadata=None
+    )
+    conn.execute(
+        "insert into history_files (job_id, file_id, site, path, status)"
+        " values ('a', 'a:0', 'x', ?, 'error')",
+        (str(tmp_path / "m.mp4"),),
+    )
+    result = delete_history(conn, ["b"], delete_files=True)
+    assert result["removed_files"] == [str(tmp_path / "m.mp4")]
+
+
+def test_first_entry_removes_the_file_a_later_one_only_names(conn, tmp_path):
+    out = tmp_path / "out"
+    run_job(conn, out, "first", ["a.bin"])
+    run_job(conn, out, "second", ["a.bin"])
+    assert delete_history(conn, ["first"], delete_files=True)["removed_files"]
+    assert not (out / "a.bin").exists()
 
 
 def test_deleting_a_skipped_entry_keeps_the_file(conn, tmp_path):

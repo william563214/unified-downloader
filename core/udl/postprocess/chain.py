@@ -255,7 +255,7 @@ def run_postprocessor_chain(
                 overrides=_states_to_overrides(states, overrides),
                 kind_hint=kind_hint,
                 only="nfo",
-                failed_indexes={s.index for s in states if not s.ok},
+                failed_indexes=skip_indexes | {s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
             _attach_artifacts(states, arts)
@@ -272,7 +272,7 @@ def run_postprocessor_chain(
                 overrides=_states_to_overrides(states, overrides),
                 kind_hint=kind_hint,
                 only="cover",
-                failed_indexes={s.index for s in states if not s.ok},
+                failed_indexes=skip_indexes | {s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
             _attach_artifacts(states, arts)

@@ -107,3 +107,24 @@ export function jobProgress(files: Array<{ bytes: number; total?: number; bps?: 
   const etaSec = bps > 0 && remain > 0 ? remain / bps : null;
   return { bytes, total: known > 0 ? total : 0, bps, pct, etaSec };
 }
+
+function pathList(paths: string[]): string {
+  const shown = paths.slice(0, 5).join("、");
+  return paths.length > 5 ? `${shown} 等 ${paths.length} 個` : shown;
+}
+
+/** files "delete entry and files" left on disk; empty when there are none */
+export function keptFilesNote(paths: string[] = []): string {
+  if (paths.length === 0) return "";
+  return `以下檔案沒有刪除，因為不是所選條目下載的，或還有其他條目在用：${pathList(paths)}`;
+}
+
+/** why some selected repair items were not queued again */
+export function requeueNote(skipped: { reason: string; paths: string[] }[] = []): string {
+  const copies = skipped.filter((s) => s.reason === "intact copy exists").flatMap((s) => s.paths);
+  const others = skipped.filter((s) => s.reason !== "intact copy exists").flatMap((s) => s.paths);
+  const notes = [];
+  if (copies.length > 0) notes.push(`已有完好的檔案，不需要重新下載：${pathList(copies)}`);
+  if (others.length > 0) notes.push(`NFO 與封面無法靠重新下載補回：${pathList(others)}`);
+  return notes.join("。");
+}

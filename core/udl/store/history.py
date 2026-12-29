@@ -235,12 +235,12 @@ def record_file_done(
     role: str | None = None,
     compute_hash: bool = True,
     hash_mode: str | None = None,
-    file_removed: bool = False,
+    clear_path: bool = False,
 ) -> None:
     """add or update one file of a job.
 
-    `file_removed`: downloaded, then deleted on purpose (an extracted archive).
-    The entry has no path, so nothing takes the file for lost.
+    `clear_path`: the entry has no file, also when an earlier attempt named one: an
+    archive deleted after extraction, or a file a rule skipped.
     """
     path_str = str(path) if path is not None else None
     file_size = size
@@ -307,7 +307,7 @@ def record_file_done(
             status,
             role,
             json.dumps(meta_dict, ensure_ascii=False),
-            1 if file_removed else 0,
+            1 if clear_path else 0,
         ),
     )
     conn.commit()
@@ -541,22 +541,29 @@ def _deletable_paths(
 ) -> tuple[list[str], list[str]]:
     """split the files of these jobs into (their own, someone else's)."""
     rows = conn.execute(
-        "select job_id, path, status, sha256 from history_files where path is not null"
+        "select job_id, path, status, size, sha256 from history_files"
+        " where path is not null"
     ).fetchall()
 
     def key(row: sqlite3.Row) -> str:
         return os.path.normcase(os.path.abspath(row["path"]))
 
-    used_elsewhere = {key(r) for r in rows if r["job_id"] not in job_ids}
+    def owned(row: sqlite3.Row) -> bool:
+        # a skip points at a file found on disk or in another entry; only a file
+        # the job downloaded itself (skipped on a later retry) has a hash
+        if row["status"] == "skipped":
+            return bool(row["sha256"])
+        # a failed download only has the path it was meant for
+        return row["status"] != "error" or bool(row["size"] is not None or row["sha256"])
+
+    used_elsewhere = {key(r) for r in rows if r["job_id"] not in job_ids and owned(r)}
     own: dict[str, str] = {}
     kept: dict[str, str] = {}
     for row in rows:
         if row["job_id"] not in job_ids or not row["path"]:
             continue
-        # a skip points at a file found on disk or in another entry; only a file
-        # the job downloaded itself (skipped on a later retry) has a hash
-        borrowed = row["status"] == "skipped" and not row["sha256"]
-        target = kept if borrowed or key(row) in used_elsewhere else own
+        foreign = not owned(row) or key(row) in used_elsewhere
+        target = kept if foreign and Path(row["path"]).is_file() else own
         target.setdefault(key(row), row["path"])
     return list(own.values()), [p for k, p in kept.items() if k not in own]
 

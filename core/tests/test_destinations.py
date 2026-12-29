@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from udl import cli
 from udl.config import udl_config
 from udl.extractors.base import extract_result, extracted_file, extractor
 from udl.metadata import item_metadata
+from udl.naming import sanitize_component
 from udl.session import finalize_download, plan_file_destinations, prepare_download
 from udl.store.claims import live_claims
 from udl.store.db import connect
@@ -74,7 +76,66 @@ def test_ordinary_names_need_no_override(tmp_path):
     assert overrides == {}
 
 
+def test_names_windows_or_the_disk_cannot_store_are_changed():
+    names = ["NUL.tar.gz", "prn.a.b", "COM¹.txt", "LPT³", "CONIN$", "conout$.txt", "a\ud83d.txt"]
+    assert [sanitize_component(n) for n in names] == [
+        "_NUL.tar.gz", "_prn.a.b", "_COM¹.txt", "_LPT³", "_CONIN$", "_conout$.txt", "a_.txt",
+    ]  # fmt: skip
+    assert sanitize_component("console.tar.gz") == "console.tar.gz"
+    assert sanitize_component("a😀.txt") == "a😀.txt"
+
+
 # --- two files of one job ---
+
+
+@pytest.mark.parametrize("names", [["Show?/in.txt", "Show_"], ["Show_", "Show?/in.txt"]])
+@pytest.mark.parametrize("mode", ["skip", "overwrite"])
+def test_a_file_named_like_a_folder_gets_another_name(fake_site, names, mode):
+    fake_site.result = lambda: album(*names)
+    code, events = fake_site.run("--on-duplicate", mode)
+    assert (code, events[-1]["ok"]) == (0, 2)
+    found = {p.relative_to(fake_site.out).as_posix() for p in fake_site.out.rglob("*.*")}
+    assert found | {"Show_ (1)"} == {"Show_/in.txt", "Show_ (1)"}
+    assert (fake_site.out / "Show_ (1)").is_file()
+
+
+def test_half_an_emoji_does_not_stop_the_job(fake_site):
+    fake_site.result = lambda: album("a\ud83d.txt", "b.txt")
+    assert fake_site.run()[0] == 0
+    assert sorted(p.name for p in fake_site.out.iterdir()) == ["a_.txt", "b.txt"]
+
+
+def test_many_equal_names_are_planned_quickly(tmp_path, monkeypatch):
+    calls = []
+    real = os.path.realpath
+    monkeypatch.setattr("os.path.realpath", lambda p, **kw: calls.append(p) or real(p, **kw))
+    exists = []
+    real_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p, **kw: exists.append(p) or real_exists(p, **kw))
+    names = [f"{n}/x.jpg" for n in range(300)]
+    paths = plan(album(*names), tmp_path, name_template="{name}.{ext}")
+    assert paths == ["x.jpg", *(f"x ({n}).jpg" for n in range(1, 300))]
+    assert len(calls) < 1000 and len(exists) < 2000
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+def test_overwrite_does_not_pile_up_numbered_copies(fake_site, order):
+    def pages():
+        result = album("c0/1.jpg", "c1/1.jpg", "c2/1.jpg")
+        for i, f in enumerate(result.files):
+            f.meta["data"] = f"page {i}".encode()
+        result.files = [result.files[i] for i in current]
+        return result
+
+    current = (0, 1, 2)
+    fake_site.result = pages
+    rules = {"extension_rules": [{"extension": "jpg", "target_folder": "Img"}]}
+    for job in ("a", "a", "b"):
+        if job == "b":
+            current = order
+        assert fake_site.run("--on-duplicate", "overwrite", job=job, cfg=rules)[0] == 0
+        files = {p.name: p.read_text() for p in (fake_site.out / "Img").iterdir()}
+        assert files == {"1.jpg": "page 0", "1 (1).jpg": "page 1", "1 (2).jpg": "page 2"}
 
 
 @pytest.mark.parametrize("conflict", ["rename", "overwrite"])
@@ -153,6 +214,32 @@ def test_claims_of_a_killed_process_are_free(tmp_path):
     assert [p.name for p in claims._folder.glob("*.lock")] == []
 
 
+@pytest.mark.parametrize("damage", [b"\0" * 4096, b"not a database" * 400, "cut"])
+def test_damaged_claims_file_is_replaced(tmp_path, damage, capsys):
+    with live_claims() as claims:
+        for n in range(200):
+            assert claims.take(f"n{n}")
+    table = claims._folder / "claims.sqlite3"
+    table.write_bytes(table.read_bytes()[:5000] if damage == "cut" else damage)
+    with live_claims() as first, live_claims() as second:
+        assert first.take("x")
+        assert not second.take("x")
+    assert list(claims._folder.glob("*.lock")) == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("history", [[], ["--no-history"]])
+def test_downloads_work_without_a_place_for_claims(fake_site, tmp_path, monkeypatch, history):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file, so no folder can be made here")
+    monkeypatch.setenv("UDL_DATA_DIR", str(blocked))
+    fake_site.result = lambda: album("a.bin", "a.bin")
+    code, _ = fake_site.run(*history)
+    assert code == 0
+    assert sorted(p.name for p in fake_site.out.iterdir()) == ["a (1).bin", "a.bin"]
+    assert fake_site.err.count("warning: cannot lock") == 1
+
+
 @pytest.fixture
 def slow_server():
     """/a/v.bin and /b/v.bin: same name, different bytes."""
@@ -207,6 +294,7 @@ def wait_for_part(tmp_path, proc):
 
 
 def test_parallel_jobs_with_one_name_keep_both_files(tmp_path, slow_server):
+    connect(tmp_path / "q.sqlite3").close()  # not about creating the tables twice at once
     procs = [
         start_get(tmp_path, f"{slow_server}/a/v.bin", "a"),
         start_get(tmp_path, f"{slow_server}/b/v.bin", "b"),
@@ -290,7 +378,9 @@ def fake_site(monkeypatch, tmp_path, capsys):
             ["--db", str(tmp_path / "t.sqlite3"), "get", "http://x/f", "-o", str(out),
              "--config", str(config), "--json", "--job-id", job, *args]
         )  # fmt: skip
-        return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        printed = capsys.readouterr()
+        state.err = printed.err
+        return code, [json.loads(line) for line in printed.out.splitlines()]
 
     state.run, state.out = run, out
     state.db = lambda: connect(tmp_path / "t.sqlite3")
@@ -357,3 +447,53 @@ def test_failed_download_does_not_adopt_a_file_that_is_there(fake_site, tmp_path
     assert fake_site.run("--post-cmd", command)[0] == 0
     assert scanned() == ["a", "(1).bin"]
     assert (fake_site.out / "a.bin").read_bytes() == b"someone else's"
+
+
+def test_no_nfo_beside_the_file_of_someone_else(fake_site):
+    fake_site.result = lambda: album("a.mp4", "b.mp4")
+    fake_site.fail, fake_site.planted = {0}, {0: b"someone else's"}
+    assert fake_site.run("--write-nfo")[0] == 1
+    assert sorted(p.name for p in fake_site.out.iterdir()) == ["a.mp4", "b.mp4", "b.nfo"]
+
+
+def test_files_downloaded_before_get_no_new_nfo(fake_site):
+    fake_site.result = lambda: album("a.mp4")
+    assert fake_site.run()[0] == 0
+    fake_site.result = lambda: album("a.mp4", "b.mp4")
+    assert fake_site.run("--write-nfo", job="k")[0] == 0
+    assert sorted(p.name for p in fake_site.out.iterdir()) == ["a.mp4", "b.mp4", "b.nfo"]
+
+
+def test_a_job_resumed_while_it_stops_stays_queued(fake_site, tmp_path):
+    """paused during a long scan, then queued again before the scan ends."""
+    fake_site.result = lambda: album("a.bin")
+    script = tmp_path / "resume.py"
+    script.write_text(
+        "import sqlite3, time\n"
+        f"db = sqlite3.connect({str(tmp_path / 't.sqlite3')!r}, timeout=10)\n"
+        "db.execute(\"update queue_jobs set status='paused'\"); db.commit()\n"
+        "time.sleep(2)\n"
+        "db.execute(\"update queue_jobs set status='queued'\"); db.commit()\n"
+    )
+    command = f'"{sys.executable}" "{script}" {{path}}'
+    code, events = fake_site.run("--post-cmd", command)
+    assert (code, events[-1]["ev"], events[-1]["status"]) == (130, "cancel", "queued")
+    assert load_queue_job(fake_site.db(), "j").status == "queued"
+    assert fake_site.run()[0] == 0
+
+
+def test_a_failed_file_skipped_by_a_rule_is_not_downloaded(fake_site):
+    fake_site.result = lambda: album("v.bin")
+    fake_site.fail = {0}
+    assert fake_site.run()[0] == 1
+    skip = {"id": "r", "match": {"extensions": ["bin"]}, "action": {"type": "skip"}}
+    fake_site.fail = set()
+    assert fake_site.run(cfg={"rules": [skip]})[0] == 0
+    row = fake_site.db().execute("select status, path from history_files").fetchone()
+    assert tuple(row) == ("skipped", None)
+    assert fake_site.run(job="k")[0] == 0
+    assert (fake_site.out / "v.bin").is_file()
+    # a file that was downloaded keeps its path
+    assert fake_site.run(job="k", cfg={"rules": [skip]})[0] == 0
+    row = fake_site.db().execute("select path from history_files where job_id = 'k'").fetchone()
+    assert row[0] == str(fake_site.out / "v.bin")
