@@ -67,6 +67,14 @@ class bilibili_api_error(RuntimeError):
         self.code = code
 
 
+class danmaku_incomplete(bilibili_api_error):
+    """Bilibili refused part of the danmaku; `entries` is what it did hand out."""
+
+    def __init__(self, cause: str, entries: list[dict[str, Any]]) -> None:
+        super().__init__(cause)
+        self.entries = entries
+
+
 class bilibili_client:
     """session-backed client for view / playurl / bangumi / lists."""
 
@@ -581,12 +589,12 @@ class bilibili_client:
         chunks: list[list[dict[str, Any]]] = []
         total_segs = segment_count(duration)
         empty_streak = 0
-        refused = False
+        refused = ""
         for idx in range(1, total_segs + 1):
             try:
                 raw = self.danmaku_seg(cid, segment_index=idx, aid=aid)
-            except bilibili_api_error:
-                refused = True
+            except bilibili_api_error as exc:
+                refused = str(exc) or "refused"
                 break
             if not raw:
                 empty_streak += 1
@@ -608,16 +616,21 @@ class bilibili_client:
             if duration is None and idx >= 3 and len(entries) < 10:
                 break
         merged = merge_entries(chunks)
-        if merged:
+        if merged and not refused:
             return merged
         # XML fallback (historical / truncated pool)
         try:
             xml_text = self.danmaku_xml(cid)
         except bilibili_api_error:
+            if merged:
+                raise danmaku_incomplete(refused, merged) from None
             if refused:
                 raise
             return []
-        return parse_xml_danmaku(xml_text)
+        classic = parse_xml_danmaku(xml_text)
+        if merged and not classic:
+            raise danmaku_incomplete(refused, merged)
+        return merge_entries([merged, classic]) if merged else classic
 
     def audio_info(self, sid: int) -> dict[str, Any]:
         self.bootstrap()

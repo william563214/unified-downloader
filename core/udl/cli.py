@@ -1720,7 +1720,6 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             conn.close()
         return 1
 
-    meta_dict = metadata_payload(result)
     already_all = False
     name_tpl = getattr(args, "name_template", None)
     if conn is not None:
@@ -1754,6 +1753,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             on_duplicate=on_dup,
         )
 
+    meta_dict = metadata_payload(result)  # prepare_download can correct its notice
     emit.job(
         id=job_id,
         site=result.site,

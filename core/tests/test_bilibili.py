@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
+import random
 import shutil
 import subprocess
 import threading
@@ -15,6 +17,7 @@ import pytest
 from udl.cli import _bilibili_from_args, _build_parser, main
 from udl.config import udl_config
 from udl.events import emitter
+from udl.extractors.bilibili import client as bili_client
 from udl.extractors.bilibili import extractor as bili
 from udl.extractors.bilibili import login
 from udl.extractors.bilibili.client import bilibili_api_error, bilibili_client
@@ -24,6 +27,7 @@ from udl.store.history import list_history
 from udl.store.queue import update_queue_status
 
 space_url = "https://space.bilibili.com/1/video"
+fuzz_runs = int(os.environ.get("UDL_TEST_FUZZ", "5"))
 
 
 class fake_api:
@@ -336,6 +340,38 @@ def test_probe_says_when_a_filter_dropped_items():
     assert [p["page"] for p in ranged.parts] == [5, 6, 7, 8]
 
 
+@pytest.mark.parametrize("badge", ["会员", "预告"])
+def test_a_linked_episode_that_is_blocked_is_not_replaced(badge):
+    api = fake_api([])
+    api.playurl_bangumi = api.playurl_video
+    season = api.bangumi_season()
+    season["episodes"][1]["badge"] = badge
+    api.bangumi_season = lambda *, ep_id=None, **_: {**season, "current_ep_id": ep_id}
+    url = "https://www.bilibili.com/bangumi/play/ep{}".format
+    with pytest.raises(RuntimeError, match="指定的單集無法下載"):
+        picked(api, url=url(72))
+    assert picked(api, url=url(71)) == ["BVe1"]
+    assert picked(api, "--part", "all", url=url(72)) == ["BVe1"]
+    assert picked(api, "--part", "1", url=url(72)) == ["BVe1"]
+
+
+def test_a_linked_lesson_that_is_blocked_is_not_replaced():
+    api = fake_api([])
+    api.playurl_cheese = lambda **_: {}
+    lessons = [
+        {"id": 81, "aid": 1, "cid": 5, "title": "a"},
+        {"id": 82, "aid": 2, "cid": 6, "title": "b", "episode_can_view": False},
+    ]
+    api.cheese_season = lambda *, ep_id=None, **_: {
+        "title": "C", "sections": [{"episodes": lessons}], "current_ep_id": ep_id,
+    }  # fmt: skip
+    url = "https://www.bilibili.com/cheese/play/ep{}".format
+    with pytest.raises(RuntimeError, match="指定的單集無法下載"):
+        extractor(api, url=url(82)).resolve(url(82))
+    (file,) = extractor(api, url=url(81)).resolve(url(81)).files
+    assert file.meta["ep_id"] == 81
+
+
 # --- options ---
 
 
@@ -351,13 +387,14 @@ def test_container_and_chapters_choice_are_kept():
 # --- identity in the history ---
 
 
-def run(conn, api, out, job_id, *argv, url=space_url, cancel=None):
+def run(conn, api, out, job_id, *argv, url=space_url, cancel=None, on_duplicate="skip"):
     """one `udl get`; returns the result and the indexes that were not fetched."""
     ext = extractor(api, *argv, url=url)
     result = ext.resolve(url)
     skip, overrides, _, fetched = prepare_download(
-        conn, job_id=job_id, url=url, output_dir=out, result=result, config=udl_config()
-    )
+        conn, job_id=job_id, url=url, output_dir=out, result=result, config=udl_config(),
+        on_duplicate=on_duplicate,
+    )  # fmt: skip
     ok = failed = 0
     try:
         ok, failed = ext.download(
@@ -455,6 +492,152 @@ def test_row_of_an_item_that_left_the_list_is_kept(tmp_path, cdn, no_ffmpeg):
     assert kept == {0}
     (job,) = list_history(conn)
     assert {f["item_id"] for f in job.files} == {"BV1/p1", "BV2/p1", "BV3/p1"}
+
+    api.videos.insert(0, ("BV1", 1))
+    api.asked.clear()
+    run(conn, api, out, "j")
+    assert api.asked == [] and len(media(out)) == 3
+    (job,) = list_history(conn)
+    assert len(job.files) == 3
+
+
+def on_disk(folder):
+    """the videos themselves, whatever their files are called."""
+    files = [p for p in folder.rglob("*.mp4") if p.is_file()]
+    return sorted(p.read_bytes()[:20].split(b"|")[0].decode() for p in files)
+
+
+@pytest.mark.parametrize("change", ["added", "removed"])
+def test_overwriting_spares_the_finished_files_of_a_shifted_list(
+    tmp_path, cdn, no_ffmpeg, change
+):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api(["BVaaa", "BVbbb", "BVccc"], cdn.url)
+    api.title = "replay"
+    stop = pause_in(cdn, out, "/BVccc/v")
+    run(conn, api, out, "j", cancel=stop, on_duplicate="overwrite")
+    if change == "added":
+        api.videos.insert(0, ("BVnew", 1))
+    else:
+        api.videos.pop(0)
+    _, kept = run(conn, api, out, "j", on_duplicate="overwrite")
+    assert kept == ({1, 2} if change == "added" else {0})
+    assert set(on_disk(out)) >= {v for v, _ in api.videos}
+    (job,) = list_history(conn)
+    paths = [f["path"] for f in job.files]
+    assert len(set(paths)) == len(paths)
+
+
+def test_a_failed_item_does_not_take_the_file_of_its_namesake(tmp_path, cdn, no_ffmpeg):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api(["BVaaa", "BVbbb"], cdn.url)
+    api.title = "replay"
+    cdn.missing = "BVaaa"
+    run(conn, api, out, "j")
+    cdn.missing = None
+    api.videos.insert(0, ("BVnew", 1))
+    run(conn, api, out, "j", cancel=pause_in(cdn, out, "/BVaaa/v"))
+    run(conn, api, out, "j")
+    assert on_disk(out) == ["BVaaa", "BVbbb", "BVnew"]
+
+
+@pytest.mark.parametrize("title", [None, "replay"])
+@pytest.mark.parametrize("mode", ["skip", "overwrite", "rename"])
+def test_no_listed_video_is_lost_whatever_happens(tmp_path, cdn, no_ffmpeg, mode, title):
+    """random pauses, failures, uploads, removals and new orders."""
+    cdn.size = 2_000
+    for seed in range(fuzz_runs):
+        rng = random.Random(seed)
+        conn = connect(tmp_path / f"{seed}.sqlite3")
+        out = tmp_path / str(seed)
+        api = fake_api([f"BV{seed % 10}{n:02d}" for n in range(4)], cdn.url)
+        api.title = title
+        history = []
+        for step in range(5):
+            last = step == 4
+            cancel = None if last else threading.Event()
+            action = "finish" if last else rng.choice(["pause", "fail", "finish"])
+            victim = rng.choice(api.videos)[0]
+            cdn.missing = victim if action == "fail" else None
+            if action == "pause":
+                real = api.playurl_video
+
+                def playurl(*, bvid, _real=real, _cancel=cancel, _victim=victim, **kw):
+                    if bvid == _victim:
+                        _cancel.set()
+                    return _real(bvid=bvid, **kw)
+
+                api.playurl_video = playurl
+            run(conn, api, out, "j", cancel=cancel, on_duplicate=mode)
+            api.__dict__.pop("playurl_video", None)
+            history.append((action, victim, [v for v, _ in api.videos]))
+            if last:
+                break
+            change = rng.choice(["add", "remove", "shuffle", "none"])
+            if change == "add":
+                place = rng.randrange(len(api.videos) + 1)
+                api.videos.insert(place, (f"BV{seed % 10}{10 + step}", 1))
+            elif change == "remove" and len(api.videos) > 2:
+                api.videos.pop(rng.randrange(len(api.videos)))
+            elif change == "shuffle":
+                rng.shuffle(api.videos)
+        conn.close()
+        missing = {v for v, _ in api.videos} - set(on_disk(out))
+        assert not missing, (seed, history)
+
+
+def test_a_part_put_before_the_finished_ones_is_downloaded(tmp_path, cdn, no_ffmpeg):
+    url = "https://www.bilibili.com/video/BVm"
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api([("BVm", 3)], cdn.url)
+    cids = [11, 12, 13]
+    api.view = lambda bvid: {
+        "bvid": bvid, "aid": 9, "title": "m",
+        "pages": [{"page": n, "cid": c, "part": f"c{c}"} for n, c in enumerate(cids, 1)],
+    }  # fmt: skip
+    stop = threading.Event()
+    real = api.playurl_video
+
+    def playurl(*, bvid, cid, qn=127):
+        if cid == 13:
+            stop.set()
+        return real(bvid=bvid, cid=cid, qn=qn)
+
+    api.playurl_video = playurl
+    run(conn, api, out, "j", "--part", "all", url=url, cancel=stop)
+    cids.insert(0, 999)
+    api.asked.clear()
+    _, kept = run(conn, api, out, "j", "--part", "all", url=url)
+    assert kept == {1, 2}
+    # the first request is the one that reads the qualities
+    assert [cid for _, cid in api.asked[1:]] == [999, 13]
+
+
+def test_ticked_items_that_are_on_disk_are_not_missing(tmp_path, cdn, no_ffmpeg, capsys):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api(bv(*range(10, 20)), cdn.url)
+    argv = ["--part", "all", "--page", "1", "--items", ",".join(bv(*range(10, 20)))]
+    cdn.missing = "BV12"
+    run(conn, api, out, "j", *argv)
+    cdn.missing = None
+    api.videos[:0] = [("BVnew1", 1), ("BVnew2", 1)]
+    capsys.readouterr()
+    result, _ = run(conn, api, out, "j", *argv)
+    assert "找不到" not in capsys.readouterr().err
+    assert not result.metadata.extra.get("notice")
+
+    # one of them was never downloaded
+    result, _ = run(conn, api, out, "j", *argv[:-1], argv[-1] + ",BVgone")
+    assert result.metadata.extra["notice"].endswith("：BVgone")
+
+    # a file that was deleted is missing again
+    next(out.rglob("*BV19.mp4")).unlink()
+    result, _ = run(conn, api, out, "j", *argv)
+    assert result.metadata.extra["notice"].endswith("：BV19")
 
 
 def test_finished_job_repeats_its_notices(tmp_path, cdn, no_ffmpeg, monkeypatch, capsys):
@@ -662,6 +845,43 @@ def test_refused_danmaku_is_reported_once(tmp_path, cdn, no_ffmpeg, monkeypatch,
 
     client.danmaku_seg = lambda *_, **__: b""  # answered: there is none
     assert client.fetch_danmaku_entries(1) == []
+
+
+@pytest.mark.parametrize("classic", ["refused", "empty", "whole"])
+def test_danmaku_refused_half_way_is_kept_and_reported(
+    tmp_path, cdn, no_ffmpeg, monkeypatch, capsys, classic
+):
+    client = object.__new__(bilibili_client)
+
+    def entry(n):
+        return {"stime": n * 1000, "mode": 1, "color": 1, "text": f"c{n}", "dmid": str(n)}
+
+    def segment(cid, *, segment_index, aid=None):
+        if segment_index > 2:
+            raise bilibili_api_error("HTTP 412", code=412)
+        return str(segment_index).encode()
+
+    def xml(cid):
+        if classic == "refused":
+            raise bilibili_api_error("HTTP 412", code=412)
+        rows = "".join(f'<d p="{n},1,25,1,0,0,u,{n}">c{n}</d>' for n in (2, 3))
+        return f"<i>{rows if classic == 'whole' else ''}</i>"
+
+    monkeypatch.setattr(bili_client, "parse_protobuf_danmaku", lambda raw: [entry(int(raw))])
+    client.danmaku_seg, client.danmaku_xml = segment, xml
+    api = fake_api(["BVs"], cdn.url)
+    api.fetch_danmaku_entries = lambda cid, aid=None, duration=None: (
+        client.fetch_danmaku_entries(cid, aid=aid, duration=7200)
+    )
+    ext = extractor(api, "--danmaku", "ass", "--embed-danmaku")
+    assert ext.download(ext.resolve(space_url), tmp_path, job_id="j") == (1, 0)
+    (file,) = tmp_path.glob("*.danmaku.ass")
+    text = file.read_text("utf-8")
+    found = [n for n in (1, 2, 3) if text.count(f"c{n}") == 1]
+    assert found == ([1, 2, 3] if classic == "whole" else [1, 2])
+    assert any(no_ffmpeg)  # still embedded
+    err = capsys.readouterr().err
+    assert ("彈幕只下載了一部分" in err) == (classic != "whole")
 
 
 def test_subtitles_that_cannot_be_embedded_are_reported(tmp_path, cdn, no_ffmpeg, capsys):

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  addAll,
   choiceFor,
   expandFirst,
   partFor,
@@ -119,6 +120,27 @@ test("a list of lists has to be expanded first", () => {
   assert.ok(expandFirst({ kind: "followed_bangumi" }));
   assert.equal(expandFirst({ kind: "followed_bangumi", pagination: { expanded: true } }), null);
   assert.equal(expandFirst({ kind: "space" }), null);
+});
+
+test("everything that was not queued is named", () => {
+  const items = [
+    { ...probe(1), title: "short", url: "a" },
+    { ...probe(5), title: "long", url: "b" },
+    { ...probe(1), title: "folders", url: "c", kind: "followed_bangumi" },
+    { ...probe(1), title: "broken", url: "d", error: "x" },
+  ];
+  const queued: string[] = [];
+  const add = (range: string) =>
+    addAll(items, (item) => {
+      if (!selectParts(item, all(5), { ...none, range })) return false;
+      queued.push(item.title!);
+      return true;
+    });
+  const text = add("3") ?? "";
+  assert.deepEqual(queued, ["long"]);
+  assert.ok(text.includes("「short」沒有符合條件") && text.includes("「folders」未加入"));
+  assert.ok(!text.includes("long") && !text.includes("broken"));
+  assert.equal(addAll([items[1]], () => true), null);
 });
 
 test("many notices are shortened", () => {

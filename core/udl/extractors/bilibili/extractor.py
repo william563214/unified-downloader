@@ -31,7 +31,11 @@ from udl.extractors.bilibili.chapters import (
     view_points_from_player,
     write_ffmetadata,
 )
-from udl.extractors.bilibili.client import bilibili_api_error, bilibili_client
+from udl.extractors.bilibili.client import (
+    bilibili_api_error,
+    bilibili_client,
+    danmaku_incomplete,
+)
 from udl.extractors.bilibili.danmaku import write_danmaku
 from udl.extractors.bilibili.filter import apply_filter, select_filter
 from udl.extractors.bilibili.ids import (
@@ -304,7 +308,7 @@ class bilibili_extractor(extractor):
         files: list[extracted_file] = []
         job_meta = self._job_metadata(probe)
         if missing := self._missing_selection(parts, probe.kind):
-            job_meta.extra["notice"] = f"找不到已勾選的項目，未下載：{'、'.join(missing)}"
+            job_meta.extra["notice"] = missing_notice(missing)
         if probe.kind in {"audio", "audio_menu"} or self.options.audio_only:
             ext = ".m4a"
         else:
@@ -393,6 +397,7 @@ class bilibili_extractor(extractor):
                 "naming_template": probe.naming_template,
                 "options": self.options.to_dict(),
                 "logged_in": bool(self._cli().has_session),
+                "missing": missing,
             },
             metadata=job_meta,
         )
@@ -939,12 +944,15 @@ class bilibili_extractor(extractor):
             )
 
         default_part = 1
+        linked_missing = False
         current_ep = result.get("current_ep_id")
         if current_ep is not None:
             for p in parts:
                 if p.ep_id == int(current_ep):
                     default_part = p.page
                     break
+            else:
+                linked_missing = True
 
         sample = parts[default_part - 1]
         qualities: list[dict[str, Any]] = []
@@ -997,6 +1005,7 @@ class bilibili_extractor(extractor):
                 "login_note": login_note,
                 "season_id": season_id,
                 "url_pinned_part": target.ep_id is not None,
+                "linked_part_missing": linked_missing,
                 "cover": cover,
                 "cover_url": cover,
                 "thumbnail_url": cover,
@@ -1045,12 +1054,15 @@ class bilibili_extractor(extractor):
                 f"({', '.join(blocked[:5]) or 'locked'}) — no paywall bypass",
             )
         default_part = 1
+        linked_missing = False
         current = data.get("current_ep_id")
         if current is not None:
             for p in parts:
                 if p.ep_id == int(current):
                     default_part = p.page
                     break
+            else:
+                linked_missing = True
         sample = parts[default_part - 1]
         qualities: list[dict[str, Any]] = []
         codecs: list[dict[str, Any]] = []
@@ -1100,6 +1112,7 @@ class bilibili_extractor(extractor):
                 "login_note": login_note,
                 "season_id": data.get("season_id"),
                 "url_pinned_part": target.ep_id is not None,
+                "linked_part_missing": linked_missing,
                 "metadata": metadata.to_dict(omit_empty=True),
             },
         )
@@ -2188,6 +2201,9 @@ class bilibili_extractor(extractor):
             return cli.fetch_danmaku_entries(
                 int(meta["cid"]), aid=aid, duration=meta.get("duration")
             )
+        except danmaku_incomplete as exc:
+            warn(f"「{meta.get('part_title')}」的彈幕只下載了一部分：{exc}")
+            return exc.entries
         except bilibili_api_error as exc:
             warn(f"「{meta.get('part_title')}」的彈幕下載失敗，影片沒有彈幕：{exc}")
             return None
@@ -2760,6 +2776,8 @@ class bilibili_extractor(extractor):
             raise ValueError(f"part {page} not found (1..{len(all_parts)})")
 
         if selector is None or selector == "":
+            if probe.meta.get("linked_part_missing"):
+                raise RuntimeError("指定的單集無法下載（會員、付費或預告）")
             if probe.kind == "bangumi" or probe.kind == "cheese" or probe.meta.get(
                 "url_pinned_part"
             ):
@@ -2806,6 +2824,10 @@ class bilibili_extractor(extractor):
         if part.bvid:
             return f"https://www.bilibili.com/video/{part.bvid}?p={_video_page(part, kind)}"
         return "https://www.bilibili.com/"
+
+
+def missing_notice(items: list[str]) -> str | None:
+    return f"找不到已勾選的項目，未下載：{'、'.join(items)}" if items else None
 
 
 def work_dir(dest: Path, file_id: str) -> Path:

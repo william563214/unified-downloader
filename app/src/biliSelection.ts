@@ -48,6 +48,21 @@ export function expandFirst(probe: {
     : null;
 }
 
+/** adds the usable items; tells which were left out, and why */
+export function addAll(
+  items: BiliProbe[],
+  add: (item: BiliProbe) => boolean,
+): string | null {
+  const left = items.flatMap((item) => {
+    if (item.error || !item.url) return [];
+    const name = `「${item.title || item.url}」`;
+    const problem = expandFirst(item);
+    if (problem) return [`${name}未加入：${problem}`];
+    return add(item) ? [] : [`${name}沒有符合條件的項目，未加入`];
+  });
+  return left.join("；") || null;
+}
+
 export function filterParts(parts: BiliPart[], filters: PartFilters): BiliPart[] {
   const title = filters.title.trim().toLowerCase();
   const min = filters.durationMin ? Number(filters.durationMin) : NaN;

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   type Selection,
+  addAll,
   expandFirst,
   filterParts,
   rangeError,
@@ -330,16 +331,11 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     const badRange = rangeError(partRange);
     setError(badRange);
     if (badRange) return;
-    for (const item of probes) {
-      if (item.error || !item.url) continue;
-      const problem = expandFirst(item);
-      if (problem) {
-        setError(`「${item.title}」未加入：${problem}`);
-        continue;
-      }
-      const key = item.url || item.title || "item";
-      enqueueOpts(item, checked[key] ?? new Set());
-    }
+    setError(
+      addAll(probes, (item) =>
+        enqueueOpts(item, checked[item.url || item.title || "item"] ?? new Set()),
+      ),
+    );
   }
 
   async function expandAndEnqueue() {
@@ -385,10 +381,10 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
         items = [result as BiliProbe];
       }
       applyProbeResult(items);
-      for (const item of items) {
-        if (item.error || !item.url) continue;
-        enqueueOpts(item, new Set((item.parts ?? []).map((p) => p.page)));
-      }
+      const leftOut = addAll(items, (item) =>
+        enqueueOpts(item, new Set((item.parts ?? []).map((p) => p.page))),
+      );
+      if (leftOut) setError(leftOut);
     } catch (e) {
       setError(String(e));
     } finally {
