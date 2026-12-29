@@ -88,7 +88,7 @@ export type QueueFilter =
   | "failed"
   | "done";
 
-/** the videos left out of a list, from job metadata or a history row */
+/** the items left out of a list or album, from job metadata or a history row */
 export function skippedVideos(metadata: unknown): string | undefined {
   const videos = (
     metadata as {
@@ -97,7 +97,7 @@ export function skippedVideos(metadata: unknown): string | undefined {
   )?.extra?.skipped;
   if (!videos?.length) return undefined;
   const names = videos.map((v) => `${v.title}（${v.reason}）`).join("、");
-  return `略過 ${videos.length} 部影片，重試後網站仍回報錯誤：${names}`;
+  return `略過 ${videos.length} 個項目，重試後網站仍回報錯誤：${names}`;
 }
 
 /** doubles as the queue DB id, so it must be unique across restarts */

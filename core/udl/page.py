@@ -22,8 +22,7 @@ from bs4 import BeautifulSoup
 from requests import Session
 
 from udl.network import active_network, apply_to_session, default_user_agent
-from udl.router import match as match_site
-from udl.router import normalize_url
+from udl.router import normalize_url, registry, site_entry
 
 # lowercase constants per project convention
 default_timeout = 30.0
@@ -224,6 +223,8 @@ def _clean_url(base: str, raw: str | None) -> str | None:
     except ValueError:
         return None
     parsed = urlparse(absolute)
+    if parsed.scheme not in {"http", "https"}:
+        return None
     # drop fragment
     absolute = urlunparse(parsed._replace(fragment=""))
     return absolute
@@ -247,6 +248,18 @@ def _looks_like_file(url: str, ext: str | None) -> bool:
     return False
 
 
+def _site_for(url: str) -> site_entry | None:
+    """the built-in site extractor for a link.
+
+    `direct` takes any URL, and the external tools start a process (and may open
+    the link) for every URL, so neither can tell which links are worth listing.
+    """
+    for entry in registry:
+        if entry.status != "external" and entry.site != "direct" and entry.match(url):
+            return entry
+    return None
+
+
 def _collect_raw(html: str, page_url: str, *, include_images: bool) -> list[page_candidate]:
     soup = BeautifulSoup(html, "html.parser")
     seen: set[str] = set()
@@ -261,9 +274,9 @@ def _collect_raw(html: str, page_url: str, *, include_images: bool) -> list[page
     ) -> None:
         if not url or url in seen:
             return
-        site_entry = match_site(url)
-        site = site_entry.site if site_entry else None
-        site_label = site_entry.label if site_entry else None
+        entry = _site_for(url)
+        site = entry.site if entry else None
+        site_label = entry.label if entry else None
         name = _basename_from_url(url)
         ext = _extension_of(url, name)
         if site:
@@ -468,7 +481,8 @@ def scan_page(
         soup = BeautifulSoup(html, "html.parser")
         title_tag = soup.find("title")
         title = title_tag.get_text(strip=True) if title_tag else None
-        candidates = _collect_raw(html, page_url, include_images=filt.include_images)
+        # relative links count from where a redirect ended
+        candidates = _collect_raw(html, resp.url, include_images=filt.include_images)
         if filt.head_sizes:
             _fill_sizes(
                 sess,
@@ -476,7 +490,7 @@ def scan_page(
                 timeout=timeout,
                 workers=filt.head_workers,
             )
-        page_host = _host_key(page_url)
+        page_host = _host_key(resp.url)
         filtered = [c for c in candidates if _match_filters(c, filt, page_host)]
         return page_scan_result(page_url=page_url, title=title, candidates=filtered)
     except Exception as exc:  # noqa: BLE001
