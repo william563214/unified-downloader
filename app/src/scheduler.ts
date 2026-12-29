@@ -92,12 +92,20 @@ type JobState = Pick<JobRow, "status" | "queueName">;
 const isUnfinished = ({ status }: JobState) =>
   status === "queued" || status === "running" || status === "paused";
 
-/** true while stopping the app or the computer would interrupt work */
-export function blocksPower(jobs: JobState[], queueName: string): boolean {
+/**
+ * true while stopping the app or the computer would interrupt work: a running
+ * job, or one waiting in this queue unless the queue starts nothing right now
+ */
+export function blocksPower(
+  jobs: JobState[],
+  queueName: string,
+  queues: QueueRuntime[],
+): boolean {
+  const waits = queues.find((q) => q.name === queueName)?.active !== false;
   return jobs.some(
     (j) =>
       j.status === "running" ||
-      (isUnfinished(j) && (j.queueName || "default") === queueName),
+      (waits && isUnfinished(j) && (j.queueName || "default") === queueName),
   );
 }
 
@@ -117,7 +125,11 @@ export function finishedQueues(
   for (const name of unfinished) seen.add(name);
   return queues.filter(({ name, after_completion: action }) => {
     if (!seen.has(name) || unfinished.has(name)) return false;
-    if (action !== "none" && action !== "notify" && blocksPower(jobs, name)) {
+    if (
+      action !== "none" &&
+      action !== "notify" &&
+      jobs.some((j) => j.status === "running")
+    ) {
       return false;
     }
     return seen.delete(name);

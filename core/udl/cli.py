@@ -1948,10 +1948,11 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
 
 
 def _hook_from_args(args: argparse.Namespace, cfg: udl_config) -> hook_options:
-    preset = getattr(args, "post_cmd_preset", None) or cfg.post_cmd_preset or None
+    preset = getattr(args, "post_cmd_preset", None)
     command = getattr(args, "post_cmd", None)
     if command is None:
         command = cfg.post_cmd
+        preset = preset or cfg.post_cmd_preset
     timeout = getattr(args, "post_cmd_timeout", None)
     if timeout is None:
         timeout = cfg.post_cmd_timeout

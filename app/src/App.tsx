@@ -398,6 +398,8 @@ export default function App() {
   const resumedRef = useRef(false);
   const restoredRef = useRef(false);
   const jobsRef = useRef<JobRow[]>([]);
+  const queuesRef = useRef<SchedulerStatus["queues"]>([]);
+  queuesRef.current = schedulerStatus?.queues ?? [];
   const settingsRef = useRef(settings);
   const [iwaraSyncing, setIwaraSyncing] = useState(false);
   const [iwaraSyncer] = useState(() =>
@@ -1047,6 +1049,7 @@ export default function App() {
       // an answer from before the end of a write may have the old limit
       if (wantedLimitRef.current == null && writes === limitWritesRef.current) {
         setSchedulerStatus({ ...status });
+        setSchedulerAsked(true);
       }
       if (status.jobs && restoredRef.current) {
         const rows = status.jobs;
@@ -1060,10 +1063,12 @@ export default function App() {
       }
     } catch {
       /* schedule optional when sidecar missing */
-    } finally {
       setSchedulerAsked(true);
     }
   }, [settings.speedLimit]);
+  // for work that outlives a render: asks with the settings of that moment
+  const refreshSchedulerRef = useRef(refreshScheduler);
+  refreshSchedulerRef.current = refreshScheduler;
 
   useEffect(() => {
     void refreshScheduler();
@@ -1074,17 +1079,18 @@ export default function App() {
   }, [refreshScheduler]);
 
   // the default queue decides how many jobs run; settings only show its limit
-  const queueLimit = schedulerStatus?.queues.find(
-    (q) => q.name === "default",
-  )?.max_concurrent;
   useEffect(() => {
+    const queueLimit = schedulerStatus?.queues.find(
+      (q) => q.name === "default",
+    )?.max_concurrent;
     const shown = settings.maxConcurrent;
     if (queueLimit == null || queueLimit === shown) return;
+    if (wantedLimitRef.current != null) return;
     setSettings((s) => ({ ...s, maxConcurrent: queueLimit }));
     setSettingsDraft((s) =>
       s.maxConcurrent === shown ? { ...s, maxConcurrent: queueLimit } : s,
     );
-  }, [queueLimit, settings.maxConcurrent]);
+  }, [schedulerStatus, settings.maxConcurrent]);
 
   // the first check comes 30 seconds after the start, once the app has settled
   useEffect(() => {
@@ -1122,15 +1128,9 @@ export default function App() {
               powerTimerRef.current = null;
             }
             void (async () => {
-              if (blocksPower(jobsRef.current, prev.queueName)) return;
+              const queues = queuesRef.current;
+              if (blocksPower(jobsRef.current, prev.queueName, queues)) return;
               try {
-                if (prev.action === "quit") {
-                  const { getCurrentWindow } = await import(
-                    "@tauri-apps/api/window"
-                  );
-                  await getCurrentWindow().close();
-                  return;
-                }
                 await invoke("system_power_action", { action: prev.action });
               } catch (e) {
                 setError(humanizeError(String(e)));
@@ -1360,19 +1360,14 @@ export default function App() {
   }, [jobs, settings.maxConcurrent, launchJob, schedulerAsked, schedulerStatus]);
 
   useEffect(() => {
+    const queues = schedulerStatus?.queues ?? [];
     const pending = pendingPower?.queueName;
-    if (pending != null && blocksPower(jobs, pending)) {
+    if (pending != null && blocksPower(jobs, pending, queues)) {
       cancelPendingPower();
       // counts down again once that work has finished
       busyQueuesRef.current.add(pending);
     }
-    const finished = finishedQueues(
-      busyQueuesRef.current,
-      jobs,
-      schedulerStatus?.queues ?? [],
-    );
-    for (const runtime of finished) {
-      if (runtime.after_completion === "none") continue;
+    for (const runtime of finishedQueues(busyQueuesRef.current, jobs, queues)) {
       const name = runtime.name;
       beginAfterAction(runtime.after_completion, name);
       if (runtime.queue.repeat_mode === "once") {
@@ -1741,17 +1736,22 @@ export default function App() {
     });
   }
 
-  /** gives the default queue its limit; quick changes are written in order */
-  async function setQueueLimit(value: number) {
-    setSchedulerStatus(
-      (s) =>
-        s && {
-          ...s,
-          queues: s.queues.map((q) =>
-            q.name === "default" ? { ...q, max_concurrent: value } : q,
-          ),
-        },
-    );
+  /**
+   * Gives the default queue its limit; quick changes are written in order.
+   * `atOnce` lets jobs start with it before the write has ended.
+   */
+  async function setQueueLimit(value: number, atOnce: boolean) {
+    if (atOnce) {
+      setSchedulerStatus(
+        (s) =>
+          s && {
+            ...s,
+            queues: s.queues.map((q) =>
+              q.name === "default" ? { ...q, max_concurrent: value } : q,
+            ),
+          },
+      );
+    }
     const writing = wantedLimitRef.current != null;
     wantedLimitRef.current = value;
     if (writing) return;
@@ -1766,7 +1766,7 @@ export default function App() {
     }
     wantedLimitRef.current = null;
     limitWritesRef.current += 1;
-    await refreshScheduler();
+    await refreshSchedulerRef.current();
   }
 
   async function writeSettingsDraft() {
@@ -1775,7 +1775,9 @@ export default function App() {
     });
     setSettings(saved);
     if (settingsDraft.maxConcurrent !== settings.maxConcurrent) {
-      void setQueueLimit(saved.maxConcurrent);
+      // the status still holds the old speed limit, which a new job would keep
+      const sameSpeed = saved.speedLimit === settings.speedLimit;
+      void setQueueLimit(saved.maxConcurrent, sameSpeed);
     }
     return saved;
   }
@@ -1784,7 +1786,7 @@ export default function App() {
     const value = Math.min(8, Math.max(1, n || 1));
     setSettings((s) => ({ ...s, maxConcurrent: value }));
     setSettingsDraft((s) => ({ ...s, maxConcurrent: value }));
-    void setQueueLimit(value);
+    void setQueueLimit(value, true);
     try {
       const saved = await invoke<AppSettings>("save_settings", {
         settings: { ...settings, maxConcurrent: value },

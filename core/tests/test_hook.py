@@ -38,12 +38,17 @@ def test_windows_program_path_keeps_backslashes(tmp_path, monkeypatch, quote):
 
 @pytest.mark.parametrize("left", [{"post_cmd": "scan {path}"}, {"post_cmd_preset": "clamav"}])
 def test_turned_off_command_does_not_run_while_its_text_is_kept(left):
-    def enabled(on, **flags):
+    def command(on, **flags):
         config = udl_config(post_cmd_enabled=on, **left)
-        return _hook_from_args(argparse.Namespace(**flags), config).enabled
+        options = _hook_from_args(argparse.Namespace(**flags), config)
+        return options.resolved_command() if options.enabled else None
 
-    assert not enabled(False)
-    assert enabled(True)
-    # a flag on the command line still asks for it
-    assert enabled(False, post_cmd="other {path}")
-    assert enabled(False, post_cmd_preset="defender")
+    kept = hook_options(True, command=left.get("post_cmd", ""), preset=left.get("post_cmd_preset"))
+    assert command(False) is None
+    assert command(True) == kept.resolved_command()
+    # a flag on the command line still asks for it, and wins over what was kept
+    for on in (False, True):
+        assert command(on, post_cmd="other {path}") == "other {path}"
+        preset = hook_options(True, preset="defender").resolved_command()
+        assert command(on, post_cmd_preset="defender") == preset
+        assert command(on, post_cmd="other {path}", post_cmd_preset="defender") == preset

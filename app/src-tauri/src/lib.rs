@@ -3036,7 +3036,7 @@ async fn schedule_quota(
 }
 
 #[tauri::command]
-fn system_power_action(action: String) -> Result<serde_json::Value, String> {
+fn system_power_action(app: AppHandle, action: String) -> Result<serde_json::Value, String> {
     // macOS + Windows primary; Linux best-effort for local/dev
     let action = action.trim().to_lowercase();
     let os = std::env::consts::OS;
@@ -3046,11 +3046,11 @@ fn system_power_action(action: String) -> Result<serde_json::Value, String> {
             "action": "notify",
             "message": "排程佇列已完成"
         })),
-        "quit" => Ok(serde_json::json!({
-            "ok": true,
-            "action": "quit",
-            "needs_frontend": true
-        })),
+        // closing the window would only hide it while minimize-to-tray is on
+        "quit" => {
+            app.exit(0);
+            Ok(serde_json::json!({ "ok": true, "action": "quit" }))
+        }
         "sleep" => {
             let status = match os {
                 "macos" => std::process::Command::new("pmset")
@@ -4105,6 +4105,11 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+            }
+            // left alone it keeps the app running without a main window, and a
+            // new start only hands over to this process
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                let _ = close_geetest_window(window.app_handle().clone());
             }
         })
         .invoke_handler(main_window_only(tauri::generate_handler![

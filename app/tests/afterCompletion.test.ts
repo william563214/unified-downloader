@@ -45,10 +45,15 @@ test("stopping the computer waits for running jobs of other queues", () => {
   assert.deepEqual(names(seen, [job("running"), job("done", "night")], ...queues), ["night"]);
 });
 
-test("running jobs anywhere and waiting jobs of the queue block the countdown", () => {
-  assert.equal(blocksPower([job("done"), job("cancelled")], "default"), false);
-  assert.equal(blocksPower([job("running", "night")], "default"), true);
-  assert.equal(blocksPower([job("queued", "night")], "default"), false);
-  assert.equal(blocksPower([job("queued")], "default"), true);
-  assert.equal(blocksPower([job("paused")], "default"), true);
+test("running jobs and waiting jobs that can start block the countdown", () => {
+  const blocks = (jobs: any[], active = true) =>
+    blocksPower(jobs, "default", [{ ...queue("default", "shutdown"), active }]);
+  assert.equal(blocks([job("done"), job("cancelled")]), false);
+  assert.equal(blocks([job("queued", "night")]), false);
+  assert.equal(blocks([job("queued")]), true);
+  assert.equal(blocks([job("paused")]), true);
+  assert.equal(blocks([job("running", "night")], false), true);
+  // a finished run-once queue or a closed window: that job is not going to start
+  assert.equal(blocks([job("queued")], false), false);
+  assert.equal(blocks([job("paused")], false), false);
 });

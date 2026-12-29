@@ -455,9 +455,25 @@ def update_file_path(
 
 
 def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
-    cur = conn.execute("delete from history_files where id = ?", (file_row_id,))
+    row = conn.execute(
+        "select job_id from history_files where id = ?", (file_row_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    conn.execute("delete from history_files where id = ?", (file_row_id,))
+    # a job still marked done would make a new download of this file a duplicate
+    conn.execute(
+        "update history_jobs set status = 'error', updated_at = datetime('now')"
+        " where id = ? and status in ('done', 'skipped')",
+        (row["job_id"],),
+    )
+    conn.execute(
+        "delete from history_jobs where id = ?"
+        " and id not in (select job_id from history_files)",
+        (row["job_id"],),
+    )
     conn.commit()
-    return cur.rowcount > 0
+    return True
 
 
 def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:

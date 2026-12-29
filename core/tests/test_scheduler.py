@@ -70,7 +70,6 @@ def test_status_lists_unfinished_jobs_before_newer_finished_ones(capsys):
     for _ in range(2):
         assert main(["queue", "schedule", "status", "--jobs", "--json"]) == 0
         rows = json.loads(capsys.readouterr().out)["jobs"]
-        assert len(rows) == 1000
         fresh = [r["id"] for r in rows if r["status"] == "queued"]
         seen.update(fresh)
         conn.executemany(
@@ -80,11 +79,30 @@ def test_status_lists_unfinished_jobs_before_newer_finished_ones(capsys):
         conn.commit()
     assert seen == set(ids)
 
+    # the newest finished rows are still there, to show changes made elsewhere
+    assert main(["queue", "schedule", "status", "--jobs", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["jobs"]
+
     # `queue list` keeps showing the latest change first
     update_queue_status(conn, "j7", "queued")
     conn.execute("update queue_jobs set updated_at = '2000-01-01' where id = 'j7'")
     assert list_queue(conn, limit=1)[0].status == "done"
     conn.close()
+
+
+def test_status_shows_a_job_cancelled_elsewhere_behind_many_waiting_ones(capsys):
+    conn = connect()
+    rows = [{"id": f"j{n}", "url": "http://x/", "output_dir": "/o"} for n in range(1200)]
+    add_queue_jobs(conn, rows)
+    conn.execute("update queue_jobs set updated_at = '2000-01-01'")
+    update_queue_status(conn, "j7", "cancelled")
+    conn.close()
+
+    assert main(["queue", "schedule", "status", "--jobs", "--json"]) == 0
+
+    jobs = json.loads(capsys.readouterr().out)["jobs"]
+    assert next(j["status"] for j in jobs if j["id"] == "j7") == "cancelled"
+    assert len({j["id"] for j in jobs}) == len(jobs) > 1000
 
 
 def test_setting_only_the_limit_keeps_the_rest_of_the_queue(capsys):

@@ -10,6 +10,7 @@ import pytest
 
 from udl.cli import main
 from udl.store.db import connect
+from udl.store.duplicates import find_duplicate
 
 
 def send(monkeypatch, data: bytes) -> None:
@@ -44,3 +45,36 @@ def test_bad_issues_on_stdin_are_refused(monkeypatch, capsys, data):
     send(monkeypatch, data)
     assert main(["repair", "fix", "requeue", "--json", "--issues", "-"]) == 1
     assert "--issues" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("files", [["a"], ["a", "b"]])
+def test_a_file_removed_from_the_records_can_be_downloaded_again(monkeypatch, files):
+    conn = connect()
+    url = "https://x.test/a"
+    conn.execute(
+        "insert into history_jobs (id, site, item_id, canonical_url, source_url, status)"
+        " values ('j', 'iwara', 'a', ?, ?, 'done')",
+        (url, url),
+    )
+    for file in files:
+        conn.execute(
+            "insert into history_files (job_id, file_id, site, item_id, canonical_url, status)"
+            " values ('j', ?, 'iwara', ?, ?, 'done')",
+            (file, file, f"https://x.test/{file}"),
+        )
+    conn.commit()
+    row = conn.execute("select id from history_files where file_id = 'a'").fetchone()["id"]
+    assert find_duplicate(conn, site="iwara", item_id="a", canonical_url=url)
+    issue = {"kind": "missing_file", "job_id": "j", "file_row_id": row}
+    send(monkeypatch, json.dumps([issue]).encode() + b"\n")
+
+    assert main(["repair", "fix", "remove-stale", "--json", "--issues", "-"]) == 0
+
+    assert find_duplicate(conn, site="iwara", item_id="a", canonical_url=url) is None
+    # files that are still there stay known; an empty job disappears
+    left = [r["file_id"] for r in conn.execute("select file_id from history_files")]
+    jobs = [r["status"] for r in conn.execute("select status from history_jobs")]
+    assert (left, jobs) == ((["b"], ["error"]) if "b" in files else ([], []))
+    if "b" in files:
+        assert find_duplicate(conn, site="iwara", item_id="b")
+    conn.close()
