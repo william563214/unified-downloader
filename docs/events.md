@@ -32,7 +32,8 @@ Bilibili 清單翻頁／巢狀展開進度（在最終 `probe` 之前可能多�
 ### `warning`（`udl get URL --json`）
 
 下載照常進行，但有內容沒拿到（例如清單裡的多分 P 影片只下載第 1 P、彈幕未嵌入）。
-`message` 會累計這個任務先前的提示，顯示最後一筆即可；同樣的文字也存進該檔案的 `metadata.extra.notice`。
+`message` 涵蓋這個任務到目前為止的提示（超過 3 則時只列前 3 則與總數），顯示最後一筆即可；各檔案的完整文字存在 `metadata.extra.notice`。
+續傳或重試時，先前留下的提示會再發一次，此時沒有 `file`。
 
 ```json
 {"ev":"warning","job":"<job-id>","file":"<job-id>:0","message":"「標題」只下載第 1 P，還有 29 個分 P 沒下載"}

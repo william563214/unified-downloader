@@ -18,11 +18,42 @@ export type Selection = {
   expandAll: boolean;
 };
 
+/** null: no range; undefined: not readable, so nothing may be downloaded */
+function parseRange(text: string): number[] | null | undefined {
+  const value = text.trim();
+  if (!value || value.toLowerCase() === "all") return null;
+  const match = value.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+  return match ? [Number(match[1]), Number(match[2] ?? match[1])] : undefined;
+}
+
+export function rangeError(text: string): string | null {
+  return parseRange(text) === undefined
+    ? "P 範圍格式不正確，請填單一數字或起訖，例如 3 或 1-5"
+    : null;
+}
+
+const folder_kinds = new Set([
+  "followed_bangumi",
+  "favorite_folders",
+  "subscribed_collections",
+]);
+
+/** the entries are lists themselves, which cannot be downloaded as they are */
+export function expandFirst(probe: {
+  kind: string | null;
+  pagination?: { expanded?: boolean } | null;
+}): string | null {
+  return probe.kind && folder_kinds.has(probe.kind) && !probe.pagination?.expanded
+    ? "這個清單的項目不是影片，請先到 Bilibili 頁按「展開全部頁」再加入佇列"
+    : null;
+}
+
 export function filterParts(parts: BiliPart[], filters: PartFilters): BiliPart[] {
   const title = filters.title.trim().toLowerCase();
   const min = filters.durationMin ? Number(filters.durationMin) : NaN;
   const max = filters.durationMax ? Number(filters.durationMax) : NaN;
-  const range = filters.range.trim().match(/^(\d+)\s*-\s*(\d+)$/)?.slice(1).map(Number);
+  const range = parseRange(filters.range);
+  if (range === undefined) return [];
   return parts.filter(
     (p) =>
       (!title || (p.title || "").toLowerCase().includes(title)) &&
@@ -42,7 +73,10 @@ export function selectParts(
   const picked = filterParts(parts, filters).filter((p) => ticked.has(p.page));
   if (!picked.length) return null;
   const expandAll = Boolean(probe.pagination?.expanded);
-  const everything = picked.length === parts.length && !probe.pagination?.filtered;
+  // the rest of a longer list can move into this page before the job runs
+  const whole = expandAll || (probe.pagination?.total_pages ?? 1) <= 1;
+  const everything =
+    whole && picked.length === parts.length && !probe.pagination?.filtered;
   const byId = picked.every((p) => p.item);
   return {
     part: "all",
@@ -62,4 +96,15 @@ export function choiceFor(
   fallback: string,
 ): string | null {
   return (probed?.requested === url && picked) || fallback || null;
+}
+
+/** an episode link that was not probed: the core picks the episode it names */
+export function partFor(
+  url: string,
+  probed: { requested?: string } | null,
+  picked: string,
+  fallback: string,
+): string | null {
+  const episode = /\/(bangumi|cheese)\/play\/ep\d+/i.test(url);
+  return choiceFor(url, probed, picked, episode ? "" : fallback);
 }

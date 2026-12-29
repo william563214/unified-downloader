@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { choiceFor, selectParts } from "../src/biliSelection.ts";
+import {
+  choiceFor,
+  expandFirst,
+  partFor,
+  rangeError,
+  selectParts,
+} from "../src/biliSelection.ts";
 import { skippedVideos } from "../src/jobTypes.ts";
 import { jobToQueueRow, queueRowToJob } from "../src/queueSync.ts";
 
@@ -80,4 +86,43 @@ test("notices of the job and of its files are shown", () => {
   assert.equal(skippedVideos({ extra: { notice: "甲" } }), "甲");
   const files = [{ metadata: { extra: { notice: "乙" } } }, { metadata: {} }, {}];
   assert.equal(skippedVideos({ extra: { notice: "甲" }, files }), "甲；乙");
+});
+
+test("one number is a range, unreadable text downloads nothing", () => {
+  const pages = (range: string) => selectParts(probe(6), all(6), { ...none, range });
+  assert.equal(pages(" 3 ")?.checkedPages, "3");
+  assert.equal(pages("all")?.checkedPages, null);
+  for (const text of ["1,3", "1~5", "3-", "x"]) {
+    assert.equal(pages(text), null);
+    assert.ok(rangeError(text));
+  }
+  for (const text of ["", "3", "1-5", "5 - 1"]) assert.equal(rangeError(text), null);
+});
+
+test("a full page of a longer list is sent by id", () => {
+  const page = (total_pages: number) =>
+    selectParts(probe(2, { pagination: { current_page: 1, total_pages } }, bv), all(2), none);
+  assert.equal(page(3)?.checkedItems, "BV1,BV2");
+  assert.equal(page(1)?.checkedItems, null);
+});
+
+test("an episode link that was not probed names its own episode", () => {
+  const link = (kind: string) => `https://www.bilibili.com/${kind}`;
+  const probed = { requested: link("bangumi/play/ep71") };
+  assert.equal(partFor(link("bangumi/play/ep71"), probed, "3", "all"), "3");
+  assert.equal(partFor(link("bangumi/play/ep74"), probed, "3", "all"), null);
+  assert.equal(partFor(link("cheese/play/ep5?x=1"), null, "", "all"), null);
+  assert.equal(partFor(link("bangumi/play/ss5"), probed, "3", "all"), "all");
+});
+
+test("a list of lists has to be expanded first", () => {
+  assert.ok(expandFirst({ kind: "followed_bangumi" }));
+  assert.equal(expandFirst({ kind: "followed_bangumi", pagination: { expanded: true } }), null);
+  assert.equal(expandFirst({ kind: "space" }), null);
+});
+
+test("many notices are shortened", () => {
+  const files = Array.from({ length: 500 }, () => ({ metadata: { extra: { notice: "甲乙丙" } } }));
+  const text = skippedVideos({ files }) ?? "";
+  assert.ok(text.includes("共 500 則") && text.length < 40);
 });

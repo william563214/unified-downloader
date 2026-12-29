@@ -12,14 +12,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from udl.cli import _bilibili_from_args, _build_parser
+from udl.cli import _bilibili_from_args, _build_parser, main
 from udl.config import udl_config
 from udl.events import emitter
 from udl.extractors.bilibili import extractor as bili
 from udl.extractors.bilibili import login
+from udl.extractors.bilibili.client import bilibili_api_error, bilibili_client
 from udl.session import finalize_download, prepare_download
 from udl.store.db import connect
 from udl.store.history import list_history
+from udl.store.queue import update_queue_status
 
 space_url = "https://space.bilibili.com/1/video"
 
@@ -36,6 +38,8 @@ class fake_api:
         self.history_list = []
         self.watchlater_list = []
         self.folders = {}
+        self.single = False
+        self.title = None
 
     def bootstrap(self):
         pass
@@ -48,7 +52,7 @@ class fake_api:
 
     def space_videos(self, mid, pn=1, keyword=""):
         rows = [
-            {"bvid": v, "title": f"t{v}", "length": f"{i}:00"}
+            {"bvid": v, "title": self.title or f"t{v}", "length": f"{i}:00"}
             for i, (v, _) in enumerate(self.videos, start=1)
         ]
         return {
@@ -90,12 +94,24 @@ class fake_api:
 
     def playurl_video(self, *, bvid, cid, qn=127):
         self.asked.append((bvid, cid))
+        if self.single:
+            return {"quality": 64, "durl": [{"url": f"{self.base}/{bvid}/v"}]}
         return {
             "dash": {
                 "video": [{"id": 80, "codecid": 7, "baseUrl": f"{self.base}/{bvid}/v"}],
                 "audio": [{"id": 30280, "baseUrl": f"{self.base}/{bvid}/a"}],
             }
         }
+
+    def audio_menu_info(self, sid):
+        return {"title": "menu"}
+
+    def audio_menu_songs(self, sid):
+        ids = [int.from_bytes(v.encode()[-3:], "big") for v, _ in self.videos]
+        return {"data": [{"id": n, "title": self.title} for n in ids]}
+
+    def audio_playurl(self, sid):
+        return {"cdns": [f"{self.base}/BV{sid.to_bytes(3, 'big').decode()}/v"]}
 
     def player_v2(self, **_):
         tracks = [
@@ -144,11 +160,14 @@ def no_ffmpeg(monkeypatch):
 @pytest.fixture
 def cdn():
     """serves /BVx/v as a long run of `BVx|`; `stall` stops a stream half way."""
-    state = SimpleNamespace(stall=None, stalled=threading.Event(), size=2_000_000)
+    state = SimpleNamespace(stall=None, missing=None, stalled=threading.Event(), size=2_000_000)
 
     class handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             name = self.path.split("/")[1]
+            if name == state.missing:
+                self.send_error(404)
+                return
             body = (f"{name}|".encode() * state.size)[: state.size]
             start = int((self.headers.get("Range") or "bytes=0-")[6:].split("-")[0])
             self.send_response(206)
@@ -332,20 +351,160 @@ def test_container_and_chapters_choice_are_kept():
 # --- identity in the history ---
 
 
-def run(conn, api, out, job_id, *argv, url=space_url):
+def run(conn, api, out, job_id, *argv, url=space_url, cancel=None):
+    """one `udl get`; returns the result and the indexes that were not fetched."""
     ext = extractor(api, *argv, url=url)
     result = ext.resolve(url)
-    skip, overrides, _, _ = prepare_download(
+    skip, overrides, _, fetched = prepare_download(
         conn, job_id=job_id, url=url, output_dir=out, result=result, config=udl_config()
     )
-    ok, failed = ext.download(
-        result, out, job_id=job_id, skip_indexes=skip, file_dest_overrides=overrides
-    )
+    ok = failed = 0
+    try:
+        ok, failed = ext.download(
+            result, out, job_id=job_id, cancel=cancel,
+            skip_indexes=skip | fetched, file_dest_overrides=overrides,
+        )  # fmt: skip
+    except InterruptedError:
+        pass
+    stopped = bool(cancel and cancel.is_set())
     finalize_download(
-        conn, job_id=job_id, result=result, output_dir=out,
-        ok=ok, failed=failed, skip_indexes=skip, file_dest_overrides=overrides,
+        conn, job_id=job_id, result=result, output_dir=out, ok=ok, failed=failed,
+        skip_indexes=skip, file_dest_overrides=overrides, cancelled=stopped,
     )  # fmt: skip
-    return result, skip
+    if stopped:
+        update_queue_status(conn, job_id, "queued")
+    return result, skip | fetched
+
+
+def pause_in(cdn, folder, path):
+    """a cancel event that is set once part of `path` is on disk."""
+    cancel = threading.Event()
+    cdn.stall = path
+
+    def pause():
+        cdn.stalled.wait(10)
+        while not any(p.stat().st_size for p in folder.rglob("*.part")):
+            time.sleep(0.01)
+        cancel.set()
+        cdn.stall = None
+        cdn.release.set()
+
+    threading.Thread(target=pause, daemon=True).start()
+    return cancel
+
+
+def media(folder):
+    return sorted(p.name for p in folder.rglob("*.m*") if ".part" not in p.name)
+
+
+def use_old_ids(conn):
+    """what the version before stable ids stored: the place in the list."""
+    for row in conn.execute("select id, metadata_json from history_files").fetchall():
+        extra = json.loads(row["metadata_json"])["extra"]
+        conn.execute(
+            "update history_files set item_id = ? where id = ?",
+            (f"{extra['bvid']}/p{extra['page']}", row["id"]),
+        )
+    conn.commit()
+
+
+@pytest.mark.parametrize("old_ids", [False, True])
+@pytest.mark.parametrize("upload", [False, True])
+@pytest.mark.parametrize("stop", ["pause", "failure"])
+def test_continued_list_fetches_only_what_is_missing(
+    tmp_path, cdn, no_ffmpeg, capsys, old_ids, upload, stop
+):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api([("BV1", 30), ("BV2", 1), ("BV3", 1), ("BV4", 1)], cdn.url)
+    if stop == "pause":
+        run(conn, api, out, "j", cancel=pause_in(cdn, out, "/BV3/v"))
+    else:
+        cdn.missing = "BV3"
+        run(conn, api, out, "j")
+        cdn.missing = None
+    if old_ids:
+        use_old_ids(conn)
+    if upload:
+        api.videos.insert(0, ("BVnew", 1))
+    done = {"BV1", "BV2"} | ({"BV4"} if stop == "failure" else set())
+    assert "還有 29 個分 P" in capsys.readouterr().err
+    api.asked.clear()
+
+    result, kept = run(conn, api, out, "j")
+    assert {result.files[i].meta["bvid"] for i in kept} == done
+    assert {v for v, _ in api.asked} == {v for v, _ in api.videos} - done
+    names = [n.split("_t")[1] for n in media(out)]
+    assert sorted(names) == sorted(f"{v}.mp4" for v, _ in api.videos)
+    assert not list(out.rglob(".udl-bili-*"))
+    # the notice of the finished item is repeated and stays in the history
+    assert "還有 29 個分 P" in capsys.readouterr().err
+    (job,) = list_history(conn)
+    notices = {f["item_id"]: f["metadata"]["extra"].get("notice") for f in job.files}
+    assert "還有 29 個分 P" in notices.pop("BV1/p1") and not any(notices.values())
+    assert len(job.files) == len(api.videos)
+
+
+def test_row_of_an_item_that_left_the_list_is_kept(tmp_path, cdn, no_ffmpeg):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api(bv(1, 2, 3), cdn.url)
+    run(conn, api, out, "j", cancel=pause_in(cdn, out, "/BV3/v"))
+    api.videos.pop(0)
+    _, kept = run(conn, api, out, "j")
+    assert kept == {0}
+    (job,) = list_history(conn)
+    assert {f["item_id"] for f in job.files} == {"BV1/p1", "BV2/p1", "BV3/p1"}
+
+
+def test_finished_job_repeats_its_notices(tmp_path, cdn, no_ffmpeg, monkeypatch, capsys):
+    api = fake_api([("BV1", 3), ("BV2", 1)], cdn.url)
+    monkeypatch.setattr(bili.bilibili_extractor, "_cli", lambda self: api)
+    argv = ["get", space_url, "-o", str(tmp_path / "out"), "--json", "--job-id", "j"]
+    for _ in range(2):
+        assert main(argv) == 0
+        events = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+        (warning,) = [e for e in events if e["ev"] == "warning"]
+        assert "還有 2 個分 P" in warning["message"]
+    assert events[-1]["already_downloaded"]
+
+
+def test_many_notices_are_summed_up():
+    ext = extractor(fake_api([]))
+    lines = []
+    emit = emitter(SimpleNamespace(write=lines.append, flush=lambda: None))
+    result = extractor(fake_api(bv(*range(9)))).resolve(space_url)
+    for f in result.files:
+        ext._warn(f, "x" * 50, emit=emit, job_id="j", file_id="j:0")
+    assert "共 9 則" in lines[-1] and len(lines[-1]) < 400
+
+
+def test_season_ids_do_not_depend_on_the_place(tmp_path, cdn, no_ffmpeg):
+    conn = connect(tmp_path / "q.sqlite3")
+    api = fake_api([], cdn.url)
+    api.playurl_bangumi = api.playurl_video
+    url = "https://www.bilibili.com/bangumi/play/ss5"
+    run(conn, api, tmp_path / "out", "j1", "--part", "all", url=url)
+    use_old_ids(conn)  # the episode link still tells what they are
+    first = api.bangumi_season()["episodes"]
+    new = {"id": 90, "bvid": "BVe9", "cid": 900}
+    api.bangumi_season = lambda **_: {"title": "S", "season_id": 5, "episodes": [new, *first]}
+    result, kept = run(conn, api, tmp_path / "out", "j2", "--part", "all", url=url)
+    assert kept == {1, 2}
+    assert [f.metadata.item_id for f in result.files] == [
+        "bangumi/ep90", "bangumi/ep71", "bangumi/ep72",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", ["favlist", "bangumi/list", "lists?type=collect"])
+def test_a_list_of_lists_must_be_expanded(kind):
+    api = fake_api([])
+    api.subscribed_collections = lambda pn=1: {"list": [{"id": 1, "mid": 2, "title": "c"}]}
+    host = "www" if kind.startswith("bangumi") else "space"
+    url = f"https://{host}.bilibili.com/{'' if host == 'www' else '1/'}{kind}"
+    api.folders = {1: ["BVa"]}
+    with pytest.raises(RuntimeError, match="--expand-all"):
+        extractor(api, url=url).resolve(url)
 
 
 def test_list_position_is_not_a_part_number(tmp_path, cdn, no_ffmpeg):
@@ -387,32 +546,35 @@ def test_ids_of_entries_that_name_their_part():
 # --- downloads ---
 
 
-def test_resume_after_the_list_shifted_does_not_mix_videos(tmp_path, cdn, no_ffmpeg):
+@pytest.mark.parametrize("stream", ["dash", "durl", "audio"])
+def test_resume_after_the_list_shifted_does_not_mix_videos(
+    tmp_path, cdn, no_ffmpeg, stream
+):
     api = fake_api(["BVaaa", "BVbbb"], cdn.url)
-    ext = extractor(api, "--expand-all", "--no-chapters")
-    cdn.stall = "/BVbbb/v"
-    cancel = threading.Event()
-
-    def pause():
-        cdn.stalled.wait(10)
-        while not any(p.stat().st_size for p in tmp_path.rglob("*.part")):
-            time.sleep(0.01)
-        cancel.set()
-        cdn.release.set()
-
-    threading.Thread(target=pause, daemon=True).start()
+    argv = ["--expand-all", "--no-chapters"]
+    url = space_url
+    if stream != "dash":
+        # only a single file on offer, and every upload has the same title
+        api.single = True
+        api.title = "replay"
+    if stream == "audio":
+        argv, url = [], "https://www.bilibili.com/audio/am1"
+    cancel = pause_in(cdn, tmp_path, "/BVbbb/v")
+    ext = extractor(api, *argv, url=url)
     with pytest.raises(InterruptedError):
-        ext.download(ext.resolve(space_url), tmp_path, cancel=cancel, job_id="j")
+        ext.download(ext.resolve(url), tmp_path, cancel=cancel, job_id="j")
     (part,) = tmp_path.rglob("*.part")
     assert 0 < part.stat().st_size < cdn.size
 
-    cdn.stall = None
     api.videos.insert(0, ("BVnew", 1))
-    ext = extractor(api, "--expand-all", "--no-chapters")
-    assert ext.download(ext.resolve(space_url), tmp_path, job_id="j") == (3, 0)
-    for path in tmp_path.rglob("P*.mp4"):
-        name = path.stem.split("_t")[1]
-        assert set(path.read_text().split("|")[:-1]) == {name}, path
+    ext = extractor(api, *argv, url=url)
+    assert ext.download(ext.resolve(url), tmp_path, job_id="j") == (3, 0)
+    files = sorted(tmp_path.rglob("P0*.m*"))
+    first = [set(p.read_text().split("|")[:-1]) for p in files]
+    assert all(len(videos) == 1 for videos in first), files
+    if stream == "dash":
+        assert [{p.stem.split("_t")[1]} for p in files] == first
+    assert not list(tmp_path.rglob(".udl-bili-*"))
 
 
 def test_multi_part_video_in_a_list_is_announced(tmp_path, cdn, no_ffmpeg, capsys):
@@ -481,6 +643,54 @@ def test_failed_embedding_keeps_the_video_and_says_so(
     assert ext.download(ext.resolve(space_url), tmp_path, job_id="j") == (1, 0)
     assert (tmp_path / "P01_tBVs.mp4").stat().st_size == cdn.size
     assert "no subtitle support" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [["--embed-danmaku"], ["--danmaku", "xml"]])
+def test_refused_danmaku_is_reported_once(tmp_path, cdn, no_ffmpeg, monkeypatch, capsys, argv):
+    client = object.__new__(bilibili_client)
+
+    def refuse(*_, **__):
+        raise bilibili_api_error("HTTP 412", code=412)
+
+    client.danmaku_seg = client.danmaku_xml = refuse
+    api = fake_api(["BVs"], cdn.url)
+    api.fetch_danmaku_entries = client.fetch_danmaku_entries
+    ext = extractor(api, *argv)
+    assert ext.download(ext.resolve(space_url), tmp_path, job_id="j") == (1, 0)
+    assert capsys.readouterr().err.count("HTTP 412") == 1
+    assert media(tmp_path) == ["P01_tBVs.mp4"] and not list(tmp_path.glob("*danmaku*"))
+
+    client.danmaku_seg = lambda *_, **__: b""  # answered: there is none
+    assert client.fetch_danmaku_entries(1) == []
+
+
+def test_subtitles_that_cannot_be_embedded_are_reported(tmp_path, cdn, no_ffmpeg, capsys):
+    ext = extractor(fake_api(["BVs"], cdn.url), "--embed-subtitle", "--subtitle", "srt")
+    ext.download(ext.resolve(space_url), tmp_path, job_id="j")
+    assert "只能嵌入 ASS" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_single_stream_is_put_into_the_chosen_container(tmp_path, monkeypatch):
+    source = tmp_path / "v.mp4"
+    subprocess.run(
+        ["ffmpeg", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", "-f", "lavfi",
+         "-i", "sine", "-t", "1", "-c:v", "mpeg4", "-c:a", "aac", str(source)],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    monkeypatch.setattr(
+        bili.bilibili_extractor, "_download_with_fallbacks",
+        lambda self, urls, dest, **_: shutil.copy(source, dest),
+    )  # fmt: skip
+    api = fake_api(["BVs"])
+    api.single = True
+    ext = extractor(api, "--container", "mkv")
+    assert ext.download(ext.resolve(space_url), tmp_path / "out", job_id="j") == (1, 0)
+    info = subprocess.run(
+        ["ffmpeg", "-i", str(tmp_path / "out" / "P01_tBVs.mkv")],
+        capture_output=True, encoding="utf-8", errors="replace",
+    ).stderr  # fmt: skip
+    assert "matroska" in info and "Video:" in info and "Audio:" in info
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")

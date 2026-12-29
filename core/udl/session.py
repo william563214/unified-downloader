@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -134,6 +135,8 @@ def prepare_download(
     existing = load_queue_job(conn, job_id)
     if requested_stop(conn, job_id):
         raise InterruptedError("stopped before start")
+    if result.site == "bilibili":
+        _follow_moved_items(conn, job_id, result)
     save_queue_job(
         conn,
         queue_job(
@@ -415,6 +418,79 @@ def finalize_download(
         title=result.title,
         site=result.site,
     )
+
+
+def _follow_moved_items(
+    conn: sqlite3.Connection, job_id: str, result: extract_result
+) -> None:
+    """point the rows of an earlier run of this job at the items' current places.
+
+    A list grows while its job is paused, and older versions put the place in the
+    list into the item id. The video itself is the same, so its row gets the new
+    index and id, and the notice stored with it is kept.
+    """
+
+    def identity(extra: dict[str, Any]) -> tuple[Any, ...] | None:
+        key = tuple(extra.get(k) for k in ("bvid", "cid", "ep_id", "audio_id"))
+        return key if any(key) else None
+
+    prefix = f"{job_id}:"
+    rows = []  # (row, index, ":nfo" and the like, extra)
+    for row in conn.execute(
+        "select id, file_id, item_id, metadata_json from history_files where job_id = ?",
+        (job_id,),
+    ).fetchall():
+        index, _, role = str(row["file_id"] or "").removeprefix(prefix).partition(":")
+        if index.isdecimal():
+            extra = json.loads(row["metadata_json"] or "{}").get("extra") or {}
+            rows.append((row, int(index), role, extra))
+    metas = {i: f.metadata for i, f in enumerate(result.files) if f.metadata}
+    free = dict(metas)
+    moved: dict[int, int] = {}
+    media = [r for r in rows if not r[2]]
+    # one video can be in the list twice: whoever did not move goes first
+    for row, index, _, extra in media:
+        meta = free.get(index)
+        if meta and (
+            meta.item_id == row["item_id"] or identity(meta.extra) == identity(extra)
+        ):
+            moved[index] = index
+            del free[index]
+    for _, index, _, extra in media:
+        key = identity(extra)
+        if index in moved or key is None:
+            continue
+        for new, meta in free.items():
+            if identity(meta.extra) == key:
+                moved[index] = new
+                del free[new]
+                break
+
+    with conn:
+        # two steps, because (job_id, file_id) is unique at every moment
+        for row, index, _, _ in rows:
+            if moved.get(index) != index:
+                conn.execute(
+                    "update history_files set file_id = ? where id = ?",
+                    (f"{prefix}gone{row['id']}", row["id"]),
+                )
+        for row, index, role, extra in rows:
+            new = moved.get(index)
+            if new is None:
+                continue  # no longer in the list; the entry stays in the history
+            if new != index:
+                conn.execute(
+                    "update history_files set file_id = ? where id = ?",
+                    (f"{prefix}{new}" + (f":{role}" if role else ""), row["id"]),
+                )
+            if not role:
+                meta = metas[new]
+                conn.execute(
+                    "update history_files set item_id = ?, canonical_url = ? where id = ?",
+                    (meta.item_id, meta.canonical_url, row["id"]),
+                )
+                if extra.get("notice"):
+                    meta.extra["notice"] = extra["notice"]
 
 
 def build_chain_options(

@@ -581,10 +581,12 @@ class bilibili_client:
         chunks: list[list[dict[str, Any]]] = []
         total_segs = segment_count(duration)
         empty_streak = 0
+        refused = False
         for idx in range(1, total_segs + 1):
             try:
                 raw = self.danmaku_seg(cid, segment_index=idx, aid=aid)
             except bilibili_api_error:
+                refused = True
                 break
             if not raw:
                 empty_streak += 1
@@ -612,6 +614,8 @@ class bilibili_client:
         try:
             xml_text = self.danmaku_xml(cid)
         except bilibili_api_error:
+            if refused:
+                raise
             return []
         return parse_xml_danmaku(xml_text)
 

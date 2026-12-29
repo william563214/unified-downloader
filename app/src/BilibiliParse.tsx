@@ -1,7 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { type Selection, filterParts, selectParts } from "./biliSelection";
+import {
+  type Selection,
+  expandFirst,
+  filterParts,
+  rangeError,
+  selectParts,
+} from "./biliSelection";
 import type { AppSettings } from "./settings";
 
 export type BiliPart = {
@@ -186,6 +192,11 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     async (expandAll: boolean) => {
       const text = paste.trim();
       if (!text) return;
+      const badRange = rangeError(partRange);
+      if (badRange) {
+        setError(badRange);
+        return;
+      }
       setBusy(true);
       setError(null);
       setExpandProgress(expandAll ? "開始展開…" : null);
@@ -299,9 +310,16 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
       return;
     }
     const key = active.url || active.title || "item";
-    if (!enqueueOpts(active, checked[key] ?? new Set())) {
-      setError("請至少勾選一個顯示中的分 P／項目");
+    const problem = rangeError(partRange) ?? expandFirst(active);
+    if (problem) {
+      setError(problem);
+      return;
     }
+    setError(
+      enqueueOpts(active, checked[key] ?? new Set())
+        ? null
+        : "請至少勾選一個顯示中的分 P／項目",
+    );
   }
 
   function enqueueAll() {
@@ -309,8 +327,16 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
       setError("請先選擇輸出目錄");
       return;
     }
+    const badRange = rangeError(partRange);
+    setError(badRange);
+    if (badRange) return;
     for (const item of probes) {
       if (item.error || !item.url) continue;
+      const problem = expandFirst(item);
+      if (problem) {
+        setError(`「${item.title}」未加入：${problem}`);
+        continue;
+      }
       const key = item.url || item.title || "item";
       enqueueOpts(item, checked[key] ?? new Set());
     }
@@ -320,6 +346,11 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     if (!paste.trim()) return;
     if (!output) {
       setError("請先選擇輸出目錄");
+      return;
+    }
+    const badRange = rangeError(partRange);
+    if (badRange) {
+      setError(badRange);
       return;
     }
     setBusy(true);
@@ -519,9 +550,12 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
                   <input
                     value={partRange}
                     onChange={(e) => setPartRange(e.target.value)}
-                    placeholder="1-5"
+                    placeholder="3 或 1-5"
                   />
                 </label>
+                {rangeError(partRange) && (
+                  <p className="error">{rangeError(partRange)}</p>
+                )}
               </div>
 
               {active.kind === "interactive" && (

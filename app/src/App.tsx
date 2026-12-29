@@ -18,7 +18,7 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type Selection, choiceFor } from "./biliSelection";
+import { type Selection, choiceFor, expandFirst, partFor } from "./biliSelection";
 import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
@@ -1510,6 +1510,14 @@ export default function App() {
       setError("請先在設定中指定下載目錄");
       return false;
     }
+    const folders =
+      !overrides?.expandAll && probeInfo?.requested === targetUrl
+        ? expandFirst(probeInfo)
+        : null;
+    if (folders) {
+      setError(folders);
+      return false;
+    }
     const id = newJobId();
     const job: JobRow = {
       id,
@@ -1533,7 +1541,7 @@ export default function App() {
       part:
         overrides?.part ??
         (site === "bilibili"
-          ? choiceFor(targetUrl, probeInfo, selectedPart, settings.bilibiliPart)
+          ? partFor(targetUrl, probeInfo, selectedPart, settings.bilibiliPart)
           : null),
       cloudflareBypass:
         overrides?.cloudflareBypass ??

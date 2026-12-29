@@ -109,7 +109,8 @@ export function skippedVideos(metadata: unknown): string | undefined {
     const names = videos.map((v) => `${v.title}（${v.reason}）`).join("、");
     notices.unshift(`略過 ${videos.length} 部影片，重試後網站仍回報錯誤：${names}`);
   }
-  return notices.join("；") || undefined;
+  const more = notices.length > 3 ? `；…共 ${notices.length} 則提示` : "";
+  return notices.slice(0, 3).join("；") + more || undefined;
 }
 
 /** doubles as the queue DB id, so it must be unique across restarts */

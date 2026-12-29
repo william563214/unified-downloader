@@ -1803,6 +1803,9 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
 
     try:
         if already_all:
+            if announce := getattr(ext, "announce_notices", None):
+                every = set(range(len(result.files)))
+                announce(result, every, emit=emit if args.json else None, job_id=job_id)
             ok = len(result.files)
             for idx, f in enumerate(result.files):
                 dest_dir = out / f.relative_dir if f.relative_dir else out
