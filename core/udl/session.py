@@ -250,6 +250,14 @@ def prepare_download(
             job_id=job_id,
             file_id=f"{job_id}:{idx}",
         )
+        if on_duplicate == "overwrite":
+            # whichever item of this job had its file there has lost it
+            with conn:
+                conn.execute(
+                    "update history_files set path = null"
+                    " where job_id = ? and path = ? and file_id != ?",
+                    (job_id, str(dest), f"{job_id}:{idx}"),
+                )
         if action.dest is not None and action.dest != dest:
             overrides[idx] = action.dest
             dest = action.dest
@@ -303,14 +311,20 @@ def _unfinished_files(
 ) -> dict[str, sqlite3.Row]:
     """files on disk whose post-processing was interrupted (or failed)."""
     rows = conn.execute(
-        "select file_id, item_id, path, status from history_files where job_id = ?",
+        "select file_id, item_id, path, size, status from history_files where job_id = ?",
         (job_id,),
     ).fetchall()
     wanted = {"downloaded", "error"} if failed_too else {"downloaded"}
     return {
         row["file_id"]: row
         for row in rows
-        if row["status"] in wanted and row["path"] and Path(row["path"]).is_file()
+        if row["status"] in wanted
+        and row["path"]
+        # no size: the download itself failed, so the file there is not ours
+        and row["size"] is not None
+        and Path(row["path"]).is_file()
+        # damaged since then: download it again
+        and Path(row["path"]).stat().st_size == row["size"]
     }
 
 

@@ -18,7 +18,6 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type Selection, choiceFor, expandFirst, partFor } from "./biliSelection";
 import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
@@ -68,6 +67,13 @@ import {
 import { applyTheme, setSystemAccent, type ThemeMode } from "./theme";
 import BilibiliAccount from "./BilibiliAccount";
 import BilibiliParse from "./BilibiliParse";
+import {
+  type Selection,
+  choiceFor,
+  expandFirst,
+  partFor,
+  preselectedPart,
+} from "./biliSelection";
 import MegaAccount from "./MegaAccount";
 import MegaParse from "./MegaParse";
 import { GallerydlSitesPanel } from "./GallerydlSitesPanel";
@@ -692,11 +698,7 @@ export default function App() {
         label: String((q as ProbeQuality).label ?? `qn${(q as ProbeQuality).qn}`),
       }));
       setProbeInfo({ ...result, parts, qualities, requested: trimmed });
-      if (result.kind === "bangumi" || parts.length <= 1) {
-        setSelectedPart(String(result.default_part ?? parts[0]?.page ?? 1));
-      } else {
-        setSelectedPart(settings.bilibiliPart || "all");
-      }
+      setSelectedPart(preselectedPart(result, settings.bilibiliPart));
       setSelectedQuality(
         settings.bilibiliQuality ||
           (result.default_quality != null ? String(result.default_quality) : ""),
@@ -5644,6 +5646,9 @@ export default function App() {
                     onChange={(e) => setSelectedPart(e.target.value)}
                     disabled={probing || !probeInfo}
                   >
+                    {probeInfo?.default_part === null && (
+                      <option value="">請選擇集數</option>
+                    )}
                     {probeInfo && probeInfo.parts.length > 1 && (
                       <option value="all">全部（{probeInfo.parts.length}）</option>
                     )}

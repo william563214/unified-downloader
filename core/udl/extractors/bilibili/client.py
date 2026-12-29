@@ -6,6 +6,7 @@ UA / proxy via udl.network; CDN host preference via udl.extractors.bilibili.cdn.
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlencode
@@ -628,9 +629,13 @@ class bilibili_client:
                 raise
             return []
         classic = parse_xml_danmaku(xml_text)
-        if merged and not classic:
-            raise danmaku_incomplete(refused, merged)
-        return merge_entries([merged, classic]) if merged else classic
+        entries = merge_entries([merged, classic]) if merged else classic
+        # a full pool has dropped comments, maybe those of the refused segments
+        limit = re.search(r"<maxlimit>(\d+)</maxlimit>", xml_text)
+        full = limit is not None and len(classic) >= int(limit[1])
+        if refused and entries and (full or not classic):
+            raise danmaku_incomplete(refused, entries)
+        return entries
 
     def audio_info(self, sid: int) -> dict[str, Any]:
         self.bootstrap()

@@ -5,6 +5,7 @@ import {
   choiceFor,
   expandFirst,
   partFor,
+  preselectedPart,
   rangeError,
   selectParts,
 } from "../src/biliSelection.ts";
@@ -114,6 +115,22 @@ test("an episode link that was not probed names its own episode", () => {
   assert.equal(partFor(link("bangumi/play/ep74"), probed, "3", "all"), null);
   assert.equal(partFor(link("cheese/play/ep5?x=1"), null, "", "all"), null);
   assert.equal(partFor(link("bangumi/play/ss5"), probed, "3", "all"), "all");
+});
+
+test("a blocked episode link leaves the choice to the user", () => {
+  const part = (kind: string, default_part: number | null, count = 3) =>
+    preselectedPart({ kind, default_part, parts: Array(count).fill({}) }, "");
+  for (const kind of ["bangumi", "cheese"]) {
+    assert.equal(part(kind, null), "");
+    assert.equal(part(kind, null, 1), "");
+  }
+  assert.equal(part("bangumi", 2), "2");
+  assert.equal(part("video", 1), "all");
+  assert.equal(part("video", 1, 1), "1");
+  for (const url of ["https://www.bilibili.com/bangumi/play/ep72", "https://b23.tv/x"]) {
+    assert.equal(partFor(url, { requested: url }, "", "all"), null);
+    assert.equal(partFor(url, { requested: url }, "1", "all"), "1");
+  }
 });
 
 test("a list of lists has to be expanded first", () => {

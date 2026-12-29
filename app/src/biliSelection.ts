@@ -113,6 +113,17 @@ export function choiceFor(
   return (probed?.requested === url && picked) || fallback || null;
 }
 
+/** "" when the linked episode cannot be downloaded: the user has to pick one */
+export function preselectedPart(
+  probe: { kind: string | null; default_part: number | null; parts: unknown[] },
+  fallback: string,
+): string {
+  if (probe.default_part === null) return "";
+  return probe.kind === "bangumi" || probe.parts.length <= 1
+    ? String(probe.default_part)
+    : fallback || "all";
+}
+
 /** an episode link that was not probed: the core picks the episode it names */
 export function partFor(
   url: string,
@@ -120,6 +131,7 @@ export function partFor(
   picked: string,
   fallback: string,
 ): string | null {
+  if (probed?.requested === url && !picked) return null;
   const episode = /\/(bangumi|cheese)\/play\/ep\d+/i.test(url);
   return choiceFor(url, probed, picked, episode ? "" : fallback);
 }

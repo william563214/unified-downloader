@@ -105,6 +105,7 @@ list_kinds = frozenset(
 folder_kinds = frozenset({"followed_bangumi", "subscribed_collections", "favorite_folders"})
 
 shown_notices = 3
+linked_part_blocked = "指定的單集無法下載（會員、付費或預告）"
 
 expand_all_kinds = frozenset(
     {
@@ -151,7 +152,7 @@ class probe_info:
     url: str
     parts: list[dict[str, Any]]
     qualities: list[dict[str, Any]]
-    default_part: int
+    default_part: int | None  # None: the linked episode is not available
     default_quality: int | None
     message: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
@@ -998,14 +999,13 @@ class bilibili_extractor(extractor):
             qualities=qualities,
             codecs=codecs,
             audio_qualities=audio_qualities,
-            default_part=default_part,
+            default_part=None if linked_missing else default_part,
             default_quality=default_quality,
-            message=message,
+            message=linked_part_blocked if linked_missing else message,
             meta={
                 "login_note": login_note,
                 "season_id": season_id,
                 "url_pinned_part": target.ep_id is not None,
-                "linked_part_missing": linked_missing,
                 "cover": cover,
                 "cover_url": cover,
                 "thumbnail_url": cover,
@@ -1105,14 +1105,13 @@ class bilibili_extractor(extractor):
             qualities=qualities,
             codecs=codecs,
             audio_qualities=audio_qualities,
-            default_part=default_part,
+            default_part=None if linked_missing else default_part,
             default_quality=default_quality,
-            message=message,
+            message=linked_part_blocked if linked_missing else message,
             meta={
                 "login_note": login_note,
                 "season_id": data.get("season_id"),
                 "url_pinned_part": target.ep_id is not None,
-                "linked_part_missing": linked_missing,
                 "metadata": metadata.to_dict(omit_empty=True),
             },
         )
@@ -2776,8 +2775,8 @@ class bilibili_extractor(extractor):
             raise ValueError(f"part {page} not found (1..{len(all_parts)})")
 
         if selector is None or selector == "":
-            if probe.meta.get("linked_part_missing"):
-                raise RuntimeError("指定的單集無法下載（會員、付費或預告）")
+            if probe.default_part is None:
+                raise RuntimeError(linked_part_blocked)
             if probe.kind == "bangumi" or probe.kind == "cheese" or probe.meta.get(
                 "url_pinned_part"
             ):

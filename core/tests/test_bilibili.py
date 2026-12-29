@@ -165,6 +165,7 @@ def no_ffmpeg(monkeypatch):
 def cdn():
     """serves /BVx/v as a long run of `BVx|`; `stall` stops a stream half way."""
     state = SimpleNamespace(stall=None, missing=None, stalled=threading.Event(), size=2_000_000)
+    state.size_of = lambda name: state.size
 
     class handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -172,15 +173,16 @@ def cdn():
             if name == state.missing:
                 self.send_error(404)
                 return
-            body = (f"{name}|".encode() * state.size)[: state.size]
+            size = state.size_of(name)
+            body = (f"{name}|".encode() * size)[:size]
             start = int((self.headers.get("Range") or "bytes=0-")[6:].split("-")[0])
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{state.size - 1}/{state.size}")
-            self.send_header("Content-Length", str(state.size - start))
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            self.send_header("Content-Length", str(size - start))
             self.end_headers()
             try:
                 if self.path == state.stall:
-                    self.wfile.write(body[start : state.size // 2])
+                    self.wfile.write(body[start : size // 2])
                     self.wfile.flush()
                     state.stalled.set()
                     state.release.wait(10)
@@ -350,6 +352,10 @@ def test_a_linked_episode_that_is_blocked_is_not_replaced(badge):
     url = "https://www.bilibili.com/bangumi/play/ep{}".format
     with pytest.raises(RuntimeError, match="指定的單集無法下載"):
         picked(api, url=url(72))
+    probe = extractor(api, url=url(72)).probe(url(72))
+    assert "指定的單集無法下載" in probe.message and probe.default_part is None
+    probe = extractor(api, url=url(71)).probe(url(71))
+    assert (probe.message, probe.default_part) == (None, 1)
     assert picked(api, url=url(71)) == ["BVe1"]
     assert picked(api, "--part", "all", url=url(72)) == ["BVe1"]
     assert picked(api, "--part", "1", url=url(72)) == ["BVe1"]
@@ -368,6 +374,8 @@ def test_a_linked_lesson_that_is_blocked_is_not_replaced():
     url = "https://www.bilibili.com/cheese/play/ep{}".format
     with pytest.raises(RuntimeError, match="指定的單集無法下載"):
         extractor(api, url=url(82)).resolve(url(82))
+    probe = extractor(api, url=url(82)).probe(url(82))
+    assert "指定的單集無法下載" in probe.message and probe.default_part is None
     (file,) = extractor(api, url=url(81)).resolve(url(81)).files
     assert file.meta["ep_id"] == 81
 
@@ -543,18 +551,76 @@ def test_a_failed_item_does_not_take_the_file_of_its_namesake(tmp_path, cdn, no_
     assert on_disk(out) == ["BVaaa", "BVbbb", "BVnew"]
 
 
+@pytest.mark.parametrize("command", ["ticked", "single"])
+def test_a_failed_video_does_not_take_the_file_of_another_job(
+    tmp_path, cdn, no_ffmpeg, command
+):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    api = fake_api(["BVaa", "BVbb"], cdn.url)
+    api.title = "replay"
+    if command == "ticked":
+        first, second = {}, {}
+        ticked = [("--items", "BVaa,BVbb"), ("--items", "BVnn,BVmm")]
+    else:
+        api.view = lambda bvid: {
+            "bvid": bvid, "aid": 9, "title": "replay",
+            "pages": [{"page": 1, "cid": api.cid(bvid, 1), "part": "p"}],
+        }  # fmt: skip
+        first, second = (
+            {"url": f"https://www.bilibili.com/video/{v}"} for v in ("BVaa", "BVnn")
+        )
+        ticked = [(), ()]
+    cdn.missing = "BVaa"
+    run(conn, api, out, "a", *ticked[0], **first)
+    cdn.missing = None
+    api.videos[:0] = [("BVnn", 1), ("BVmm", 1)]
+    run(conn, api, out, "b", *ticked[1], **second)
+    _, kept = run(conn, api, out, "a", *ticked[0], **first)
+    assert kept == ({1} if command == "ticked" else set())
+    everything = ["BVaa", "BVbb", "BVmm", "BVnn"] if command == "ticked" else ["BVaa", "BVnn"]
+    assert on_disk(out) == everything
+
+
+@pytest.mark.parametrize("same_size", [True, False])
+def test_overwritten_file_of_an_item_that_comes_back(tmp_path, cdn, no_ffmpeg, same_size):
+    conn = connect(tmp_path / "q.sqlite3")
+    out = tmp_path / "out"
+    if not same_size:
+        cdn.size_of = lambda name: cdn.size + sum(name.encode())
+    api = fake_api([], cdn.url)
+    api.title = "replay"
+    for videos, stop in [
+        (["BVaa", "BVbb"], True), (["BVnn", "BVbb"], True), (["BVaa", "BVnn", "BVbb"], False),
+    ]:  # fmt: skip
+        api.videos = [(v, 1) for v in videos]
+        cdn.stalled.clear()
+        cdn.release.clear()
+        cancel = pause_in(cdn, out, "/BVbb/v") if stop else None
+        run(conn, api, out, "j", cancel=cancel, on_duplicate="overwrite")
+    assert on_disk(out) == ["BVaa", "BVbb", "BVnn"]
+    (job,) = list_history(conn)
+    paths = [f["path"] for f in job.files]
+    assert len(set(paths)) == len(paths) == 3
+
+
+@pytest.mark.parametrize("same_size", [True, False])
 @pytest.mark.parametrize("title", [None, "replay"])
 @pytest.mark.parametrize("mode", ["skip", "overwrite", "rename"])
-def test_no_listed_video_is_lost_whatever_happens(tmp_path, cdn, no_ffmpeg, mode, title):
-    """random pauses, failures, uploads, removals and new orders."""
+def test_no_listed_video_is_lost_whatever_happens(
+    tmp_path, cdn, no_ffmpeg, mode, title, same_size
+):
+    """random pauses, failures, uploads, removals, returns and new orders."""
     cdn.size = 2_000
+    if not same_size:
+        cdn.size_of = lambda name: cdn.size + sum(name.encode())
     for seed in range(fuzz_runs):
         rng = random.Random(seed)
         conn = connect(tmp_path / f"{seed}.sqlite3")
         out = tmp_path / str(seed)
         api = fake_api([f"BV{seed % 10}{n:02d}" for n in range(4)], cdn.url)
         api.title = title
-        history = []
+        history, removed = [], []
         for step in range(5):
             last = step == 4
             cancel = None if last else threading.Event()
@@ -575,12 +641,14 @@ def test_no_listed_video_is_lost_whatever_happens(tmp_path, cdn, no_ffmpeg, mode
             history.append((action, victim, [v for v, _ in api.videos]))
             if last:
                 break
-            change = rng.choice(["add", "remove", "shuffle", "none"])
+            change = rng.choice(["add", "remove", "return", "shuffle", "none"])
             if change == "add":
                 place = rng.randrange(len(api.videos) + 1)
                 api.videos.insert(place, (f"BV{seed % 10}{10 + step}", 1))
             elif change == "remove" and len(api.videos) > 2:
-                api.videos.pop(rng.randrange(len(api.videos)))
+                removed.append(api.videos.pop(rng.randrange(len(api.videos))))
+            elif change == "return" and removed:
+                api.videos.insert(rng.randrange(len(api.videos) + 1), removed.pop())
             elif change == "shuffle":
                 rng.shuffle(api.videos)
         conn.close()
@@ -845,6 +913,32 @@ def test_refused_danmaku_is_reported_once(tmp_path, cdn, no_ffmpeg, monkeypatch,
 
     client.danmaku_seg = lambda *_, **__: b""  # answered: there is none
     assert client.fetch_danmaku_entries(1) == []
+
+
+@pytest.mark.parametrize("last_segment", [2, 0])
+def test_a_full_classic_pool_is_not_the_whole_danmaku(monkeypatch, last_segment):
+    client = object.__new__(bilibili_client)
+
+    def segment(cid, *, segment_index, aid=None):
+        if segment_index > last_segment:
+            raise bilibili_api_error("HTTP 412", code=412)
+        return str(segment_index).encode()
+
+    monkeypatch.setattr(
+        bili_client, "parse_protobuf_danmaku",
+        lambda raw: [{"stime": int(raw) * 1000, "text": "c", "dmid": raw.decode()}],
+    )  # fmt: skip
+    rows = "".join(f'<d p="{n},1,25,1,0,0,u,{n}">c</d>' for n in (2, 3))
+    client.danmaku_seg = segment
+    expected = ["1", "2", "3"] if last_segment else ["2", "3"]
+
+    client.danmaku_xml = lambda cid: f"<i><maxlimit>2</maxlimit>{rows}</i>"
+    with pytest.raises(bili_client.danmaku_incomplete) as caught:
+        client.fetch_danmaku_entries(1, duration=7200)
+    assert [e["dmid"] for e in caught.value.entries] == expected
+
+    client.danmaku_xml = lambda cid: f"<i><maxlimit>3</maxlimit>{rows}</i>"
+    assert [e["dmid"] for e in client.fetch_danmaku_entries(1, duration=7200)] == expected
 
 
 @pytest.mark.parametrize("classic", ["refused", "empty", "whole"])
