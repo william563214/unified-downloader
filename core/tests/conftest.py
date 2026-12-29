@@ -8,4 +8,6 @@ def private_store(tmp_path_factory, monkeypatch):
     """no test may touch the user's real database."""
     path = tmp_path_factory.mktemp("store") / "default.sqlite3"
     monkeypatch.setenv("UDL_DB", str(path))
+    # nor the folder with the secrets fallback file and locks
+    monkeypatch.setattr("udl.secrets._app_data_dir", lambda: path.parent)
     return path

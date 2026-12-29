@@ -8,17 +8,21 @@ License: MIT
 Decoupled from PySide6 / QSettings. Public content works without login.
 Bearer access token may come from CLI ``--token`` or ``udl.secrets``
 session (see ``iwara_auth``). Credentials are never written to plain files.
+API requests go through curl_cffi, which connects the way Chrome does; without
+it they go through requests. Files keep using the shared download engine.
 Cloudflare challenge bypass (cloudscraper) is opt-in and off by default.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlparse
 
 from requests import Response, Session
+from requests.utils import get_environ_proxies, select_proxy
 
 from udl.extractors.base import extract_result, extracted_file, extractor
 from udl.extractors.iwara_xversion import (
@@ -28,13 +32,26 @@ from udl.extractors.iwara_xversion import (
     x_version_rotate_hint,
 )
 from udl.metadata import item_metadata
-from udl.network import active_network, apply_to_session
+from udl.network import (
+    active_network,
+    apply_to_session,
+    default_user_agent,
+    proxies_for_requests,
+)
 
 # api hosts from upstream endpoints.py
 iwara_api = "https://api.iwara.tv"
 iwara_api_alt = "https://apiq.iwara.tv"
 iwara_origin = "https://www.iwara.tv"
-iwara_timeout = 30.0
+# connect, read. curl_cffi takes the sum as the limit for the whole request,
+# which 30 s would cut short on a slow proxy; _curl_session ends a stalled one
+iwara_timeout = (30.0, 60.0)
+iwara_stall_seconds = 30
+# one video of a list that keeps answering 5xx: later tries, seconds before each
+# round, and how many such videos a list may leave out
+iwara_video_retries = 2
+iwara_retry_pause = 2.0
+iwara_max_skipped = 3
 iwara_max_pages = 100
 iwara_page_limit = 32
 # quality ladder matches upstream VideoApiMixin._pick_download_quality
@@ -99,8 +116,65 @@ def parse_iwara_url(url: str) -> tuple[str, str] | None:
     return None
 
 
-def _make_session(*, use_cloudflare_bypass: bool) -> Session:
+class iwara_access_error(RuntimeError):
+    """the connection or the login failed, which says nothing about the video.
+
+    The message starts with ``code``; the GUI translates by it. Never put a
+    token, password or proxy URL in the message.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+class iwara_unavailable_error(iwara_access_error):
+    """no answer, or one that only says to come back later: 429 and 5xx."""
+
+
+class iwara_server_error(iwara_unavailable_error):
+    """HTTP 5xx: the only failure that one broken video can cause by itself."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__("iwara_unreachable", f"Iwara is not working (HTTP {status})")
+        self.status = status
+
+
+class iwara_forbidden_error(RuntimeError):
+    """Iwara itself refused: this account may not see the item."""
+
+    code = "iwara_forbidden"
+
+
+def _curl_session() -> Any | None:
+    """a curl_cffi session that connects like Chrome, or None when it cannot load."""
+    try:
+        from curl_cffi import CurlOpt
+        from curl_cffi import requests as curl_requests
+
+        session = curl_requests.Session(
+            impersonate="chrome",
+            curl_options={
+                CurlOpt.LOW_SPEED_LIMIT: 1,
+                CurlOpt.LOW_SPEED_TIME: iwara_stall_seconds,
+            },
+        )
+    except Exception:  # noqa: BLE001 — not installed, or its library does not load
+        return None
+    # curl_cffi sends the User-Agent that matches its handshake
+    session.headers.update({k: v for k, v in default_api_headers.items() if k != "User-Agent"})
+    # curl reads only the proxy environment variables, never the system settings,
+    # and reads them even when no proxy is wanted; "" turns that off
+    proxies = proxies_for_requests()
+    if proxies is None:
+        proxies = get_environ_proxies(iwara_api)
+    session.proxies = {"all": select_proxy(iwara_api, proxies) or ""}
+    return session
+
+
+def _make_session(*, use_cloudflare_bypass: bool) -> Any:
     """build HTTP session. cloudscraper only when explicitly enabled."""
+    ua = active_network().user_agent
     if use_cloudflare_bypass:
         try:
             import cloudscraper
@@ -114,44 +188,46 @@ def _make_session(*, use_cloudflare_bypass: bool) -> Session:
             browser={"browser": "chrome", "platform": "windows", "mobile": False}
         )
     else:
+        session = _curl_session()
+        if session is not None:
+            if ua and ua != default_user_agent:
+                session.headers["User-Agent"] = ua
+            return session
         session = Session()
-    headers = dict(default_api_headers)
-    ua = active_network().user_agent
-    if ua:
-        headers["User-Agent"] = ua
-    session.headers.update(headers)
+    session.headers.update(default_api_headers)
     apply_to_session(session)
-    if ua:
-        session.headers["User-Agent"] = ua
     return session
 
 
-def _response_looks_like_challenge(resp: Response) -> bool:
-    ctype = (resp.headers.get("content-type") or "").lower()
-    if "json" in ctype:
-        return False
-    text = (resp.text or "")[:200].lower()
-    return (
-        "just a moment" in text
-        or "cf-challenge" in text
-        or "cloudflare" in text
-        or text.lstrip().startswith("<!doctype html")
-        or text.lstrip().startswith("<html")
-    )
+# Cloudflare names itself in the title of a block page. Programs may instead get
+# one line of text, or JSON with this flag.
+_cloudflare_block = re.compile(
+    r"<title>[^<]*\bcloudflare\b|\A\s*error code: 1\d{3}\b|\"cloudflare_error\"\s*:\s*true", re.I
+)
 
 
-def _cloudflare_hint(use_cloudflare_bypass: bool) -> str:
-    if use_cloudflare_bypass:
-        return (
-            "Cloudflare challenge still blocked the request even with "
-            "bypass enabled. Try another network or proxy."
+def raise_if_cloudflare(resp: Response) -> None:
+    """raise when Cloudflare answered in place of Iwara."""
+    challenged = (resp.headers.get("cf-mitigated") or "").lower() == "challenge"
+    blocked = False
+    if not challenged and resp.status_code == 403:
+        text = (resp.text or "")[:4000]
+        challenged = "<title>just a moment" in text.lower()
+        blocked = bool(_cloudflare_block.search(text))
+    if challenged:
+        raise iwara_access_error(
+            "cloudflare_challenge",
+            "Cloudflare asks this network to prove it is a person, which this app cannot do. "
+            "Switch to another network or proxy node. If only signing in fails, "
+            "sign in with a token from your browser.",
         )
-    return (
-        "Response looks like a Cloudflare challenge page. "
-        "Public API access from this network may be blocked. "
-        "Opt-in bypass: pass --cloudflare-bypass (requires cloudscraper) "
-        "or set use_cloudflare_bypass on the extractor. Disabled by default."
-    )
+    if blocked:
+        raise iwara_access_error(
+            "cloudflare_blocked",
+            "Cloudflare blocks the current network from Iwara. "
+            "Switch to another network or proxy node. If only signing in fails, "
+            "sign in with a token from your browser.",
+        )
 
 
 class iwara_extractor(extractor):
@@ -177,8 +253,8 @@ class iwara_extractor(extractor):
         self.use_cloudflare_bypass = bool(use_cloudflare_bypass)
         self.extra_salts = tuple(extra_salts or ())
         self.max_pages = max(1, int(max_pages))
+        self._login_error: Exception | None = None
         self._session = _make_session(use_cloudflare_bypass=self.use_cloudflare_bypass)
-        self._ensure_session_token()
 
     def configure(
         self,
@@ -196,23 +272,30 @@ class iwara_extractor(extractor):
         if cloudflare_bypass is not None and cloudflare_bypass != self.use_cloudflare_bypass:
             self.use_cloudflare_bypass = bool(cloudflare_bypass)
             self._session = _make_session(use_cloudflare_bypass=self.use_cloudflare_bypass)
-        self._ensure_session_token()
 
-    def _ensure_session_token(self) -> None:
-        """attach keychain access token when no explicit --token override."""
+    def _ensure_session_token(self, *, rejected: str | None = None) -> None:
+        """attach keychain access token when no explicit --token override.
+
+        A login that cannot be renewed fails the request. Going on as a guest
+        would report private videos as unavailable and hide them from a sync.
+        """
         if self._token_override:
             self.token = self._token_override
             return
-        try:
-            from udl.extractors.iwara_auth import ensure_access_token
+        from udl.extractors.iwara_auth import ensure_access_token, iwara_login_expired
 
-            access = ensure_access_token(
+        if self._login_error is not None:
+            raise self._login_error
+        try:
+            self.token = ensure_access_token(
                 use_cloudflare_bypass=self.use_cloudflare_bypass,
                 session=self._session,
+                rejected=rejected,
             )
-            self.token = access
-        except Exception:  # noqa: BLE001 — anonymous mode remains valid
-            self.token = None
+        except iwara_login_expired as exc:
+            # the stored login is gone now; do not finish this job as a guest
+            self._login_error = exc
+            raise
 
     def resolve(
         self,
@@ -244,27 +327,65 @@ class iwara_extractor(extractor):
             return {"Authorization": f"Bearer {self.token}"}
         return {}
 
-    def _get_json(self, url: str, *, params: dict[str, Any] | None = None) -> Any:
-        resp = self._session.get(
-            url,
-            params=params,
-            headers={**self._auth_headers()},
-            timeout=iwara_timeout,
+    def _get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> Response:
+        """GET with the login attached; an access token Iwara rejects is renewed once."""
+        auth = self._auth_headers()
+        resp = self._get_once(url, params=params, headers={**auth, **(headers or {})})
+        if resp.status_code != 401 or not auth or self._token_override:
+            return resp
+        resp.close()
+        self._ensure_session_token(rejected=self.token)
+        return self._get_once(
+            url, params=params, headers={**self._auth_headers(), **(headers or {})}
         )
+
+    def _get_once(self, url: str, **kwargs: Any) -> Response:
+        """GET an answer about the item; anything else raises ``iwara_access_error``."""
         try:
-            if _response_looks_like_challenge(resp):
-                raise RuntimeError(_cloudflare_hint(self.use_cloudflare_bypass))
-            if resp.status_code >= 400:
-                preview = " ".join((resp.text or "").strip().split())[:200]
-                raise RuntimeError(f"HTTP {resp.status_code}: {preview or resp.reason}")
+            resp = self._session.get(url, timeout=iwara_timeout, **kwargs)
+        except OSError as exc:  # both requests and curl_cffi errors
+            # the type only: the text is curl's own and may name the proxy
+            raise iwara_unavailable_error(
+                "iwara_unreachable", f"could not reach Iwara ({type(exc).__name__})"
+            ) from None
+        try:
+            raise_if_cloudflare(resp)
+            if resp.status_code == 429:
+                raise iwara_unavailable_error(
+                    "iwara_rate_limited", "too many requests (HTTP 429); wait and retry"
+                )
+            if resp.status_code >= 500:
+                raise iwara_server_error(resp.status_code)
+        except iwara_access_error:
+            resp.close()
+            raise
+        return resp
+
+    def _get_json(self, url: str, *, params: dict[str, Any] | None = None) -> Any:
+        resp = self._get(url, params=params)
+        try:
             try:
-                return resp.json()
+                data = resp.json()
             except ValueError as exc:
-                if _response_looks_like_challenge(resp):
-                    raise RuntimeError(_cloudflare_hint(self.use_cloudflare_bypass)) from exc
                 raise RuntimeError(
                     f"Iwara API did not return JSON (HTTP {resp.status_code})"
                 ) from exc
+            if resp.status_code == 403:
+                reason = data.get("message") if isinstance(data, dict) else None
+                raise iwara_forbidden_error(
+                    f"iwara_forbidden: Iwara refused access ({reason or 'HTTP 403'}); "
+                    "log in with an account that can view it"
+                )
+            if resp.status_code >= 400:
+                preview = " ".join((resp.text or "").strip().split())[:200]
+                raise RuntimeError(f"HTTP {resp.status_code}: {preview or resp.reason}")
+            return data
         finally:
             resp.close()
 
@@ -320,24 +441,32 @@ class iwara_extractor(extractor):
         return title, videos
 
     def _get_video_info(self, video_id: str) -> dict[str, Any]:
-        last_error = ""
+        error: Exception | None = None
         for root in (iwara_api, iwara_api_alt):
             try:
                 data = self._get_json(f"{root}/video/{video_id}")
+            except iwara_unavailable_error as exc:
+                # the other host may work, but only this answer counts otherwise;
+                # a 5xx gives way to a failure that is not about this video
+                if error is None or isinstance(error, iwara_server_error):
+                    error = exc
+                continue
+            except iwara_access_error:
+                raise
             except Exception as exc:  # noqa: BLE001
-                last_error = str(exc)
-                if "404" in last_error.lower() or "not found" in last_error.lower():
+                error = error or exc
+                if isinstance(error, iwara_unavailable_error):
+                    continue
+                if "404" in str(exc) or "not found" in str(exc).lower():
                     raise RuntimeError(
                         "video not found or not visible without login "
                         f"(id={video_id})"
                     ) from exc
                 continue
-            if isinstance(data, str) and data.startswith("<"):
-                raise RuntimeError(_cloudflare_hint(self.use_cloudflare_bypass))
             if not isinstance(data, dict):
                 raise RuntimeError(f"unexpected video response type: {type(data).__name__}")
             return data
-        raise RuntimeError(last_error or f"failed to fetch video {video_id}")
+        raise error or RuntimeError(f"failed to fetch video {video_id}")
 
     # ── quality / download URL ───────────────────────────────────────────────
 
@@ -345,16 +474,11 @@ class iwara_extractor(extractor):
         salts = merge_salts(self.extra_salts)
         last_error = ""
         saw_reject = False
+        unavailable: iwara_unavailable_error | None = None
         for _salt, x_version in iter_x_versions(file_url, salts):
             resp = None
             try:
-                resp = self._session.get(
-                    file_url,
-                    headers={**self._auth_headers(), "X-Version": x_version},
-                    timeout=iwara_timeout,
-                )
-                if _response_looks_like_challenge(resp):
-                    raise RuntimeError(_cloudflare_hint(self.use_cloudflare_bypass))
+                resp = self._get(file_url, headers={"X-Version": x_version})
                 if resp.status_code in (401, 403):
                     saw_reject = True
                     last_error = f"HTTP {resp.status_code}"
@@ -371,8 +495,9 @@ class iwara_extractor(extractor):
                 if isinstance(data, list) and data:
                     return [item for item in data if isinstance(item, dict)]
                 last_error = f"empty or non-list file sources: {data!r}"
-            except iwara_xversion_error:
-                raise
+            except iwara_unavailable_error as exc:
+                if unavailable is None or isinstance(unavailable, iwara_server_error):
+                    unavailable = exc
             except RuntimeError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -380,6 +505,8 @@ class iwara_extractor(extractor):
             finally:
                 if resp is not None:
                     resp.close()
+        if unavailable is not None:
+            raise unavailable
         if saw_reject:
             raise iwara_xversion_error(x_version_rotate_hint)
         raise RuntimeError(
@@ -545,7 +672,7 @@ class iwara_extractor(extractor):
 
     def _resolve_playlist(self, playlist_id: str) -> extract_result:
         title, stubs = self._list_playlist_videos(playlist_id)
-        files = self._files_from_stubs(
+        files, skipped = self._files_from_stubs(
             stubs,
             relative_dir=sanitize_filename(title),
             collection=title,
@@ -566,7 +693,7 @@ class iwara_extractor(extractor):
                 title=title,
                 collection=title,
                 collection_id=playlist_id,
-                extra={"file_count": len(files)},
+                extra={"file_count": len(files), "skipped": skipped},
             ),
         )
 
@@ -574,7 +701,7 @@ class iwara_extractor(extractor):
         user_id = self._get_user_id(username)
         stubs = self._list_user_videos(user_id)
         folder = sanitize_filename(username)
-        files = self._files_from_stubs(
+        files, skipped = self._files_from_stubs(
             stubs,
             relative_dir=folder,
             collection=username,
@@ -596,7 +723,7 @@ class iwara_extractor(extractor):
                 author=username,
                 collection=username,
                 collection_id=user_id,
-                extra={"file_count": len(files)},
+                extra={"file_count": len(files), "skipped": skipped},
             ),
         )
 
@@ -607,30 +734,66 @@ class iwara_extractor(extractor):
         relative_dir: str,
         collection: str | None = None,
         collection_id: str | None = None,
-    ) -> list[extracted_file]:
-        files: list[extracted_file] = []
+    ) -> tuple[list[extracted_file], list[dict[str, str]]]:
+        """the files, and the videos left out because Iwara keeps answering 5xx.
+
+        A video is left out only when it alone is broken. The job fails when two
+        fail with no working video in between, when more than ``iwara_max_skipped``
+        fail, when a working one stopped working, and on any other failure that
+        is not about the video.
+        """
+        videos = [(vid, stub) for stub in stubs if (vid := self._stub_id(stub))]
+        files: dict[int, extracted_file] = {}
         errors: list[str] = []
-        for stub in stubs:
-            vid = self._stub_id(stub)
-            if not vid:
-                continue
-            try:
-                info = self._get_video_info(vid)
-                extracted = self._file_from_video_info(
-                    info,
-                    collection=collection,
-                    collection_id=collection_id,
-                )
-                extracted.relative_dir = relative_dir
-                files.append(extracted)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{vid}: {exc}")
-                continue
+        broken: dict[int, iwara_server_error] = {}
+
+        def load(index: int) -> None:
+            extracted = self._file_from_video_info(
+                self._get_video_info(videos[index][0]),
+                collection=collection,
+                collection_id=collection_id,
+            )
+            extracted.relative_dir = relative_dir
+            files[index] = extracted
+
+        for attempt in range(1 + iwara_video_retries):
+            todo = sorted(broken) if attempt else range(len(videos))
+            if attempt and todo:
+                time.sleep(iwara_retry_pause)
+            previous_broken = False
+            for index in todo:
+                try:
+                    load(index)
+                    previous_broken = False
+                except iwara_server_error as exc:
+                    broken[index] = exc
+                    if not attempt and (previous_broken or len(broken) > iwara_max_skipped):
+                        raise
+                    previous_broken = True
+                    continue
+                except iwara_access_error:
+                    # not about this video: fail the job instead of dropping the video
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{videos[index][0]}: {exc}")
+                broken.pop(index, None)
+        if broken:
+            if not files:
+                raise next(iter(broken.values()))
+            load(max(files))  # raises when Iwara as a whole stopped working meanwhile
         if not files and errors:
             raise RuntimeError(
                 "no downloadable videos; first errors: " + "; ".join(errors[:3])
             )
-        return files
+        skipped = [
+            {
+                "id": videos[index][0],
+                "title": str(videos[index][1].get("title") or videos[index][0]),
+                "reason": f"HTTP {exc.status}",
+            }
+            for index, exc in sorted(broken.items())
+        ]
+        return [files[index] for index in sorted(files)], skipped
 
 
 def _int_or_none(value: Any) -> int | None:

@@ -188,7 +188,7 @@ def build_proxy_url(settings: network_settings | None = None) -> str | None:
     username = (cfg.proxy_username or "").strip() or (parsed.username or "")
     password = resolve_proxy_password(cfg) or (parsed.password or "")
     if not username and not password:
-        return urlunparse(parsed._replace(netloc=parsed.hostname or parsed.netloc))
+        return raw
 
     host = parsed.hostname or ""
     port = f":{parsed.port}" if parsed.port else ""

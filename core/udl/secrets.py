@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
@@ -73,6 +76,29 @@ def _warn_fallback_once() -> None:
         f"{_fallback_path()} (mode 0600)",
         file=sys.stderr,
     )
+
+
+@contextmanager
+def secrets_lock(name: str, *, timeout: float = 10.0) -> Iterator[None]:
+    """let one process at a time compare and change a group of secrets.
+
+    The lock is an open transaction on a file of its own, so the OS releases it
+    even when the process is killed. Never wait for the network inside, and do
+    not nest. Raises ``TimeoutError`` when another process keeps it.
+    """
+    path = _app_data_dir() / f"{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    try:
+        try:
+            lock.execute("begin exclusive")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            raise TimeoutError(f"{name} is in use") from exc
+        yield
+    finally:
+        lock.close()
 
 
 def set_secret(key: str, value: str) -> None:

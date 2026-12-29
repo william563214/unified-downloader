@@ -1155,7 +1155,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="run even when GUI 'Enable MCP server' is off (or set UDL_MCP_FORCE=1)",
     )
 
-    add_iwara_parser(sub)
+    for p_iwara in add_iwara_parser(sub).choices.values():
+        _add_network_args(p_iwara)
     add_mega_parser(sub)
 
     p_bili = sub.add_parser("bili", help="Bilibili account login / session")
@@ -1937,6 +1938,11 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
     )
     if not args.json:
         print(f"done: ok={ok} failed={failed}", file=sys.stderr)
+        for video in ((meta_dict or {}).get("extra") or {}).get("skipped") or []:
+            print(
+                f"skipped: {video['title']} ({video['id']}): {video['reason']}",
+                file=sys.stderr,
+            )
 
     return 0 if failed == 0 else 1
 

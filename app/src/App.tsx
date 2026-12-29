@@ -18,7 +18,7 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newJobId } from "./jobTypes";
+import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
@@ -722,6 +722,7 @@ export default function App() {
               ...job,
               site: String(line.site ?? job.site),
               title: String(line.title ?? job.title),
+              skipped: skippedVideos(line.metadata),
             };
           }
           if (ev === "file") {
@@ -1323,7 +1324,10 @@ export default function App() {
       notifiedRef.current.add(key);
       if (!settings.notificationsEnabled) continue;
       if (job.status === "done") {
-        void notifyJob("下載完成", `${job.site} · ${job.title}`);
+        void notifyJob(
+          "下載完成",
+          [job.site, job.title, job.skipped].filter(Boolean).join(" · "),
+        );
       } else {
         void notifyJob("下載失敗", `${job.site} · ${job.message || job.title}`);
       }
@@ -2608,6 +2612,7 @@ export default function App() {
                   {(row.tags || []).length > 0 && (
                     <p className="hint">標籤：{(row.tags || []).join(", ")}</p>
                   )}
+                  {skippedVideos(row) && <p className="hint">{skippedVideos(row)}</p>}
                   {(row.files || []).length > 0 && (
                     <ul className="files">
                       {(row.files || []).slice(0, 8).map((f, idx) => (
@@ -4297,8 +4302,7 @@ export default function App() {
                 }}
               />
               <span>
-                啟用 curl_cffi 瀏覽器指紋模擬（預設關；安裝版未內附所需套件，政策同
-                Cloudflare 繞過）
+                啟用 curl_cffi 瀏覽器指紋模擬（預設關；Iwara 的 API 與登入不受此設定影響，一律使用）
               </span>
             </label>
             {settingsDraft.curlCffiImpersonate && (

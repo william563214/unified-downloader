@@ -368,6 +368,7 @@ export function QueueDashboard({
                   {job.failed != null ? ` · 失敗 ${job.failed}` : ""}
                   {job.message && job.status !== "error" ? ` · ${job.message}` : ""}
                 </p>
+                {job.skipped && <p className="hint">{job.skipped}</p>}
                 {job.status === "error" && (
                   <div className="job-error-box">
                     {job.message && <p className="error">{job.message}</p>}
