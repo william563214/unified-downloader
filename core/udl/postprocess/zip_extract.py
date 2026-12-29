@@ -219,20 +219,23 @@ def is_zip_candidate(path: str | Path) -> bool:
         return False
     try:
         with target.open("rb") as fh:
-            head = fh.read(4)
+            if fh.read(4) != zip_magic:
+                return False
+            # the end of the index is followed by a comment of at most 64 KB;
+            # is_zipfile() treats damaged archives differently in each Python version
+            fh.seek(max(0, target.stat().st_size - 65_557))
+            tail = fh.read()
     except OSError:
         return False
-    if head != zip_magic:
-        return False
     # the first part of a split archive has no index, or that of a ZIP inside it
-    try:
-        if not zipfile.is_zipfile(target):
-            return False
-        if numbered:
+    if b"PK\x05\x06" not in tail:
+        return False
+    if numbered:
+        try:
             with zipfile.ZipFile(target) as zf:
                 return min((i.header_offset for i in zf.infolist()), default=0) == 0
-    except Exception:  # noqa: BLE001 — damaged: the extraction reports why
-        pass
+        except Exception:  # noqa: BLE001 — damaged: the extraction reports why
+            pass
     return True
 
 
