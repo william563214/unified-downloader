@@ -79,6 +79,12 @@ def find_duplicate(
     """
     # "is not" also keeps rows without a file id out of the caller's own job
     others = "not (job_id is ? and file_id is not ?)"
+    # a file skipped by a rule was never downloaded: "skipped" without a path
+    downloaded = "(status = 'done' or (status = 'skipped' and path is not null))"
+    whole_job = """status in ('done', 'skipped') and not exists (
+        select 1 from history_files f
+        where f.job_id = history_jobs.id and f.status = 'skipped' and f.path is null
+    )"""
     if site and item_id:
         # mega: match node handle + size when size is known
         if site == "mega" and size is not None and size > 0:
@@ -87,7 +93,7 @@ def find_duplicate(
                 select job_id, file_id, path, site, item_id, status, size, sha256
                 from history_files
                 where site = ? and item_id = ? and size = ?
-                  and status in ('done', 'skipped') and {others}
+                  and {downloaded} and {others}
                 order by updated_at desc
                 limit 1
                 """,
@@ -101,7 +107,7 @@ def find_duplicate(
                 select job_id, file_id, path, site, item_id, status, size, sha256
                 from history_files
                 where site = ? and item_id = ?
-                  and status in ('done', 'skipped') and {others}
+                  and {downloaded} and {others}
                 order by updated_at desc
                 limit 1
                 """,
@@ -109,11 +115,11 @@ def find_duplicate(
             ).fetchone()
             if row is None and site != "mega":
                 row = conn.execute(
-                    """
+                    f"""
                     select id as job_id, null as file_id, output_dir as path,
                            site, item_id, status, null as size, null as sha256
                     from history_jobs
-                    where site = ? and item_id = ? and status in ('done', 'skipped')
+                    where site = ? and item_id = ? and {whole_job}
                     order by updated_at desc
                     limit 1
                     """,
@@ -128,21 +134,22 @@ def find_duplicate(
             f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
-            where canonical_url = ? and status in ('done', 'skipped')
+            where canonical_url = ? and {downloaded}
               and (item_id is null or ? is null or item_id = ?) and {others}
             order by updated_at desc
             limit 1
             """,
             (canonical_url, item_id, item_id, job_id, file_id),
         ).fetchone()
-        if row is None:
+        # a job says nothing about one file of a folder: the folder may have grown
+        if row is None and not item_id:
             row = conn.execute(
-                """
+                f"""
                 select id as job_id, null as file_id, output_dir as path,
                        site, item_id, status, null as size, null as sha256
                 from history_jobs
                 where (canonical_url = ? or source_url = ?)
-                  and status in ('done', 'skipped')
+                  and {whole_job}
                 order by updated_at desc
                 limit 1
                 """,
@@ -159,7 +166,7 @@ def find_duplicate(
             f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
-            where sha256 = ? and status in ('done', 'skipped') and {others}
+            where sha256 = ? and {downloaded} and {others}
             order by updated_at desc
             limit 1
             """,
@@ -173,7 +180,7 @@ def find_duplicate(
             f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
             from history_files
-            where size = ? and sha256 = ? and status in ('done', 'skipped')
+            where size = ? and sha256 = ? and {downloaded}
               and {others}
             order by updated_at desc
             limit 1

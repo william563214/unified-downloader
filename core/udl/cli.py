@@ -9,6 +9,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import time
 import uuid
 from pathlib import Path
 from threading import Event, Thread
@@ -27,7 +28,7 @@ from udl.metadata import item_metadata
 from udl.naming import preview_template
 from udl.network import configure_network, settings_from_cli_args
 from udl.page import page_filter, parse_extensions, parse_size_bound, parse_types, scan_page
-from udl.paths import udl_db_env
+from udl.paths import default_db_path, udl_db_env
 from udl.postprocess.chain import exec_options, normalize_pp_order, parse_pp_order
 from udl.postprocess.hook import hook_options
 from udl.postprocess.options import parse_site_toggle_list, postprocess_options
@@ -51,6 +52,7 @@ from udl.session import (
     post_download_verify,
     prepare_download,
 )
+from udl.store.claims import live_claims, path_key
 from udl.store.duplicates import duplicate_mode
 from udl.store.history import delete_history, get_history, list_history
 from udl.store.queue import (
@@ -1565,8 +1567,35 @@ def cmd_get(args: argparse.Namespace) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_sigterm)
 
+    with live_claims() as claims:
+        return _get_once(args, cancel, interrupted, claims)
+
+
+# after a restart the app's old process may still be stopping
+job_wait_seconds = 5.0
+
+
+def _take_job(claims: live_claims, args: argparse.Namespace, cancel: Event) -> bool:
+    """False when another process runs this job."""
+    name = f"job|{path_key(default_db_path(args.db))}|{args.job_id}"
+    deadline = time.monotonic() + job_wait_seconds
+    while not claims.take(name):
+        if time.monotonic() >= deadline or cancel.wait(0.2):
+            return False
+    return True
+
+
+def _get_once(
+    args: argparse.Namespace, cancel: Event, interrupted: Event, claims: live_claims
+) -> int:
     if args.no_history:
-        return _run_get(args, cancel, interrupted)
+        return _run_get(args, cancel, interrupted, claims)
+
+    if not _take_job(claims, args, cancel):
+        # the other process owns the queue row; leave it alone
+        emitter(enabled=args.json).cancel(job=args.job_id, status="running")
+        print("job is already running in another process", file=sys.stderr)
+        return 130
 
     conn = open_store(args.db)
     finished = Event()
@@ -1586,7 +1615,7 @@ def cmd_get(args: argparse.Namespace) -> int:
             args=(args.job_id, cancel, finished, args.db),
             daemon=True,
         ).start()
-        code = _run_get(args, cancel, interrupted)
+        code = _run_get(args, cancel, interrupted, claims)
         return code
     finally:
         finished.set()
@@ -1616,7 +1645,9 @@ def _drop_partial_streams(
         shutil.rmtree(work_dir(dest, f"{job_id}:{idx}"), ignore_errors=True)
 
 
-def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int:
+def _run_get(
+    args: argparse.Namespace, cancel: Event, interrupted: Event, claims: live_claims
+) -> int:
     try:
         _apply_network(args)
     except ValueError as exc:
@@ -1710,6 +1741,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 ffmpeg=args.ffmpeg,
                 config=cfg,
                 name_template=name_tpl,
+                claims=claims,
             )
         except InterruptedError:
             emit.cancel(job=job_id, status=requested_stop(conn, job_id) or "cancelled")
@@ -1722,6 +1754,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             config=cfg,
             name_template=name_tpl,
             on_duplicate=on_dup,
+            claims=claims,
         )
 
     emit.job(
@@ -1745,6 +1778,13 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
     failed = 0
     file_failures: dict[int, dict[str, Any]] = {}
 
+    def _failed_downloads() -> set[int]:
+        return {
+            i for i in range(len(result.files)) if f"{job_id}:{i}" in emit.failed_files
+        }
+
+    failed_indexes: set[int] = set()
+
     def _finish_cancelled() -> int:
         stop = "cancelled"
         if conn is not None:
@@ -1763,6 +1803,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 file_failures={
                     i: f for i, f in file_failures.items() if f.get("checksum")
                 },
+                failed_indexes=failed_indexes,
             )
             stop = requested_stop(conn, job_id) or stop
             conn.close()
@@ -1799,15 +1840,19 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             ok, failed = ext.download(
                 result,
                 out,
-                emit=emit if args.json else None,
+                # also when nothing is printed: it remembers which files failed
+                emit=emit,
                 cancel=cancel,
                 workers=args.workers,
                 retries=args.retries,
                 job_id=job_id,
-                file_dest_overrides=overrides or None,
+                # external tools write the real paths back
+                file_dest_overrides=overrides,
                 skip_indexes=(skip_indexes | fetched) or None,
             )
+            failed_indexes = _failed_downloads()
     except InterruptedError:
+        failed_indexes = _failed_downloads()
         return _finish_cancelled()
     except Exception as exc:  # noqa: BLE001
         if cancel.is_set():
@@ -1828,6 +1873,8 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 error_message=str(exc),
                 skip_indexes=skip_indexes,
                 file_dest_overrides=overrides,
+                failed_indexes=_failed_downloads(),
+                unprocessed=True,
             )
             conn.close()
         return 1
@@ -1836,7 +1883,8 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
         if callable(close):
             close()
 
-    if not cancel.is_set() and failed == 0 and not already_all:
+    # files that failed to download do not keep the others from being processed
+    if not cancel.is_set() and not already_all:
         try:
             cli_checksum = expected_from_cli(
                 checksum=getattr(args, "checksum", None),
@@ -1860,6 +1908,8 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                     error_message=str(exc),
                     skip_indexes=skip_indexes,
                     file_dest_overrides=overrides,
+                    failed_indexes=failed_indexes,
+                    unprocessed=True,
                 )
                 conn.close()
             return 1
@@ -1879,7 +1929,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             result,
             out,
             job_id=job_id,
-            skip_indexes=skip_indexes,
+            skip_indexes=skip_indexes | failed_indexes,
             file_dest_overrides=overrides,
             cli_checksum=cli_checksum,
             checksum_auto=checksum_auto,
@@ -1921,6 +1971,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             skip_indexes=skip_indexes,
             file_dest_overrides=overrides,
             file_failures=file_failures or None,
+            failed_indexes=failed_indexes,
         )
 
     flush_traffic_accounting()

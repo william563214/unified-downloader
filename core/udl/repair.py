@@ -25,6 +25,9 @@ issue_kind = Literal[
     "stale_record",
 ]
 
+# the file is there with the right size, but its content is bad
+damaged_content_kinds = {"hash_mismatch", "checksum_mismatch", "extract_failed"}
+
 # only flag orphans that look like udl media / sidecar outputs
 orphan_known_extensions = {
     ".mp4",
@@ -177,6 +180,8 @@ def scan_repair(
             path_obj = Path(path_str)
             tracked = str(path_obj.resolve()) if path_obj.exists() else path_str
             tracked_paths.add(tracked)
+        if not path_str and row["status"] in ("done", "skipped"):
+            continue  # an archive deleted after extraction, or skipped by a rule
         if not path_str:
             result.issues.append(
                 repair_issue(
@@ -484,18 +489,73 @@ def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:
     return {"removed": removed, "missing": missing, "errors": errors}
 
 
+def _forget_damaged_files(
+    conn: sqlite3.Connection, job_id: str, file_row_ids: set[int]
+) -> None:
+    """stop counting lost or damaged files of a job as downloaded.
+
+    Duplicate detection looks at every job, so each entry for the same file has
+    to go, or the new job is skipped because of one of them.
+    """
+    rows = conn.execute(
+        "select id, site, item_id, canonical_url, path, size from history_files"
+        " where job_id = ? and role is null and path is not null",
+        (job_id,),
+    ).fetchall()
+    for row in rows:
+        path = Path(row["path"])
+        damaged = (
+            row["id"] in file_row_ids
+            or not path.is_file()
+            or (row["size"] is not None and int(row["size"]) != path.stat().st_size)
+        )
+        if not damaged:
+            continue
+        same_file = """status in ('done', 'skipped') and (
+            path = :path
+            or (site = :site and item_id = :item_id)
+            or (:item_id is null and item_id is null and canonical_url = :url)
+        )"""
+        params = {
+            "path": row["path"],
+            "site": row["site"],
+            "item_id": row["item_id"],
+            "url": row["canonical_url"],
+        }
+        conn.execute(
+            f"""
+            update history_jobs set status = 'error', updated_at = datetime('now')
+            where status in ('done', 'skipped') and (
+                id = :job_id
+                or id in (select job_id from history_files where {same_file})
+            )
+            """,
+            {**params, "job_id": job_id},
+        )
+        conn.execute(
+            f"""
+            update history_files set status = 'error', updated_at = datetime('now')
+            where {same_file}
+            """,
+            params,
+        )
+
+
 def requeue_job(
     conn: sqlite3.Connection,
     *,
     job_id: str,
     output_dir: str | None = None,
+    file_row_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
+    """queue the job again; `file_row_ids` are files known to be damaged."""
     entry = get_history(conn, job_id)
     if entry is None:
         return None
     url = entry.source_url or entry.canonical_url
     if not url:
         return None
+    _forget_damaged_files(conn, job_id, file_row_ids or set())
     new_id = str(uuid.uuid4())
     out = output_dir or entry.output_dir or "."
     job = queue_job(
@@ -653,15 +713,21 @@ def apply_repair_actions(
 
     if action == "requeue":
         ids = list(job_ids or [])
+        damaged = {int(rid) for rid in file_row_ids or []}
         for issue in issues:
             if issue.get("job_id"):
                 ids.append(str(issue["job_id"]))
+            # missing files and wrong sizes are found again from the disk
+            if issue.get("kind") in damaged_content_kinds and issue.get("file_row_id"):
+                damaged.add(int(issue["file_row_id"]))
         seen: set[str] = set()
         for jid in ids:
             if jid in seen:
                 continue
             seen.add(jid)
-            queued = requeue_job(conn, job_id=jid, output_dir=output_dir)
+            queued = requeue_job(
+                conn, job_id=jid, output_dir=output_dir, file_row_ids=damaged
+            )
             if queued:
                 results["ok"].append({"job_id": jid, "queue": queued})
             else:

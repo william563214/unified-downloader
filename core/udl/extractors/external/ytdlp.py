@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import IO, Any
@@ -26,7 +27,7 @@ from urllib.parse import urlparse
 
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
-from udl.extractors.external.base import external_extractor
+from udl.extractors.external.base import external_extractor, place_file
 from udl.metadata import item_metadata
 from udl.network import (
     active_network,
@@ -820,10 +821,10 @@ class ytdlp_extractor(external_extractor):
         progress_template = (
             "download:"
             '{"udl":"progress","downloaded":%(progress.downloaded_bytes|0)d,'
-            '"total":%(progress.total_bytes|progress.total_bytes_estimate|0)d,'
+            '"total":%(progress.total_bytes,progress.total_bytes_estimate|0)d,'
             '"speed":%(progress.speed|0)f,'
             '"eta":%(progress.eta|0)d,'
-            '"filename":"%(progress.filename|)s"}'
+            '"id":%(info.id|)j}'
         )
         done_print = (
             "after_move:"
@@ -836,6 +837,8 @@ class ytdlp_extractor(external_extractor):
             outtmpl,
             "--no-mtime",
             "--newline",
+            # --print alone makes the tool quiet
+            "--progress",
             "--retries",
             str(max(0, int(retries))),
             "--progress-template",
@@ -847,7 +850,11 @@ class ytdlp_extractor(external_extractor):
         ]
 
         file_ids: dict[str, str] = {}
-        completed: set[str] = set()
+        # files the tool brings along that resolve() did not list
+        extra_idx = count(len(result.files))
+        finished: set[str] = set()
+        filled: set[int] = set()
+        refetched: set[str] = set()
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         last_emit = 0.0
@@ -858,9 +865,6 @@ class ytdlp_extractor(external_extractor):
             if skip_indexes and idx in skip_indexes:
                 continue
             fid = f"{job}:{idx}"
-            file_ids[f.name] = fid
-            if f.meta.get("ytdlp_id") is not None:
-                file_ids[str(f.meta.get("ytdlp_id"))] = fid
             if file_dest_overrides and idx in file_dest_overrides:
                 dest = file_dest_overrides[idx]
             elif f.relative_dir:
@@ -890,9 +894,9 @@ class ytdlp_extractor(external_extractor):
 
         def ensure_file(name: str, path: str | None = None, total: int | None = None) -> str:
             nonlocal active_fid
-            key = name
+            key = path or name
             if key not in file_ids:
-                idx = len(file_ids)
+                idx = next(extra_idx)
                 fid = f"{job}:{idx}"
                 file_ids[key] = fid
                 if emit:
@@ -913,7 +917,7 @@ class ytdlp_extractor(external_extractor):
             return file_ids[key]
 
         def handle_line(line: str) -> None:
-            nonlocal last_emit
+            nonlocal last_emit, active_fid
             if cancel is not None and cancel.is_set():
                 return
             stripped = line.strip()
@@ -933,12 +937,17 @@ class ytdlp_extractor(external_extractor):
                         obj = None
                     if isinstance(obj, dict):
                         kind = obj.get("udl")
-                        if kind == "progress" and emit and active_fid:
+                        if kind == "progress" and emit:
                             now = time.monotonic()
                             if now - last_emit >= 0.25:
                                 last_emit = now
+                                idx = _planned_index(result, filled, obj.get("id"))
+                                if idx is not None and idx not in (skip_indexes or ()):
+                                    active_fid = f"{job}:{idx}"
+                                if active_fid is None:
+                                    return
                                 downloaded = _int_or_none(obj.get("downloaded")) or 0
-                                total = _int_or_none(obj.get("total"))
+                                total = _int_or_none(obj.get("total")) or None
                                 speed = _float_or_none(obj.get("speed"))
                                 emit.progress(
                                     job=job,
@@ -947,33 +956,30 @@ class ytdlp_extractor(external_extractor):
                                     total=total,
                                     bps=int(speed) if speed else None,
                                 )
-                                fname = obj.get("filename")
-                                if fname:
-                                    ensure_file(Path(str(fname)).name, path=str(fname), total=total)
                             return
                         if kind == "done":
                             path = obj.get("path")
                             if not path:
                                 return
                             path_s = str(path)
-                            name = Path(path_s).name
-                            vid = obj.get("id")
-                            fid = None
-                            if vid is not None and str(vid) in file_ids:
-                                fid = file_ids[str(vid)]
+                            if path_s in finished:
+                                return
+                            finished.add(path_s)
+                            final = Path(path_s)
+                            idx = _planned_index(result, filled, obj.get("id"))
+                            if idx is None:
+                                fid = ensure_file(Path(path_s).name, path=path_s)
                             else:
-                                fid = ensure_file(name, path=path_s)
-                            final_path = _maybe_relocate(
-                                Path(path_s),
-                                result,
-                                file_dest_overrides,
-                                name=name,
-                            )
-                            if path_s not in completed:
-                                completed.add(path_s)
-                                completed.add(str(final_path))
-                                if emit:
-                                    emit.done(job=job, file=fid, path=str(final_path))
+                                filled.add(idx)
+                                fid = f"{job}:{idx}"
+                                final = place_file(
+                                    final, idx, result, file_dest_overrides, skip_indexes
+                                )
+                                if skip_indexes and idx in skip_indexes:
+                                    refetched.add(path_s)
+                                    return
+                            if emit:
+                                emit.done(job=job, file=fid, path=str(final))
                             return
 
         popen_kwargs: dict[str, object] = {
@@ -1032,8 +1038,7 @@ class ytdlp_extractor(external_extractor):
                 f"yt-dlp failed (exit {proc.returncode}): {detail or 'no output'}"
             )
 
-        done_paths = [p for p in completed if Path(p).suffix or Path(p).is_file()]
-        ok = skipped + max(len(done_paths), 1 if proc.returncode == 0 else 0)
+        ok = skipped + max(len(finished - refetched), 1 if proc.returncode == 0 else 0)
         if ok == skipped and proc.returncode == 0:
             found = [p for p in output_dir.rglob("*") if p.is_file()]
             for path in found:
@@ -1045,32 +1050,13 @@ class ytdlp_extractor(external_extractor):
         return max(ok, skipped), failed
 
 
-def _maybe_relocate(
-    path: Path,
-    result: extract_result,
-    overrides: dict[int, Path] | None,
-    *,
-    name: str,
-) -> Path:
-    if not overrides:
-        return path
+def _planned_index(
+    result: extract_result, filled: set[int], video_id: object
+) -> int | None:
+    """which resolved video the tool is working on; `filled` ones are done."""
     for idx, f in enumerate(result.files):
-        if idx not in overrides:
-            continue
-        match = f.name == name or (
-            f.meta.get("ytdlp_id") is not None
-            and str(f.meta.get("ytdlp_id")) in name
-        )
-        if not match and path.name != f.name:
-            continue
-        dest = overrides[idx]
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if path.resolve() != dest.resolve() and path.is_file():
-                if dest.exists():
-                    dest.unlink()
-                shutil.move(str(path), str(dest))
-                return dest
-        except OSError:
-            return path
-    return path
+        planned_id = f.meta.get("ytdlp_id")
+        if idx not in filled and planned_id is not None and str(planned_id) == str(video_id):
+            return idx
+    # a redirected link can end up with another id than resolve() saw
+    return 0 if len(result.files) == 1 and not filled else None

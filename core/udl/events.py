@@ -60,6 +60,8 @@ class emitter:
         self._stream = stream if stream is not None else sys.stdout
         self._enabled = enabled
         self._on_lost = on_lost
+        # files whose last word was an error; kept even when nothing is written
+        self.failed_files: set[str] = set()
 
     def emit(self, ev: str, **fields: Any) -> None:
         if not self._enabled:
@@ -379,6 +381,7 @@ class emitter:
         payload: dict[str, Any] = {"job": job}
         if file is not None:
             payload["file"] = file
+            self.failed_files.discard(file)
         if path is not None:
             payload["path"] = path
         if ok is not None:
@@ -410,6 +413,7 @@ class emitter:
             payload["job"] = job
         if file is not None:
             payload["file"] = file
+            self.failed_files.add(file)
         if code is not None:
             payload["code"] = code
         self.emit(ev_error, **payload)

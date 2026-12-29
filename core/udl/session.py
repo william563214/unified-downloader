@@ -11,7 +11,14 @@ from udl.config import load_config, udl_config
 from udl.events import emitter
 from udl.extractors.base import extract_result
 from udl.metadata import item_metadata
-from udl.naming import detect_media_type, pick_template, resolve_output_path
+from udl.naming import (
+    detect_media_type,
+    pick_template,
+    resolve_output_path,
+    sanitize_component,
+    sanitize_relative_path,
+    unique_path,
+)
 from udl.postprocess.chain import (
     chain_options,
     exec_options,
@@ -21,6 +28,7 @@ from udl.postprocess.hook import hook_options
 from udl.postprocess.options import postprocess_options
 from udl.postprocess.zip_extract import extract_options
 from udl.rules import apply_rules
+from udl.store.claims import live_claims, path_key
 from udl.store.db import connect
 from udl.store.duplicates import duplicate_mode, resolve_duplicate
 from udl.store.hashutil import hash_file_for_history
@@ -38,27 +46,61 @@ def open_store(db_path: str | Path | None = None) -> sqlite3.Connection:
     return connect(db_path)
 
 
-def plan_file_destinations(
+class _destination_picker:
+    """gives every file of a job a path of its own.
+
+    Two files of one job may have the same name, and another job may be writing
+    to the same path right now; neither shows on disk yet.
+    """
+
+    def __init__(self, conflict: str, claims: live_claims | None) -> None:
+        self._conflict = conflict
+        self._claims = claims
+        self._owners: dict[str, int] = {}
+
+    def keep(self, idx: int, path: str | Path) -> None:
+        """`path` belongs to file `idx`; -1 for a file that is not in the job now."""
+        self._owners[path_key(path)] = idx
+
+    def pick(self, idx: int, path: Path) -> Path:
+        def taken(candidate: Path) -> bool:
+            key = path_key(candidate)
+            if self._owners.get(key, idx) != idx:
+                return True
+            return self._claims is not None and not self._claims.take(f"file|{key}")
+
+        if self._conflict == "error":
+            if path.exists() or taken(path):
+                raise FileExistsError(str(path))
+            return path
+        if self._conflict == "overwrite" and not taken(path):
+            return path
+        return unique_path(path, taken=taken)
+
+
+def _render_destinations(
     result: extract_result,
     output_dir: Path,
     *,
-    config: udl_config | None = None,
-    name_template: str | None = None,
-    on_duplicate: duplicate_mode = "skip",
-    source_url: str | None = None,
-) -> tuple[set[int], dict[int, Path], dict[int, Any]]:
-    """apply classification rules + naming templates without touching the DB.
+    cfg: udl_config,
+    name_template: str | None,
+    job_url: str | None,
+) -> tuple[dict[int, Path], set[int], dict[int, Any]]:
+    """apply classification rules + naming templates.
 
-    returns (rule_skip_indexes, dest_overrides, per_index_decision_dict)
+    returns (path per file, files with a path the user asked for, decisions);
+    files skipped by a rule have no path.
     """
-    cfg = config if config is not None else load_config()
     meta = result.metadata or item_metadata(site=result.site, title=result.title)
-    job_url = source_url or getattr(result, "url", None) or meta.canonical_url
+    job_url = job_url or getattr(result, "url", None) or meta.canonical_url
     rules = cfg.effective_rules()
-    skip_indexes: set[int] = set()
-    overrides: dict[int, Path] = {}
+    planned: dict[int, Path] = {}
+    explicit: set[int] = set()
     decisions: dict[int, Any] = {}
     for idx, f in enumerate(result.files):
+        # names come from the site or the uploader; downloaders join them as they are
+        f.name = sanitize_component(f.name)
+        f.relative_dir = sanitize_relative_path(f.relative_dir) if f.relative_dir else ""
         file_meta = f.metadata or meta
         media_type = detect_media_type(f.name)
         file_url = getattr(f, "url", None) or job_url
@@ -73,7 +115,6 @@ def plan_file_destinations(
         )
         decisions[idx] = decision
         if decision.skip:
-            skip_indexes.add(idx)
             continue
         template = decision.template or pick_template(
             cli_template=name_template,
@@ -83,8 +124,7 @@ def plan_file_destinations(
             site_templates=cfg.site_templates,
             type_templates=cfg.type_templates,
         )
-        conflict = "overwrite" if on_duplicate == "overwrite" else cfg.name_conflict
-        rendered = resolve_output_path(
+        planned[idx] = resolve_output_path(
             output_dir,
             original_name=f.name,
             relative_dir=f.relative_dir,
@@ -93,12 +133,45 @@ def plan_file_destinations(
             folder_override=decision.folder,
             size=f.size,
             media_type=media_type,
-            on_conflict=conflict,
+            on_conflict="overwrite",  # _destination_picker handles conflicts
             na_placeholder=cfg.outtmpl_na_placeholder,
-        )
-        if template or decision.folder or rendered.conflict_renamed:
-            overrides[idx] = rendered.absolute
-    return skip_indexes, overrides, decisions
+        ).absolute
+        if template or decision.folder:
+            explicit.add(idx)
+    return planned, explicit, decisions
+
+
+def _conflict_mode(cfg: udl_config, on_duplicate: duplicate_mode) -> str:
+    return "overwrite" if on_duplicate == "overwrite" else cfg.name_conflict
+
+
+def plan_file_destinations(
+    result: extract_result,
+    output_dir: Path,
+    *,
+    config: udl_config | None = None,
+    name_template: str | None = None,
+    on_duplicate: duplicate_mode = "skip",
+    source_url: str | None = None,
+    claims: live_claims | None = None,
+) -> tuple[set[int], dict[int, Path], dict[int, Any]]:
+    """apply classification rules + naming templates without touching the DB.
+
+    returns (rule_skip_indexes, dest_overrides, per_index_decision_dict)
+    """
+    cfg = config if config is not None else load_config()
+    planned, explicit, decisions = _render_destinations(
+        result, output_dir, cfg=cfg, name_template=name_template, job_url=source_url
+    )
+    picker = _destination_picker(_conflict_mode(cfg, on_duplicate), claims)
+    overrides: dict[int, Path] = {}
+    for idx, path in planned.items():
+        dest = picker.pick(idx, path)
+        picker.keep(idx, dest)
+        f = result.files[idx]
+        if idx in explicit or dest != output_dir / f.relative_dir / f.name:
+            overrides[idx] = dest
+    return set(decisions) - set(planned), overrides, decisions
 
 
 def prepare_download(
@@ -117,6 +190,7 @@ def prepare_download(
     ffmpeg: str | None = None,
     config: udl_config | None = None,
     name_template: str | None = None,
+    claims: live_claims | None = None,
 ) -> tuple[set[int], dict[int, Path], bool, set[int]]:
     """record job start apply rules naming duplicate policy.
 
@@ -168,14 +242,14 @@ def prepare_download(
         status="running",
     )
 
-    rule_skips, overrides, decisions = plan_file_destinations(
-        result,
-        output_dir,
-        config=cfg,
-        name_template=name_template,
-        on_duplicate=on_duplicate,
-        source_url=url,
+    planned, explicit, decisions = _render_destinations(
+        result, output_dir, cfg=cfg, name_template=name_template, job_url=url
     )
+    rule_skips = set(decisions) - set(planned)
+    overrides: dict[int, Path] = {}
+    picker = _destination_picker(_conflict_mode(cfg, on_duplicate), claims)
+    for idx, path in _earlier_paths(conn, job_id, result):
+        picker.keep(idx, path)
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
@@ -211,8 +285,6 @@ def prepare_download(
             )
             continue
 
-        dest_dir = output_dir / f.relative_dir if f.relative_dir else output_dir
-        dest = overrides.get(idx, dest_dir / f.name)
         item_id = file_meta.item_id if file_meta else None
 
         old = earlier.get(f"{job_id}:{idx}")
@@ -221,6 +293,8 @@ def prepare_download(
             overrides[idx] = Path(old["path"])
             continue
 
+        # before resolve_duplicate: overwrite mode deletes what is at `dest`
+        dest = picker.pick(idx, planned[idx])
         action = resolve_duplicate(
             conn,
             site=result.site,
@@ -234,17 +308,15 @@ def prepare_download(
             file_id=f"{job_id}:{idx}",
         )
         if action.dest is not None and action.dest != dest:
-            overrides[idx] = action.dest
-            dest = action.dest
-        matched_rule = decision.matched if decision is not None else False
-        should_emit = (
-            action.hit is not None
-            or action.already_downloaded
-            or action.action == "rename"
-            or matched_rule
-            or idx in overrides
+            dest = picker.pick(idx, action.dest)
+        if idx in explicit or dest != output_dir / f.relative_dir / f.name:
+            overrides[idx] = dest
+        skipped = action.action == "skip" and action.already_downloaded
+        picker.keep(
+            idx, action.hit.path if skipped and action.hit and action.hit.path else dest
         )
-        if emit and should_emit:
+        # a new name or folder alone does not make a file a duplicate
+        if emit and action.hit is not None:
             message = action.message
             if decision is not None and decision.matched and decision.message:
                 message = f"{decision.message}; {message}" if message else decision.message
@@ -254,31 +326,54 @@ def prepare_download(
                 action=action.action,
                 message=message,
                 path=str(dest),
-                matched_by=action.hit.matched_by if action.hit else (
-                    f"rule:{decision.rule_id}" if matched_rule and decision else None
-                ),
+                matched_by=action.hit.matched_by,
                 already_downloaded=action.already_downloaded,
                 metadata=file_meta.to_dict(omit_empty=True) if file_meta else None,
             )
-        if action.action == "skip" and action.already_downloaded:
+        if skipped:
             skip_indexes.add(idx)
+            hit = action.hit
+            # downloaded, extracted and deleted: this entry has no file either
+            file_removed = hit is not None and hit.status == "done" and hit.path is None
             record_file_done(
                 conn,
                 job_id=job_id,
                 site=result.site,
                 file_id=f"{job_id}:{idx}",
                 name=f.name,
-                path=action.hit.path if action.hit and action.hit.path else dest,
-                status="skipped",
+                path=None if file_removed else (hit.path if hit and hit.path else dest),
+                status="done" if file_removed else "skipped",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
                 size=f.size,
                 metadata=file_meta,
                 compute_hash=False,
+                file_removed=file_removed,
             )
 
     all_skipped = bool(result.files) and len(skip_indexes) == len(result.files)
     return skip_indexes, overrides, all_skipped, fetched
+
+
+def _earlier_paths(
+    conn: sqlite3.Connection, job_id: str, result: extract_result
+) -> list[tuple[int, str]]:
+    """files an earlier run of this job left on disk, with their current index."""
+    ids = {
+        f"{job_id}:{idx}": (idx, f.metadata.item_id if f.metadata else None)
+        for idx, f in enumerate(result.files)
+    }
+    rows = conn.execute(
+        "select file_id, item_id, path from history_files"
+        " where job_id = ? and path is not null",
+        (job_id,),
+    ).fetchall()
+    out: list[tuple[int, str]] = []
+    for row in rows:
+        idx, item_id = ids.get(row["file_id"], (-1, None))
+        if Path(row["path"]).is_file():
+            out.append((idx if row["item_id"] == item_id else -1, row["path"]))
+    return out
 
 
 def _unfinished_files(
@@ -286,15 +381,30 @@ def _unfinished_files(
 ) -> dict[str, sqlite3.Row]:
     """files on disk whose post-processing was interrupted (or failed)."""
     rows = conn.execute(
-        "select file_id, item_id, path, status from history_files where job_id = ?",
+        "select file_id, item_id, path, size, status from history_files where job_id = ?",
         (job_id,),
     ).fetchall()
     wanted = {"downloaded", "error"} if failed_too else {"downloaded"}
     return {
         row["file_id"]: row
         for row in rows
-        if row["status"] in wanted and row["path"] and Path(row["path"]).is_file()
+        if row["status"] in wanted
+        and row["path"]
+        # no size: the download itself failed, so the file there is not ours
+        and row["size"] is not None
+        and Path(row["path"]).is_file()
     }
+
+
+def _archive_was_deleted(meta: item_metadata | None, dest: Path) -> bool:
+    """true when auto-extract unpacked `dest` and then deleted it as configured."""
+    extracted = (meta.extra.get("extract") if meta else None) or {}
+    return bool(
+        extracted.get("ok")
+        and extracted.get("deleted_archive")
+        and extracted.get("path") == str(dest)
+        and not dest.exists()
+    )
 
 
 def finalize_download(
@@ -311,8 +421,16 @@ def finalize_download(
     skip_indexes: set[int] | None = None,
     file_dest_overrides: dict[int, Path] | None = None,
     file_failures: dict[int, dict[str, Any]] | None = None,
+    failed_indexes: set[int] | None = None,
+    unprocessed: bool = False,
 ) -> None:
+    """store the outcome of a job.
+
+    `failed_indexes`: files whose own download failed. `unprocessed`: the job
+    ended before post-processing, which a retry still has to do.
+    """
     skip_indexes = skip_indexes or set()
+    failed_indexes = failed_indexes or set()
     file_dest_overrides = file_dest_overrides or {}
     file_failures = file_failures or {}
     for idx, f in enumerate(result.files):
@@ -360,7 +478,7 @@ def finalize_download(
                 metadata=meta_payload,
                 compute_hash=False,
             )
-        elif dest.exists() and dest.is_file():
+        elif dest.is_file() and idx not in failed_indexes:
             record_file_done(
                 conn,
                 job_id=job_id,
@@ -369,11 +487,27 @@ def finalize_download(
                 name=f.name,
                 path=dest,
                 # "downloaded": a resumed job still has to post-process it
-                status="downloaded" if cancelled else "done",
+                status="downloaded" if cancelled or unprocessed else "done",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
                 metadata=file_meta,
                 compute_hash=True,
+            )
+        elif _archive_was_deleted(file_meta, dest):
+            record_file_done(
+                conn,
+                job_id=job_id,
+                site=result.site,
+                file_id=f"{job_id}:{idx}",
+                name=f.name,
+                path=None,
+                status="done",
+                item_id=file_meta.item_id if file_meta else None,
+                canonical_url=file_meta.canonical_url if file_meta else None,
+                size=f.size,
+                metadata=file_meta,
+                compute_hash=False,
+                file_removed=True,
             )
         elif failed > 0:
             record_file_done(
@@ -382,7 +516,8 @@ def finalize_download(
                 site=result.site,
                 file_id=f"{job_id}:{idx}",
                 name=f.name,
-                path=dest,
+                # a file that is there anyway came from somewhere else
+                path=None if dest.exists() else dest,
                 status="error",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -420,16 +421,23 @@ def _keep_extension(relative: str, original_name: str, template: str) -> str:
     return sanitize_relative_path(f"{relative}{ext}")
 
 
-def unique_path(path: Path) -> Path:
-    """return path or path with (n) suffix before extension if taken."""
-    if not path.exists():
+def unique_path(path: Path, *, taken: Callable[[Path], bool] | None = None) -> Path:
+    """return path or path with (n) suffix before extension if taken.
+
+    `taken` knows about files that are planned but not on disk yet.
+    """
+
+    def is_free(candidate: Path) -> bool:
+        return not candidate.exists() and not (taken is not None and taken(candidate))
+
+    if is_free(path):
         return path
     stem = path.stem
     suffix = path.suffix
     parent = path.parent
     for n in range(1, 10_000):
         candidate = parent / f"{stem} ({n}){suffix}"
-        if not candidate.exists():
+        if is_free(candidate):
             return candidate
     raise OSError(f"could not find unique name for {path}")
 
