@@ -19,6 +19,7 @@ from udl.network.adaptive import (
     parse_retry_after,
     reset_global_tuner,
     retry_delay,
+    wait_retry,
 )
 from udl.network.common import (
     features,
@@ -53,6 +54,8 @@ from udl.network.impersonate import impersonate_request_handler, impersonate_tar
 from udl.network.settings import (
     active_network,
     apply_to_session,
+    aria2_proxy_message,
+    aria2_supports_proxy,
     build_proxy_url,
     default_user_agent,
     effective_job_limit_bps,
@@ -89,6 +92,8 @@ __all__ = [
     "active_download_guard",
     "active_network",
     "apply_to_session",
+    "aria2_proxy_message",
+    "aria2_supports_proxy",
     "available_handlers",
     "build_director",
     "build_proxy_url",
@@ -131,6 +136,7 @@ __all__ = [
     "resolve_proxy_password",
     "response",
     "retry_delay",
+    "wait_retry",
     "send",
     "settings_from_cli_args",
     "ssl_error",

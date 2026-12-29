@@ -139,6 +139,7 @@ class emitter:
         connections: int | None = None,
         fragment_index: int | None = None,
         fragment_count: int | None = None,
+        message: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {"job": job, "file": file, "bytes": bytes}
         if total is not None:
@@ -153,6 +154,8 @@ class emitter:
             payload["fragment_index"] = fragment_index
         if fragment_count is not None:
             payload["fragment_count"] = fragment_count
+        if message is not None:
+            payload["message"] = message
         self.emit(ev_progress, **payload)
 
     def merging(
@@ -482,6 +485,7 @@ def dump_schema() -> dict[str, Any]:
                 "connections": "int?",
                 "fragment_index": "int? (HLS/DASH fragment progress)",
                 "fragment_count": "int?",
+                "message": "str?",
             },
             ev_merging: {
                 "job": "str",

@@ -19,21 +19,27 @@ from typing import Any
 import requests
 from requests import Session
 
+from udl.download.partial import (
+    discard_partial,
+    finish_partial,
+    segment_state_suffix,
+)
 from udl.download.rate import make_job_limiter, rate_limiter, throttle
 from udl.events import emitter
+from udl.naming import detect_media_type
 from udl.network.adaptive import (
     classify_pressure,
     global_tuner,
     host_key_from_url,
     parse_retry_after,
     retry_delay,
+    wait_retry,
 )
 
 # lowercase constants
 default_connections = 8
 default_per_host_cap = 8
 min_segment_bytes = 256 * 1024
-segment_state_suffix = ".udl-seg.json"
 segment_state_version = 1
 
 
@@ -154,11 +160,6 @@ def save_state(path: Path, state: segment_state) -> None:
     tmp.replace(path)
 
 
-def clear_state(tmp: Path) -> None:
-    path = state_path_for(tmp)
-    path.unlink(missing_ok=True)
-
-
 def validators_match(
     state: segment_state,
     *,
@@ -230,6 +231,35 @@ def split_largest(state: segment_state) -> segment | None:
     return new_seg
 
 
+def content_encoding(headers: Any) -> str | None:
+    """the compression of a response body, or None when it is sent as is."""
+    value = (headers.get("Content-Encoding") or "").strip().lower()
+    return value if value and value != "identity" else None
+
+
+def is_html_instead_of_file(
+    headers: Any,
+    name: str,
+    *,
+    total: int | None,
+    expected_size: int | None,
+) -> bool:
+    """true when a login / expired-link page came back instead of the file."""
+    if "text/html" not in (headers.get("Content-Type") or "").lower():
+        return False
+    # Bilibili stream parts have their own suffix
+    if name.lower().endswith(".m4s") or detect_media_type(name) in {
+        "video",
+        "audio",
+        "image",
+        "archive",
+        "program",
+    }:
+        return True
+    # other names may really be a page; then the size is the one found earlier
+    return expected_size is not None and total != expected_size
+
+
 def probe_validators(
     session: Session,
     url: str,
@@ -276,8 +306,18 @@ def probe_validators(
         "etag": hdrs.get("ETag") or hdrs.get("Etag"),
         "last_modified": hdrs.get("Last-Modified"),
         "accept_ranges": accept_ranges,
+        "content_encoding": content_encoding(hdrs),
         "status": response.status_code,
     }
+
+
+def _response_total(response: requests.Response) -> int | None:
+    """full size of the remote file, from a 206 or a 200 response."""
+    if response.status_code == 206:
+        size = (response.headers.get("Content-Range") or "").rpartition("/")[2]
+    else:
+        size = response.headers.get("Content-Length") or ""
+    return int(size) if size.isdigit() else None
 
 
 @dataclass
@@ -343,6 +383,10 @@ def download_file_segmented(
     if accept_ranges is True:
         can_range = True
 
+    if probe.get("content_encoding"):
+        # sizes and ranges count compressed bytes, not the file
+        raise SegmentedUnsupported("server compresses the file")
+
     if not can_range or not total or int(total) <= 0:
         raise SegmentedUnsupported("server does not support ranged downloads")
 
@@ -355,21 +399,19 @@ def download_file_segmented(
     worker_n = max(1, min(adaptive_n, ceiling))
 
     existing = load_state(meta_path)
-    if existing is not None:
-        if not validators_match(
+    if existing is not None and (
+        existing.total != total
+        or not validators_match(
             existing,
             etag=remote_etag,
             last_modified=remote_lm,
             total=total,
-        ):
-            # remote changed — restart
-            tmp.unlink(missing_ok=True)
-            clear_state(tmp)
-            existing = None
-        elif existing.total != total:
-            tmp.unlink(missing_ok=True)
-            clear_state(tmp)
-            existing = None
+        )
+        # progress is worthless without the bytes it describes
+        or not tmp.is_file()
+        or tmp.stat().st_size != total
+    ):
+        existing = None
 
     if existing is None or not existing.segments:
         conns = worker_n
@@ -382,6 +424,7 @@ def download_file_segmented(
             segments=segs,
             next_id=len(segs),
         )
+        discard_partial(tmp)
         # preallocate sparse-ish file
         with tmp.open("wb") as fh:
             if total > 0:
@@ -392,9 +435,6 @@ def download_file_segmented(
         state.url = final_url
         state.etag = remote_etag or state.etag
         state.last_modified = remote_lm or state.last_modified
-        if not tmp.is_file() or tmp.stat().st_size < total:
-            with tmp.open("wb") as fh:
-                fh.truncate(total)
 
     rt = _runtime(
         state=state,
@@ -407,11 +447,11 @@ def download_file_segmented(
     # pool sized to user ceiling so AIMD can ramp up within the same download
     max_workers = max(1, min(ceiling, len([s for s in state.segments if not s.done]) or 1))
 
-    def _emit_progress(force: bool = False) -> None:
+    def _emit_progress(force: bool = False, message: str | None = None) -> None:
         if not emit:
             return
         now = time.perf_counter()
-        if not force and (now - rt.last_emit) < progress_interval:
+        if not force and not message and (now - rt.last_emit) < progress_interval:
             return
         with rt.lock:
             downloaded = state.total_downloaded()
@@ -444,6 +484,7 @@ def download_file_segmented(
             bps=bps,
             segments=segs_payload,
             connections=reported,
+            message=message,
         )
         rt.last_emit = now
 
@@ -492,7 +533,7 @@ def download_file_segmented(
                 reason = classify_pressure(exc=exc)
                 if reason:
                     _apply_pressure(reason)
-                time.sleep(retry_delay(attempt))
+                wait_retry(retry_delay(attempt), cancel)
                 continue
 
             with response:
@@ -505,8 +546,25 @@ def download_file_segmented(
                     if reason:
                         _apply_pressure(reason)
                         ra = parse_retry_after(response.headers.get("Retry-After"))
-                    time.sleep(retry_delay(attempt, retry_after=ra))
+                    delay = retry_delay(attempt, retry_after=ra)
+                    if ra is not None:
+                        _emit_progress(
+                            message=f"HTTP {response.status_code}: the host asked to "
+                            f"wait {int(ra)} seconds before retrying"
+                        )
+                    wait_retry(delay, cancel)
                     continue
+                if content_encoding(response.headers):
+                    raise SegmentedUnsupported("server compresses the file")
+                if is_html_instead_of_file(
+                    response.headers,
+                    dest.name,
+                    total=_response_total(response),
+                    expected_size=expected_size,
+                ):
+                    raise RuntimeError(
+                        f"unexpected HTML response for {url}; the link may have expired"
+                    )
                 if response.status_code == 200 and start > 0:
                     # server ignored Range — not usable for segmented
                     raise SegmentedUnsupported("server ignored Range header")
@@ -555,7 +613,7 @@ def download_file_segmented(
                     reason = classify_pressure(exc=exc)
                     if reason:
                         _apply_pressure(reason)
-                    time.sleep(retry_delay(attempt))
+                    wait_retry(retry_delay(attempt), cancel)
                     continue
 
             with rt.lock:
@@ -570,10 +628,10 @@ def download_file_segmented(
             if partial:
                 # partial progress kept; retry remaining
                 last_error = RuntimeError("incomplete segment read")
-                time.sleep(retry_delay(attempt))
+                wait_retry(retry_delay(attempt), cancel)
                 continue
             last_error = last_error or RuntimeError("segment download stalled")
-            time.sleep(retry_delay(attempt))
+            wait_retry(retry_delay(attempt), cancel)
 
         if cancel is not None and cancel.is_set():
             raise InterruptedError("cancelled")
@@ -642,8 +700,7 @@ def download_file_segmented(
                 )
 
         _emit_progress(force=True)
-        tmp.rename(dest)
-        clear_state(tmp)
+        finish_partial(tmp, dest)
         if emit:
             emit.done(job=job_id, file=file_id, path=str(dest))
         return dest

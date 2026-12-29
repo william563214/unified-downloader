@@ -791,6 +791,8 @@ export default function App() {
                           ? line.connections
                           : f.connections,
                       status: "active",
+                      // why nothing is moving, e.g. the host asked to wait
+                      message: line.message ? String(line.message) : undefined,
                     }
                   : f,
               ),

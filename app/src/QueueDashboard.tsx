@@ -308,7 +308,7 @@ export function QueueDashboard({
                                 : statusLabel(file.status)}
                           </span>
                         </div>
-                        {file.message && file.status !== "active" && (
+                        {file.message && (
                           <p className="hint">{file.message}</p>
                         )}
                         <div className="bar" aria-hidden>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +13,13 @@ from threading import Event
 import requests
 from requests import Response, Session
 
+from udl.download.partial import (
+    discard_partial,
+    finish_partial,
+    load_part_info,
+    part_info,
+    save_part_info,
+)
 from udl.download.rate import (
     configure_global_limiter,
     make_job_limiter,
@@ -20,12 +28,11 @@ from udl.download.rate import (
 )
 from udl.download.segmented import (
     SegmentedUnsupported,
-    clear_state,
+    content_encoding,
     default_connections,
     download_file_segmented,
-    probe_validators,
-    segment_state,
-    validators_match,
+    is_html_instead_of_file,
+    state_path_for,
 )
 from udl.events import emitter
 from udl.network import (
@@ -38,6 +45,7 @@ from udl.network import (
     host_key_from_url,
     parse_retry_after,
     retry_delay,
+    wait_retry,
 )
 
 # defaults (lowercase constants per project convention)
@@ -204,7 +212,8 @@ def _make_session(opts: download_options) -> Session:
     headers = {
         "User-Agent": opts.user_agent,
         "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate",
+        # sizes and ranges must count the bytes that are written to disk
+        "Accept-Encoding": "identity",
         "Connection": "keep-alive",
     }
     if opts.headers:
@@ -220,24 +229,29 @@ def _is_cancelled(cancel: Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
 
-def _valid_status(status: int, part_size: int) -> bool:
-    if status in (403, 404, 405, 416, 500, 502, 503):
-        return False
-    if part_size == 0:
-        return status in (200, 206)
-    return status == 206
+def _response_info(response: Response) -> part_info:
+    """total and version of the remote file, from a 206 or a 200 response."""
+    headers = response.headers
+    total = headers.get("Content-Length")
+    if content_encoding(headers):
+        total = None  # counts compressed bytes
+    return part_info(
+        total=int(total) if total else None,
+        etag=headers.get("ETag"),
+        last_modified=headers.get("Last-Modified"),
+    )
 
 
-def _total_from_headers(headers: dict[str, str], part_size: int) -> int | None:
-    if part_size == 0:
-        cl = headers.get("Content-Length")
-        return int(cl) if cl else None
-    cr = headers.get("Content-Range")
-    if cr and "/" in cr:
-        total = cr.split("/")[-1]
-        if total.isdigit():
-            return int(total)
-    return None
+def _resumed_info(response: Response, part_size: int) -> part_info | None:
+    """what a 206 continues at ``part_size``; None when it is something else."""
+    match = re.fullmatch(
+        r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("Content-Range") or ""
+    )
+    if match is None or int(match[1]) != part_size or content_encoding(response.headers):
+        return None
+    info = _response_info(response)
+    info.total = int(match[2]) if match[2] != "*" else None
+    return info
 
 
 def download_file(
@@ -254,7 +268,9 @@ def download_file(
     try:
         from udl.download.aria2 import download_file_aria2, try_aria2_client
 
-        aria2_client = try_aria2_client(opts)
+        aria2_client = try_aria2_client(
+            opts, emit=emit, job_id=job_id, file_id=item.file_id
+        )
     except Exception:  # noqa: BLE001 — treat as unreachable
         aria2_client = None
     if aria2_client is not None:
@@ -283,7 +299,8 @@ def download_file(
     # multi-connection segmented path (falls back on SegmentedUnsupported)
     # callers (base/direct) set opts.segmented via should_use_segmented(site=...)
     conns = effective_connections(opts, item.url)
-    if opts.segmented is True and conns > 1:
+    # saved segments are finished here even when the host limit has dropped to one
+    if opts.segmented is True and (conns > 1 or state_path_for(tmp).is_file()):
         try:
             with active_download_guard():
                 path = download_file_segmented(
@@ -321,15 +338,13 @@ def download_file(
     tuner = global_tuner()
     try:
         with active_download_guard():
-            # validate ETag / Last-Modified before single-connection resume
-            part_size = tmp.stat().st_size if tmp.is_file() else 0
-            if part_size > 0 and (item.etag or item.last_modified):
-                if not _resume_validators_ok(session, item, opts):
-                    tmp.unlink(missing_ok=True)
-                    clear_state(tmp)
-                    part_size = 0
+            # only continue a .part this path started and can check
+            saved = load_part_info(tmp)
+            if saved is None or state_path_for(tmp).is_file():
+                discard_partial(tmp)
 
-            for attempt in range(opts.retries):
+            attempt = 0
+            while attempt < opts.retries:
                 if _is_cancelled(cancel):
                     raise InterruptedError("cancelled")
 
@@ -352,40 +367,76 @@ def download_file(
                     reason = classify_pressure(exc=exc)
                     if reason:
                         tuner.record_pressure(host, reason)
-                    time.sleep(retry_delay(attempt))
+                    wait_retry(retry_delay(attempt), cancel)
+                    attempt += 1
                     continue
 
                 with response:
-                    if not _valid_status(response.status_code, part_size):
-                        last_error = RuntimeError(
-                            f"HTTP {response.status_code} for {item.url}"
-                        )
-                        if response.status_code in (403, 404):
+                    status = response.status_code
+                    if status == 416 and part_size > 0:
+                        # .part does not fit the remote file; costs no attempt
+                        discard_partial(tmp)
+                        continue
+                    if status not in (200, 206):
+                        last_error = RuntimeError(f"HTTP {status} for {item.url}")
+                        if status in (403, 404):
                             break
-                        reason = classify_pressure(status=response.status_code)
+                        reason = classify_pressure(status=status)
                         ra = None
                         if reason:
                             tuner.record_pressure(host, reason)
                             ra = parse_retry_after(
                                 response.headers.get("Retry-After")
                             )
-                        time.sleep(retry_delay(attempt, retry_after=ra))
+                        delay = retry_delay(attempt, retry_after=ra)
+                        if ra is not None and emit:
+                            emit.progress(
+                                job=job_id,
+                                file=item.file_id,
+                                bytes=part_size,
+                                total=item.expected_size,
+                                bps=0,
+                                message=f"HTTP {status}: the host asked to wait "
+                                f"{int(ra)} seconds before retrying",
+                            )
+                        wait_retry(delay, cancel)
+                        attempt += 1
                         continue
 
-                    content_type = (response.headers.get("Content-Type") or "").lower()
-                    if "text/html" in content_type and item.expected_size is not None:
+                    info = _response_info(response)
+                    if status == 206 and part_size > 0:
+                        resumed = _resumed_info(response, part_size)
+                        saved = load_part_info(tmp)
+                        if resumed is None or saved is None or not saved.matches(resumed):
+                            # another file or version; costs no attempt
+                            discard_partial(tmp)
+                            continue
+                        info = resumed
+
+                    if is_html_instead_of_file(
+                        response.headers,
+                        dest.name,
+                        total=info.total,
+                        expected_size=item.expected_size,
+                    ):
                         # likely an auth/error interstitial rather than the payload
                         last_error = RuntimeError(
                             f"unexpected HTML response for {item.url} "
-                            f"(status {response.status_code}); check auth headers"
+                            f"(status {status}); check auth headers"
                         )
-                        if tmp.exists():
-                            tmp.unlink(missing_ok=True)
-                        time.sleep(retry_delay(attempt))
+                        wait_retry(retry_delay(attempt), cancel)
+                        attempt += 1
                         continue
 
-                    total = _total_from_headers(response.headers, part_size)
-                    if total is None and item.expected_size is not None:
+                    if status == 200 or part_size == 0:
+                        # the whole file: a server without Range starts over
+                        discard_partial(tmp)
+                        part_size = 0
+                        if not content_encoding(response.headers):
+                            save_part_info(tmp, info)
+
+                    total = info.total
+                    if total is None and not content_encoding(response.headers):
                         total = item.expected_size
 
                     try:
@@ -404,22 +455,25 @@ def download_file(
                         raise
                     except OSError as exc:
                         last_error = exc
+                        if load_part_info(tmp) is None:
+                            discard_partial(tmp)
                         reason = classify_pressure(exc=exc)
                         if reason:
                             tuner.record_pressure(host, reason)
-                        time.sleep(retry_delay(attempt))
+                        wait_retry(retry_delay(attempt), cancel)
+                        attempt += 1
                         continue
 
                     if total is not None and tmp.stat().st_size != total:
                         last_error = RuntimeError(
                             f"size mismatch: got {tmp.stat().st_size} expected {total}"
                         )
-                        if tmp.exists():
-                            tmp.unlink(missing_ok=True)
+                        discard_partial(tmp)
+                        attempt += 1
                         continue
 
                     tuner.record_success(host)
-                    tmp.rename(dest)
+                    finish_partial(tmp, dest)
                     if emit:
                         emit.progress(
                             job=job_id,
@@ -437,34 +491,6 @@ def download_file(
     if _is_cancelled(cancel):
         raise InterruptedError("cancelled")
     raise RuntimeError(f"failed to download {item.name}: {last_error}")
-
-
-def _resume_validators_ok(
-    session: Session,
-    item: download_item,
-    opts: download_options,
-) -> bool:
-    """HEAD/Range probe; False means remote changed and resume must restart."""
-    try:
-        probe = probe_validators(
-            session,
-            item.url,
-            headers=item.headers,
-            timeout=opts.timeout,
-        )
-        state = segment_state(
-            etag=item.etag,
-            last_modified=item.last_modified,
-            total=int(item.expected_size or 0),
-        )
-        return validators_match(
-            state,
-            etag=probe.get("etag"),
-            last_modified=probe.get("last_modified"),
-            total=probe.get("total"),
-        )
-    except Exception:  # noqa: BLE001 — probe failure: allow resume attempt
-        return True
 
 
 def _write_stream(
@@ -535,7 +561,9 @@ def download_many(
     try:
         from udl.download.aria2 import try_aria2_client
 
-        aria2 = try_aria2_client(opts)
+        aria2 = try_aria2_client(
+            opts, emit=emit, job_id=job_id, file_id=items[0].file_id
+        )
     except Exception:  # noqa: BLE001
         aria2 = None
     if aria2 is None:

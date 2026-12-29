@@ -248,11 +248,12 @@ def resolve_duplicate(
             message="already downloaded",
         )
     if mode == "overwrite":
+        # udl.download imports the store package
+        from udl.download.partial import discard_all_partials
+
         if dest.exists():
             dest.unlink(missing_ok=True)
-        part = dest.with_name(dest.name + ".part")
-        if part.exists():
-            part.unlink(missing_ok=True)
+        discard_all_partials(dest)
         return duplicate_action(
             action="overwrite",
             hit=hit,

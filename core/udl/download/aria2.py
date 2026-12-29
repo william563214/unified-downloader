@@ -15,9 +15,20 @@ from urllib.parse import urlparse
 import requests
 
 from udl.download.http import download_item, download_options
+from udl.download.partial import (
+    aria2_control_suffix,
+    aria2_part_suffix,
+    finish_partial,
+)
 from udl.download.rate import make_job_limiter, throttle
 from udl.events import emitter
-from udl.network import active_network, resolve_aria2_secret
+from udl.network import (
+    active_network,
+    aria2_proxy_message,
+    aria2_supports_proxy,
+    build_proxy_url,
+    resolve_aria2_secret,
+)
 
 default_poll_interval = 0.25
 
@@ -127,8 +138,14 @@ class aria2_client:
                     pass
 
 
-def try_aria2_client(opts: download_options | None = None) -> aria2_client | None:
-    """return a live client when aria2 is enabled and reachable else None."""
+def try_aria2_client(
+    opts: download_options | None = None,
+    *,
+    emit: emitter | None = None,
+    job_id: str = "",
+    file_id: str = "",
+) -> aria2_client | None:
+    """return a live client when aria2 is enabled and usable else None."""
     net = active_network()
     if opts is not None and opts.aria2_enabled is False:
         return None
@@ -136,6 +153,10 @@ def try_aria2_client(opts: download_options | None = None) -> aria2_client | Non
         opts.aria2_enabled if opts.aria2_enabled is not None else net.aria2_enabled
     )
     if not enabled:
+        return None
+    if not aria2_supports_proxy(net):
+        if emit:
+            emit.progress(job=job_id, file=file_id, bytes=0, message=aria2_proxy_message)
         return None
     url = (opts.aria2_rpc_url if opts and opts.aria2_rpc_url else None) or net.aria2_rpc_url
     secret = (
@@ -186,10 +207,15 @@ def download_file_aria2(
             emit.done(job=job_id, file=item.file_id, path=str(dest))
         return dest
 
+    tmp = dest.with_name(dest.name + aria2_part_suffix)
+    if not tmp.with_name(tmp.name + aria2_control_suffix).is_file():
+        # without its control file aria2 would append to whatever is there
+        tmp.unlink(missing_ok=True)
+
     job_limiter = make_job_limiter(opts.speed_limit_bps)
     options: dict[str, Any] = {
         "dir": str(dest.parent.resolve()),
-        "out": dest.name,
+        "out": tmp.name,
         "continue": "true",
         "allow-overwrite": "true",
         "auto-file-renaming": "false",
@@ -200,6 +226,9 @@ def download_file_aria2(
         options["header"] = list(options["header"]) + [f"Cookie: {cookie}"]
     if opts.speed_limit_bps and opts.speed_limit_bps > 0:
         options["max-download-limit"] = str(opts.speed_limit_bps)
+
+    if proxy := build_proxy_url():
+        options["all-proxy"] = proxy
 
     # referer as dedicated option when present
     for source in (item.headers, opts.headers):
@@ -263,10 +292,10 @@ def download_file_aria2(
             pass
         raise aria2_error(str(exc)) from exc
 
-    # aria2 writes final file to dir/out (may leave .aria2 control file)
-    if not dest.exists():
+    if not tmp.exists():
         # sometimes name differs; inspect files list
-        raise aria2_error(f"aria2 finished but file missing: {dest}")
+        raise aria2_error(f"aria2 finished but file missing: {tmp}")
+    finish_partial(tmp, dest)
     if emit:
         emit.done(job=job_id, file=item.file_id, path=str(dest))
     return dest
