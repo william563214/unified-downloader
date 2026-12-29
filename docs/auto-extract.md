@@ -7,7 +7,7 @@
 ## 偵測
 
 - 檔名以 `.zip` 結尾，或
-- 檔名沒有副檔名或為 `.bin`，且檔頭 magic bytes 為 `PK\x03\x04`
+- 檔名沒有副檔名，或結尾看不出類型（`.bin`、`.php`、`.asp`、`.aspx`、`.jsp`、`.cgi`、`v1.2` 這類純數字），且檔頭 magic bytes 為 `PK\x03\x04`
 
 `.docx`、`.epub`、`.apk`、`.cbz` 等本身就是 ZIP 格式的檔案不會被解壓。
 
@@ -76,13 +76,19 @@ udl repair fix retry-extract --issues '[…]' --extract-password '…' \
 ## 檔名編碼
 
 1. ZIP UTF-8 flag（bit 11）→ UTF-8  
-2. 否則以 cp437 還原位元組，再嘗試 utf-8／cp932／gbk／cp950（日／簡中／繁中檔名常見）。舊格式沒有標示編碼，很短的繁中檔名仍可能判斷成簡中
+2. 否則以 cp437 還原位元組，再嘗試 utf-8／cp932／gbk／cp950（日／簡中／繁中檔名常見）。
+
+舊格式沒有標示編碼，只能推測，以下檔名仍可能解錯：
+
+- 部分繁中檔名（如 `第01話`）會判斷成簡中；單一漢字緊接在英文字母後的繁中檔名（如 `A面`）也無法辨識
+- 只有半形片假名、且濁音、長音或小字少於兩個的日文檔名（如 `ﾌｧｲﾙ`）會判斷成簡中
+- 含有 GB2312 以外罕用字的簡中檔名
 
 ## 事件
 
 見 `docs/events.md`：`extracting`／`extracted`／`failed`（`phase=extract`）。失敗亦發 `error`，並寫入歷史 `extra.extract`；修復中心可 `retry-extract`。
 
-成功後刪除原 ZIP 時，後面的搬移模板與 Exec 會略過這個 ZIP；解出的檔案在解壓時已套用分類規則與搬移模板。
+成功後刪除原 ZIP 時，後面的步驟會略過這個 ZIP；若把校驗或掃毒排在解壓之後，事件會註明 `not verified`（未校驗）或 `not scanned`（未掃毒）。解出的檔案在解壓時已套用分類規則與搬移模板。
 
 ## 分類規則 hook（#27）
 

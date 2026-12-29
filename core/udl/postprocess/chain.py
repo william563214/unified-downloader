@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -216,6 +217,14 @@ def run_postprocessor_chain(
     checksum_results: list[checksum_result] = []
     all_artifacts: list[artifact_result] = []
     written = {_path_key(s.path) for s in states}
+    if conn is not None:
+        # a retry: files that earlier runs of this job have finished
+        current = {s.file_id for s in states}
+        rows = conn.execute(
+            "select file_id, path from history_files where job_id = ? and path is not null",
+            (job_id,),
+        )
+        written.update(_path_key(Path(path)) for file_id, path in rows if file_id not in current)
 
     if emit is not None:
         emit.postprocess(
@@ -376,6 +385,9 @@ def _run_checksum_step(
         )
         if expected is None:
             continue
+        if _archive_is_gone(state):
+            _report_gone(state, "checksum", "not verified", job_id=job_id, emit=emit)
+            continue
         checked = verify_file(state.path, expected)
         state.checksum = checked
         results.append(checked)
@@ -429,6 +441,10 @@ def _run_av_step(
 ) -> None:
     for state in states:
         if not state.ok:
+            continue
+        if _archive_is_gone(state):
+            if opts.hook.resolved_command():
+                _report_gone(state, "av", "not scanned", job_id=job_id, emit=emit)
             continue
         hook_res = run_hook(
             state.path,
@@ -568,7 +584,8 @@ def _attach_artifacts(
 
 
 def _path_key(path: Path) -> str:
-    return str(path.resolve()).casefold()
+    # macOS takes both ways to encode an accent for the same name
+    return unicodedata.normalize("NFC", str(path.resolve())).casefold()
 
 
 def move_file(source: Path, target: Path, name_conflict: str, written: set[str]) -> Path:
@@ -593,6 +610,20 @@ def move_file(source: Path, target: Path, name_conflict: str, written: set[str])
 def _archive_is_gone(state: chain_file_state) -> bool:
     """true after "delete ZIP"; extract_zip has already placed what was in it."""
     return state.extract is not None and state.extract.deleted_archive
+
+
+def _report_gone(
+    state: chain_file_state, step: str, what: str, *, job_id: str, emit: emitter | None
+) -> None:
+    if emit is not None:
+        emit.postprocess(
+            job=job_id,
+            step=step,
+            file=state.file_id,
+            path=str(state.path),
+            role=step,
+            message=f"{what}: ZIP already deleted after extraction",
+        )
 
 
 def _run_move_step(
@@ -754,16 +785,7 @@ def _run_exec_step(
         if not state.ok:
             continue
         if _archive_is_gone(state):
-            if emit is not None:
-                emit.postprocess(
-                    job=job_id,
-                    step="exec",
-                    file=state.file_id,
-                    path=str(state.path),
-                    role="exec",
-                    message="exec skipped: archive deleted after extraction",
-                    ok=True,
-                )
+            _report_gone(state, "exec", "exec skipped", job_id=job_id, emit=emit)
             continue
         if emit is not None:
             emit.postprocess(

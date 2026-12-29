@@ -49,6 +49,14 @@ tricky = str(Path(r"C:\dl\clip&calc^.mp4").resolve())
         (r'cmd /c "echo ^\" {path}"', f'echo ^" "{tricky}"'),
         ("cmd /c", f'"{tricky}"'),
         ("cmd /cecho {path}", f'echo "{tricky}"'),
+        ('cmd /c start "" {path}', f'start "" "{tricky}"'),
+        ("cmd /c start {path}", f'start "" "{tricky}"'),
+        ('cmd /c "start {path}"', f'start "" "{tricky}"'),
+        ('cmd /c start "" /wait {path}', f'start "" /wait "{tricky}"'),
+        ("cmd /c START /wait {path}", f'START "" /wait "{tricky}"'),
+        ('cmd /c "echo hi & start {path}"', f'echo hi & start "" "{tricky}"'),
+        ("cmd /c start mpv {path}", f'start mpv "{tricky}"'),
+        ('cmd /c mytool "" {path}', f'mytool "" "{tricky}"'),
         ("{path}.bat", f'"{tricky}.bat"'),
     ],
 )
@@ -63,8 +71,9 @@ def test_windows_shell_always_gets_the_path_quoted(monkeypatch, command, inner):
 
 def test_windows_shell_keeps_the_switches_of_the_user(monkeypatch):
     monkeypatch.setattr(hook.sys, "platform", "win32")
-    line = hook.hook_command("cmd /q /v:on /c echo {path}", tricky)
-    assert line == f'cmd /d /s /q /v:on /c "echo "{tricky}""'
+    for command in ("cmd /q /v:on /c echo {path}", "cmd /q/v:on/c echo {path}"):
+        line = hook.hook_command(command, tricky)
+        assert line == f'cmd /d /s /q /v:on /c "echo "{tricky}""'
 
 
 @pytest.mark.parametrize(

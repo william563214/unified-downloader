@@ -145,13 +145,23 @@ def hook_command(template: str, path: str | Path) -> list[str] | str:
     args = _split_command(template)
     if name in {"cmd", "cmd.exe"}:
         shell, *args = args
-        run_at = next((i for i, a in enumerate(args) if a[:2].lower() in {"/c", "/k"}), 0)
-        switches = args[:run_at]
-        if args[run_at][:2].lower() in {"/c", "/k"}:
-            args[run_at] = args[run_at][2:]
-        args = [a for a in args[run_at:] if a]
+        switches = []
+        for i, arg in enumerate(args):
+            # also joined, as in /q/c or /cecho
+            found = re.fullmatch(r"((?:/[^/ck][^/]*)*)/[ck](.*)", arg, re.IGNORECASE | re.DOTALL)
+            if found:
+                switches = args[:i] + re.findall("/[^/]+", found[1])
+                args = ([found[2]] if found[2] else []) + args[i + 1 :]
+                break
         # a single argument is a command line the user has quoted as a whole
         inner = args[0] if len(args) == 1 else subprocess.list2cmdline(args)
+        # START takes the first quoted argument for a window title
+        inner = re.sub(
+            r"((?:^|[&|(])\s*@?start)(?=(?:\s+/\S+)*\s+\{path\})",
+            r'\1 ""',
+            inner,
+            flags=re.IGNORECASE,
+        )
     elif name.endswith((".bat", ".cmd")):
         shell, switches = os.environ.get("ComSpec") or "cmd.exe", []
         inner = f'"{args[0]}" {subprocess.list2cmdline(args[1:])}'.rstrip()

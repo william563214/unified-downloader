@@ -33,6 +33,13 @@ password_mode = Literal["list", "single", "off"]
 # unix symlink file type in zip external_attr high word
 _unix_ifmt = 0o170000
 _unix_iflnk = 0o120000
+# half-width katakana in an order Japanese allows, e.g. a small ｬ only after ｷ, ｼ, ...
+_kana_run_re = re.compile("[ｦ-ﾟ]+")
+_kana_word_re = re.compile(
+    "(?:(?:[ｷｼﾁﾆﾋﾐﾘ][ﾞﾟ]?[ｬｭｮ]|[ｳｼﾁﾂﾃﾄﾌ]ﾞ?[ｧ-ｫｭ]|[ｳｶ-ﾄﾊ-ﾎ]ﾞ|[ﾊ-ﾎ]ﾟ|[ｦｱ-ﾜ])ｰ?ﾝ?ｯ?)+"
+)
+# endings that say nothing about the content: "v1.2", "pack.zip.1", "download.php"
+_vague_ext_re = re.compile(r"\.(\d+|bin|php|aspx?|jsp|cgi)", re.IGNORECASE)
 # WinZip AES marker; zipfile only decrypts the traditional cipher
 _aes_method = 99
 
@@ -201,7 +208,7 @@ def is_zip_candidate(path: str | Path) -> bool:
     if target.suffix.lower() == ".zip":
         return True
     ext = _file_ext_re.search(target.name)
-    if ext and ext.group().lower() != ".bin":
+    if ext and not _vague_ext_re.fullmatch(ext.group()):
         return False
     try:
         with target.open("rb") as fh:
@@ -248,9 +255,18 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
         return info.filename.replace("\\", "/")
     # prefer utf-8 if the bytes happen to be utf-8
     try:
-        return raw.decode("utf-8").replace("\\", "/")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    else:
+        # the GBK bytes of a few common words are valid UTF-8, for characters
+        # that hardly occur in names ("图片" gives U+037C, "目录" U+013F)
+        if re.search("[\u0370-\u037f\u013f]", text):
+            try:
+                text = raw.decode("gb2312")
+            except UnicodeDecodeError:
+                pass
+        return text.replace("\\", "/")
     best = raw.decode("cp437", errors="replace").replace("\\", "/")
     best_score = _cjk_score(best)
     for enc in ("cp932", "gbk", "cp950"):
@@ -258,15 +274,48 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
             text = raw.decode(enc).replace("\\", "/")
         except UnicodeDecodeError:
             continue
+        if enc == "cp950" and _is_western(text):
+            continue
         score = _cjk_score(text)
+        if enc == "gbk":
+            # rare characters: rather another encoding read as GBK
+            score -= 1.6 * sum(1 for ch in text if _is_hanzi(ch) and not _in_gb2312(ch))
         if score > best_score:
             best = text
             best_score = score
     return best
 
 
+def _is_hanzi(ch: str) -> bool:
+    return "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff"
+
+
+def _in_gb2312(ch: str) -> bool:
+    try:
+        ch.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_western(big5_text: str) -> bool:
+    """true for "España": cp950 reads ñ and the next letter as one character."""
+    hanzi = "[\u3400-\u9fff\uf900-\ufaff]"
+    return bool(re.search(f"[A-Za-z]{hanzi}", big5_text)) and not re.search(
+        f"{hanzi}{{2}}", big5_text
+    )
+
+
+def _is_kana_spelling(text: str) -> bool:
+    """true when half-width katakana look like Japanese rather than Chinese bytes."""
+    runs = _kana_run_re.findall(text)
+    marks = re.findall("[ｧ-ｰﾞﾟ]", "".join(runs))
+    return len(marks) >= 2 and all(_kana_word_re.fullmatch(run) for run in runs)
+
+
 def _cjk_score(text: str) -> float:
     score = 0.0
+    half_width = 2 if _is_kana_spelling(text) else 0.5
     for ch in text:
         code = ord(ch)
         if ch == "\ufffd":
@@ -278,9 +327,9 @@ def _cjk_score(text: str) -> float:
             or 0xF900 <= code <= 0xFAFF
         ):
             score += 2
-        elif 0xFF66 <= code <= 0xFF9D:
-            # half-width katakana: what Chinese bytes look like when read as cp932
-            score += 0.5
+        elif 0xFF66 <= code <= 0xFF9F:
+            # what Chinese bytes look like when read as cp932
+            score += half_width
         elif code < 32 and ch not in "\t\n\r":
             score -= 4
     return score
@@ -334,14 +383,22 @@ def destination_dir(archive: Path, destination: extract_destination) -> Path:
     base = folder
     numbers = count(1)
     # another archive of that name, or the user, may have files there
-    while folder.exists() and not (folder.is_dir() and not any(folder.iterdir())):
+    while folder.exists() and not _is_empty_dir(folder):
         folder = base.with_name(f"{base.name} ({next(numbers)})")
     return folder
 
 
+def _is_empty_dir(folder: Path) -> bool:
+    try:
+        return not any(folder.iterdir())
+    except OSError:  # a file, or a folder that may not be listed
+        return False
+
+
 def _make_dirs(folder: Path, created: list[Path]) -> None:
     missing = []
-    while not folder.exists():
+    # a drive that is gone is its own parent
+    while not folder.exists() and folder != folder.parent:
         missing.append(folder)
         folder = folder.parent
     for path in reversed(missing):

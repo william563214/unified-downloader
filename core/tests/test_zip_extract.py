@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 import struct
 import zipfile
@@ -219,7 +220,17 @@ def test_documents_that_happen_to_be_zips_are_left_alone(tmp_path, name):
     assert files_under(tmp_path) == [name]
 
 
-@pytest.mark.parametrize("name", ["download", "download.bin", "My album Vol. 1", "x.ZIP"])
+@pytest.mark.parametrize("name", [
+        "download",
+        "download.bin",
+        "My album Vol. 1",
+        "x.ZIP",
+        "download.php",
+        "get.aspx",
+        "Release v1.2",
+        "pack.zip.1",
+    ],
+)
 def test_unnamed_archives_are_recognized_by_content(tmp_path, name):
     assert zip_extract.is_zip_candidate(make_zip(tmp_path / name, ("a.txt", "1")))
 
@@ -254,6 +265,30 @@ def test_paths_outside_the_folder_are_refused_on_windows_too(tmp_path, monkeypat
     assert extract_zip(archive, options()).code == "zip_slip"
 
 
+# every guess affects the others, so a change has to keep all of these
+samples = [
+    (encoding, name)
+    for encodings, names in {
+        "cp932": "画像ﾌｧｲﾙ.jpg ｶﾗｵｹ音源.mp3 ﾊﾞｯｸｱｯﾌﾟ.txt ﾃﾞｰﾀ.txt ﾃﾞｰﾀ.csv ﾌｧｲﾙ一覧.xls "
+        "ﾎﾞｰｶﾛ曲集.mp3 ﾒﾆｭｰ.txt ﾃｽﾄ.txt 初音ミ.txt 初音ミク.txt 【東方】紅魔郷.mp3 第１話.mp4 "
+        "（完全版）.mp4 第1話.mp4 写真.jpg 動画.mp4 新しいフォルダー/画像.png 十.txt 予定表.txt "
+        "音楽.mp3 説明書.txt 日本語.txt 能力.txt 卒業アルバム/写真１.jpg",
+        "gbk": "图片.jpg 图片/1.jpg 图片1.png 目录.txt 说明.txt 照片.jpg 视频教程.mp4 音乐.mp3 "
+        "我的文档.doc 中文.txt 作品集.zip 下载.txt 第01话.mp4 资料.txt 风景.jpg 使用说明书.txt "
+        "封面.jpg 高清.mp4 新建文本文档.txt",
+        "cp950": "許蓋功.txt 新增資料夾/圖片.jpg 第一章.mp4 照片.jpg 影片.mp4 音樂.mp3 "
+        "我的文件.doc 繁體中文.txt 下載.txt 風景.jpg 封面.jpg 使用說明書.txt 高畫質.mp4 "
+        "上.mp4 新.txt 2023年.txt",
+        "cp437 cp850 utf-8": "España.txt mañana.txt El\xa0niño.mp4 Año\xa0nuevo.jpg "
+        "Muñoz\xa0-\xa0Señor.mp3 SEÑAL.txt baño.txt otoño.jpg piñata.png señores.txt café.txt",
+        "utf-8": "Привет.txt Новая\xa0папка/Документ.doc Ελλάδα.txt Φωτογραφίες/1.jpg Łódź.txt "
+        "İstanbul.txt Việt\xa0Nam.txt München.txt Espan\u0303a.txt 画像.jpg 图片.jpg 圖片.jpg",
+    }.items()
+    for encoding in encodings.split()
+    for name in (n.replace("\xa0", " ") for n in names.split(" "))
+]
+
+
 @pytest.mark.parametrize(
     ("encoding", "name"),
     [
@@ -266,6 +301,7 @@ def test_paths_outside_the_folder_are_refused_on_windows_too(tmp_path, monkeypat
         ("cp932", "ソフト.txt"),
         ("cp932", "表示.txt"),
         ("cp932", "ｱｲｳ.txt"),
+        *samples,
     ],
 )
 @pytest.mark.parametrize("sep", ["/", "\\"])
@@ -281,3 +317,24 @@ def test_unicode_path_extra_field_wins_over_the_old_name():
     info = zipfile.ZipInfo("測試.txt".encode("cp950").decode("cp437"))
     info.filename = "測試.txt"  # what zipfile does with that field
     assert zip_extract.decode_zip_filename(info) == "測試.txt"
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads all")
+@pytest.mark.parametrize("mode", [0o000, 0o300])
+def test_a_folder_that_cannot_be_listed_is_left_alone(tmp_path, mode):
+    archive = make_zip(tmp_path / "p.zip", ("a.txt", "1"))
+    (tmp_path / "p").mkdir(mode=mode)
+    try:
+        result = extract_zip(archive, options())
+    finally:
+        (tmp_path / "p").chmod(0o700)
+    assert result.ok
+    assert files_under(tmp_path) == ["p (1)/a.txt", "p.zip"]
+
+
+def test_a_drive_that_disappears_ends_the_extraction(monkeypatch):
+    calls = iter(range(1000))
+    monkeypatch.setattr(zip_extract.Path, "exists", lambda _self: next(calls) < 0)
+    created = []
+    zip_extract._make_dirs(zip_extract.Path("/"), created)
+    assert created == []
