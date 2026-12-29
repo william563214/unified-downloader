@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from udl.metadata import item_metadata
+from udl.store.claims import path_key
 from udl.store.db import connect
 from udl.store.hashutil import (
     hash_file_background,
@@ -546,7 +546,11 @@ def _deletable_paths(
     ).fetchall()
 
     def key(row: sqlite3.Row) -> str:
-        return os.path.normcase(os.path.abspath(row["path"]))
+        return path_key(row["path"])
+
+    def unchanged(row: sqlite3.Row) -> bool:
+        # another size: someone put another file there
+        return row["size"] is None or Path(row["path"]).stat().st_size == row["size"]
 
     def owned(row: sqlite3.Row) -> bool:
         # a skip points at a file found on disk or in another entry; only a file
@@ -562,8 +566,9 @@ def _deletable_paths(
     for row in rows:
         if row["job_id"] not in job_ids or not row["path"]:
             continue
-        foreign = not owned(row) or key(row) in used_elsewhere
-        target = kept if foreign and Path(row["path"]).is_file() else own
+        ours = owned(row) and key(row) not in used_elsewhere
+        gone = not Path(row["path"]).is_file()
+        target = own if gone or (ours and unchanged(row)) else kept
         target.setdefault(key(row), row["path"])
     return list(own.values()), [p for k, p in kept.items() if k not in own]
 

@@ -11,7 +11,7 @@ test("database times are shown in local time", () => {
 test("files that were kept are named", () => {
   assert.equal(keptFilesNote([]), "");
   assert.equal(keptFilesNote(undefined), "");
-  assert.match(keptFilesNote(["/a/m.mp4"]), /沒有刪除.*\/a\/m\.mp4$/);
+  assert.match(keptFilesNote(["/a/m.mp4"]), /沒有刪除.*下載後內容有變.*\/a\/m\.mp4$/);
   assert.match(keptFilesNote(["1", "2", "3", "4", "5", "6"]), /1、2、3、4、5 等 6 個$/);
 });
 

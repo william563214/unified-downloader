@@ -32,6 +32,18 @@ def path_key(path: str | Path) -> str:
     return normalized(os.path.realpath(path))
 
 
+def _is_damaged(database: Path) -> bool:
+    conn = sqlite3.connect(database, timeout=30, isolation_level=None)
+    try:
+        return conn.execute("pragma integrity_check").fetchone()[0] != "ok"
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in damaged_codes:
+            raise
+        return True
+    finally:
+        conn.close()
+
+
 class live_claims:
     """names held until `close()` or the end of the process."""
 
@@ -98,7 +110,7 @@ class live_claims:
                 if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in damaged_codes:
                     raise
                 self.close()
-                (self._folder / "claims.sqlite3").unlink()  # only throwaway data
+                self._rebuild()
                 return self._take(key)
         except (sqlite3.Error, OSError) as exc:
             self.close()
@@ -107,6 +119,20 @@ class live_claims:
                 f"warning: cannot lock files against other downloads: {exc}", file=sys.stderr
             )
             return True
+
+    def _rebuild(self) -> None:
+        """delete a damaged table, unless another process has replaced it already."""
+        table = self._folder / "claims.sqlite3"
+        # never written to, so it cannot be damaged itself
+        turn = sqlite3.connect(
+            self._folder / "claims.rebuild", timeout=30, isolation_level=None
+        )
+        try:
+            turn.execute("begin exclusive")
+            if _is_damaged(table):
+                table.unlink(missing_ok=True)  # only throwaway data
+        finally:
+            turn.close()
 
     def _take(self, key: str) -> bool:
         table = self._open()

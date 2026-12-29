@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -80,10 +81,13 @@ def find_duplicate(
     # "is not" also keeps rows without a file id out of the caller's own job
     others = "not (job_id is ? and file_id is not ?)"
     # a file skipped by a rule was never downloaded: "skipped" without a path
-    downloaded = "(status = 'done' or (status = 'skipped' and path is not null))"
+    # nor was one with a download folder as path (written by older versions)
+    downloaded = """(status = 'done' or (status = 'skipped' and path is not null
+        and path not in (select output_dir from history_jobs where output_dir is not null)))"""
     whole_job = """status in ('done', 'skipped') and not exists (
         select 1 from history_files f
-        where f.job_id = history_jobs.id and f.status = 'skipped' and f.path is null
+        where f.job_id = history_jobs.id and f.role is null
+          and (f.status = 'error' or (f.status = 'skipped' and f.path is null))
     )"""
     if site and item_id:
         row = None
@@ -116,16 +120,24 @@ def find_duplicate(
             ).fetchone()
         if row is None:
             # external tools leave no file row; the job itself is this very item
+            if site == "mega":
+                # older versions stored the folder for every link into it, so the
+                # link has to be the same; without a size it stands for all of it
+                item = "(canonical_url = :url or source_url = :url)"
+                if size:
+                    item += " and item_id = :item_id"
+            else:
+                item = "item_id = :item_id"
             row = conn.execute(
                 f"""
                 select id as job_id, null as file_id, null as path,
                        site, item_id, status, null as size, null as sha256
                 from history_jobs
-                where site = ? and item_id = ? and {whole_job}
+                where site = :site and {item} and {whole_job}
                 order by updated_at desc
                 limit 1
                 """,
-                (site, item_id),
+                {"site": site, "item_id": item_id, "url": canonical_url},
             ).fetchone()
         if row is not None:
             return _hit("site_item_id", row)
@@ -220,7 +232,9 @@ def resolve_duplicate(
     sha256: str | None = None,
     job_id: str | None = None,
     file_id: str | None = None,
+    keep_old: Callable[[Path], None] | None = None,
 ) -> duplicate_action:
+    """`keep_old` may put the file that overwrite mode replaces somewhere safe."""
     meta = metadata
     hit = find_duplicate(
         conn,
@@ -234,6 +248,8 @@ def resolve_duplicate(
         file_id=file_id,
     )
     if hit is None and not (dest.exists() and dest.stat().st_size > 0):
+        if mode == "overwrite" and keep_old is not None:
+            keep_old(dest)
         return duplicate_action(action=mode, dest=dest, already_downloaded=False)
 
     if hit is None and dest.exists():
@@ -247,6 +263,9 @@ def resolve_duplicate(
             status="done",
             size=dest.stat().st_size,
         )
+
+    if mode == "overwrite" and keep_old is not None:
+        keep_old(dest)
 
     if mode == "skip":
         return duplicate_action(

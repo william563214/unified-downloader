@@ -116,7 +116,7 @@ function pathList(paths: string[]): string {
 /** files "delete entry and files" left on disk; empty when there are none */
 export function keptFilesNote(paths: string[] = []): string {
   if (paths.length === 0) return "";
-  return `以下檔案沒有刪除，因為不是所選條目下載的，或還有其他條目在用：${pathList(paths)}`;
+  return `以下檔案沒有刪除，因為不是所選條目下載的、下載後內容有變，或還有其他條目在用：${pathList(paths)}`;
 }
 
 /** why some selected repair items were not queued again */

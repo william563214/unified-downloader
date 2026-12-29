@@ -15,6 +15,7 @@ import pytest
 from udl import cli
 from udl.config import udl_config
 from udl.extractors.base import extract_result, extracted_file
+from udl.extractors.external.mega import mega_extractor
 from udl.metadata import item_metadata
 from udl.repair import apply_repair_actions, scan_repair
 from udl.rules import parse_rules
@@ -187,7 +188,101 @@ def test_requeue_is_not_offered_for_an_nfo(conn, tmp_path):
     assert run_job(conn, out, result["ok"][0]["queue"]["id"], ["v.mp4"]) == set()
 
 
+@pytest.mark.parametrize("other", [("T.m4a", 5), ("T.mp4", 5)])
+def test_another_version_of_an_item_is_not_a_copy(conn, tmp_path, other):
+    def add(job_id, name, size, mode="skip"):
+        meta = item_metadata(site="x", item_id="v1")
+        result = extract_result(
+            site="x", title="T", files=[extracted_file(url="u", name=name, metadata=meta)]
+        )
+        skip, overrides, _, _ = prepare_download(
+            conn, job_id=job_id, url="u", output_dir=tmp_path, result=result,
+            on_duplicate=mode, config=udl_config(),
+        )  # fmt: skip
+        dest = overrides.get(0, tmp_path / name)
+        if not skip:
+            dest.write_bytes(b"x" * size)
+        finalize_download(
+            conn, job_id=job_id, result=result, output_dir=tmp_path, ok=1, failed=0,
+            skip_indexes=skip, file_dest_overrides=overrides,
+        )  # fmt: skip
+        return skip
+
+    add("a", "T.mp4", 9)
+    add("b", other[0], other[1], mode="rename")
+    (tmp_path / "T.mp4").unlink()
+    fixed = apply_repair_actions(conn, action="requeue", issues=scan(conn))
+    # the site may have another size by now; the entry is settled all the same
+    assert add(fixed["ok"][0]["queue"]["id"], "T.mp4", 8) == set()
+    assert (tmp_path / "T.mp4").is_file()
+    assert scan(conn) == []
+
+
+def test_link_is_fetched_again_once_the_named_copy_is_gone_too(conn, tmp_path):
+    def job(job_id):
+        meta = item_metadata(site="x", item_id="v1")
+        record_job_started(
+            conn, job_id=job_id, site="x", source_url="u", output_dir=tmp_path, metadata=meta
+        )
+        path = tmp_path / f"{job_id}.bin"
+        path.write_text("x")
+        record_file_done(
+            conn, job_id=job_id, site="x", file_id=f"{job_id}:0", name="f.bin", path=path,
+            item_id="v1",
+        )  # fmt: skip
+        record_job_finished(conn, job_id=job_id, status="done", ok=1, failed=0)
+        return path
+
+    job("a").unlink()
+    job("b")
+    assert apply_repair_actions(conn, action="requeue", job_ids=["a"])["skipped"]
+    delete_history(conn, ["b"], delete_files=True)
+    assert find_duplicate(conn, site="x", item_id="v1") is None
+
+
+def test_items_an_older_version_skipped_with_a_folder_as_path(conn, tmp_path):
+    out = tmp_path / "out"
+    run_job(conn, out, "a", ["0.bin"])
+    run_job(conn, tmp_path / "elsewhere", "b", ["0.bin"])
+    record_file_done(
+        conn, job_id="b", site="mega", file_id="b:1", name="1.bin", path=out,
+        status="skipped", item_id="h-1.bin", size=10,
+    )  # fmt: skip
+    assert run_job(conn, out, "c", ["0.bin", "1.bin"]) == {0}
+
+
 # --- the external MEGA tool leaves no file row ---
+
+
+def test_links_into_one_mega_folder_are_different_items(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr("udl.extractors.external.mega.find_mega_tool", lambda *_: None)
+    base = "https://mega.nz/folder/Fold1234#abcdefghijklmnopqrstuv"
+    links = [base, f"{base}/file/AAAA1111", f"{base}/file/BBBB2222", f"{base}/folder/CCCC3333"]
+    old = "https://mega.nz/#F!Fold1234!abcdefghijklmnopqrstuv"
+    links += [f"{old}!DDDD4444", f"{old}?EEEE5555"]
+    # what an older version stored for a link into the folder
+    meta = item_metadata(site="mega", item_id="Fold1234", canonical_url=f"{base}/file/OLD")
+    record_job_started(
+        conn, job_id="old", site="mega", source_url=f"{base}/file/OLD", output_dir=tmp_path,
+        metadata=meta,
+    )  # fmt: skip
+    record_job_finished(conn, job_id="old", status="done", ok=1, failed=0)
+
+    def add(url, job_id):
+        result = mega_extractor().resolve(url)
+        skip, overrides, known, _ = prepare_download(
+            conn, job_id=job_id, url=url, output_dir=tmp_path, result=result,
+            config=udl_config(),
+        )  # fmt: skip
+        finalize_download(
+            conn, job_id=job_id, result=result, output_dir=tmp_path, ok=1, failed=0,
+            skip_indexes=skip, file_dest_overrides=overrides,
+        )  # fmt: skip
+        return known
+
+    for turn, known in enumerate([False, True, True]):
+        assert [add(u, f"{turn}-{i}") for i, u in enumerate(links)] == [known] * len(links)
+    assert add(f"{base}/file/OLD", "again") is True
 
 
 @pytest.mark.parametrize("kind", ["file", "folder"])
@@ -257,6 +352,39 @@ def test_deleting_a_failed_entry_keeps_a_file_put_there_later(conn, tmp_path):
     result = delete_history(conn, ["a"], delete_files=True)
     assert (result["removed_files"], result["kept_files"]) == ([], [str(path)])
     assert path.read_text() == "mine"
+
+
+@pytest.mark.parametrize("spelling", ["case", "unicode", "link"])
+def test_a_file_named_in_two_spellings_has_one_owner(conn, tmp_path, spelling):
+    out = tmp_path / "out"
+    out.mkdir()
+    first, second = out / "V.bin", out / "v.bin"
+    if spelling == "unicode":
+        first, second = out / "\u304c.bin", out / "\u304b\u3099.bin"
+    if spelling == "link":
+        (tmp_path / "link").symlink_to(out)
+        first, second = tmp_path / "link/v.bin", out / "v.bin"
+    second.write_text("b")
+    if not first.exists():
+        pytest.skip("this disk tells the two names apart")
+    for job_id, path in (("a", first), ("b", second)):
+        record_job_started(
+            conn, job_id=job_id, site="x", source_url="u", output_dir=out, metadata=None
+        )
+        record_file_done(
+            conn, job_id=job_id, site="x", file_id=f"{job_id}:0", name=path.name, path=path
+        )
+    assert delete_history(conn, ["a"], delete_files=True)["kept_files"] == [str(first)]
+    assert second.read_text() == "b"
+
+
+def test_a_file_that_replaced_the_download_is_kept(conn, tmp_path):
+    out = tmp_path / "out"
+    run_job(conn, out, "j", ["a.bin"])
+    (out / "a.bin").write_text("mine")
+    result = delete_history(conn, ["j"], delete_files=True)
+    assert (result["removed_files"], result["kept_files"]) == ([], [str(out / "a.bin")])
+    assert (out / "a.bin").read_text() == "mine"
 
 
 def test_failed_entry_does_not_keep_the_file_of_another(conn, tmp_path):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from udl.checksum import checksum_result, expected_checksum
 from udl.config import load_config, udl_config
 from udl.events import emitter
-from udl.extractors.base import extract_result
+from udl.extractors.base import extract_result, extracted_file
 from udl.metadata import item_metadata
 from udl.naming import (
     detect_media_type,
@@ -19,6 +20,7 @@ from udl.naming import (
     resolve_output_path,
     sanitize_component,
     sanitize_relative_path,
+    unique_path,
 )
 from udl.postprocess.chain import (
     chain_options,
@@ -63,7 +65,7 @@ class _destination_picker:
         *,
         replace: bool = False,
     ) -> None:
-        """`replace`: files on disk are downloaded again, so their names are free."""
+        """`replace`: a file may take the place its own earlier download has."""
         self._conflict = conflict
         self._claims = claims
         self._replace = replace
@@ -105,7 +107,9 @@ class _destination_picker:
         n = self._last.get(base, 0)
         while True:
             candidate = path.with_name(f"{path.stem} ({n}){path.suffix}") if n else path
-            may_exist = self._replace or (self._conflict == "overwrite" and not n)
+            # a numbered name was never asked for: whoever has it keeps it
+            mine = self._replace and self._owners.get(self._key(candidate)) == idx
+            may_exist = mine or (self._conflict == "overwrite" and not n)
             on_disk = candidate.is_dir() if may_exist else candidate.exists()
             if not on_disk and is_free(candidate):
                 self._last[base] = n
@@ -354,6 +358,7 @@ def prepare_download(
             size=f.size,
             job_id=job_id,
             file_id=f"{job_id}:{idx}",
+            keep_old=lambda path, f=f: _set_aside(f, path),
         )
         if action.dest is not None and action.dest != dest:
             dest = picker.pick(idx, action.dest)
@@ -365,6 +370,8 @@ def prepare_download(
         if existing_path and Path(existing_path).is_file():
             # external tools fetch it again; place_file drops that copy
             overrides[idx] = Path(existing_path)
+        elif existing_path:
+            picker.keep(idx, dest)  # an external tool may fetch it again
         picker.keep(idx, existing_path or dest)
         # a new name or folder alone does not make a file a duplicate
         if emit and action.hit is not None:
@@ -406,6 +413,36 @@ def prepare_download(
     return skip_indexes, overrides, all_skipped, fetched
 
 
+def _is_unchanged(path: Path, size: int | None) -> bool:
+    """false when another file has taken the place of the one in history."""
+    return size is not None and path.is_file() and path.stat().st_size == size
+
+
+def _set_aside(f: extracted_file, dest: Path) -> None:
+    """keep the file that is about to be overwritten until the new one is there."""
+    old = dest.with_name(f"{dest.name}.udl-old")
+    if dest.is_file():
+        old = unique_path(old)
+        dest.rename(old)
+    elif not old.is_file():  # else: left by a run that was killed
+        return
+    f.meta["replaced"] = (dest, old)
+
+
+def _settle_replaced(f: extracted_file, new: Path | None) -> None:
+    """delete the overwritten file when `new` took its place, or put it back."""
+    dest, old = f.meta.pop("replaced", (None, None))
+    if old is None:
+        return
+    try:
+        if new == dest and dest.is_file():
+            old.unlink(missing_ok=True)
+        else:
+            old.rename(unique_path(dest))
+    except OSError as exc:
+        print(f"warning: the previous file is still at {old}: {exc}", file=sys.stderr)
+
+
 def _recorded_paths(
     conn: sqlite3.Connection, result: extract_result, planned: dict[int, Path]
 ) -> dict[int, Path]:
@@ -417,9 +454,15 @@ def _recorded_paths(
             continue
         row = conn.execute(
             """
-            select path from history_files
+            select path, size from history_files f
             where site = ? and item_id = ? and path is not null
               and (status = 'done' or (status = 'skipped' and sha256 is not null))
+              and not exists (  -- replaced by another item since then
+                select 1 from history_files n
+                where n.path = f.path and n.item_id is not f.item_id
+                  and n.status in ('done', 'downloaded')
+                  and (n.updated_at, n.id) > (f.updated_at, f.id)
+              )
             order by updated_at desc, id desc
             limit 1
             """,
@@ -428,6 +471,8 @@ def _recorded_paths(
         if row is None:
             continue
         path = Path(row["path"])
+        if path.exists() and not _is_unchanged(path, row["size"]):
+            continue
         if is_numbered_copy(path, plan):
             out[idx] = path
     return out
@@ -442,7 +487,7 @@ def _earlier_paths(
         for idx, f in enumerate(result.files)
     }
     rows = conn.execute(
-        "select file_id, item_id, path from history_files"
+        "select file_id, item_id, path, size from history_files"
         # no size: the download failed, so a file there now is not ours
         " where job_id = ? and path is not null and size is not null",
         (job_id,),
@@ -450,7 +495,7 @@ def _earlier_paths(
     out: list[tuple[int, str]] = []
     for row in rows:
         idx, item_id = ids.get(row["file_id"], (-1, None))
-        if Path(row["path"]).is_file():
+        if Path(row["path"]).is_file() and _is_unchanged(Path(row["path"]), row["size"]):
             out.append((idx if row["item_id"] == item_id else -1, row["path"]))
     return out
 
@@ -517,6 +562,8 @@ def finalize_download(
     for idx, f in enumerate(result.files):
         if idx in skip_indexes:
             continue
+        # an external tool found a file it did not write
+        found = bool(f.meta.get("found"))
         dest_dir = output_dir / f.relative_dir if f.relative_dir else output_dir
         dest = file_dest_overrides.get(idx, dest_dir / f.name)
         file_meta = f.metadata or result.metadata
@@ -568,11 +615,15 @@ def finalize_download(
                 name=f.name,
                 path=dest,
                 # "downloaded": a resumed job still has to post-process it
-                status="downloaded" if cancelled or unprocessed else "done",
+                status="skipped"
+                if found
+                else "downloaded"
+                if cancelled or unprocessed
+                else "done",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
                 metadata=file_meta,
-                compute_hash=True,
+                compute_hash=not found,
             )
         elif _archive_was_deleted(file_meta, dest):
             record_file_done(
@@ -605,6 +656,9 @@ def finalize_download(
                 metadata=file_meta,
                 compute_hash=False,
             )
+
+        complete = failure is None and idx not in failed_indexes
+        _settle_replaced(f, dest if complete else None)
 
     if cancelled:
         status = "cancelled"

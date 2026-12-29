@@ -199,6 +199,28 @@ def test_name_held_by_another_running_job_is_not_used(tmp_path):
     second.close()
 
 
+def test_processes_that_find_a_damaged_table_agree_on_one_owner(tmp_path):
+    code = (
+        "import sys, time; from udl.store.claims import live_claims\n"
+        "c = live_claims(); print('ready', flush=True); sys.stdin.readline()\n"
+        "print(c.take('x'), c._broken, flush=True); sys.stdin.readline(); c.close()"
+    )
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "text": True}
+    folder = live_claims()._folder
+    folder.mkdir(parents=True)
+    for _ in range(4):
+        (folder / "claims.sqlite3").write_bytes(b"not a database" * 400)
+        procs = [subprocess.Popen([sys.executable, "-c", code], **pipes) for _ in range(4)]
+        assert [p.stdout.readline().strip() for p in procs] == ["ready"] * 4
+        for p in procs:
+            p.stdin.write("\n")
+            p.stdin.flush()
+        answers = sorted(p.stdout.readline().strip() for p in procs)
+        for p in procs:
+            p.communicate("\n")
+        assert answers == ["False False"] * 3 + ["True False"]
+
+
 def test_claims_of_a_killed_process_are_free(tmp_path):
     code = (
         "import time; from udl.store.claims import live_claims\n"
@@ -497,3 +519,58 @@ def test_a_failed_file_skipped_by_a_rule_is_not_downloaded(fake_site):
     assert fake_site.run(job="k", cfg={"rules": [skip]})[0] == 0
     row = fake_site.db().execute("select path from history_files where job_id = 'k'").fetchone()
     assert row[0] == str(fake_site.out / "v.bin")
+
+
+to_img = {"extension_rules": [{"extension": "jpg", "target_folder": "Img"}]}
+
+
+@pytest.mark.parametrize("fail", [set(), {0, 1}])
+def test_overwrite_only_replaces_the_name_it_was_asked_for(fake_site, fail):
+    img = fake_site.out / "Img"
+    img.mkdir(parents=True)
+    (img / "1.jpg").write_text("old")
+    (img / "1 (1).jpg").write_text("mine")
+    fake_site.result = lambda: album("a/1.jpg", "b/1.jpg")
+    fake_site.fail = fail
+    fake_site.run("--on-duplicate", "overwrite", cfg=to_img)
+    files = {p.name: p.read_text() for p in img.iterdir()}
+    if fail:
+        assert files == {"1.jpg": "old", "1 (1).jpg": "mine"}
+    else:
+        assert files == {"1.jpg": "x", "1 (1).jpg": "mine", "1 (2).jpg": "x"}
+
+
+def test_overwrite_keeps_what_replaced_an_earlier_download(fake_site):
+    fake_site.result = lambda: album("a/1.jpg", "b/1.jpg")
+    args = ("--on-duplicate", "overwrite")
+    fake_site.run(*args, cfg=to_img)
+    (fake_site.out / "Img/1 (1).jpg").write_text("mine now")
+    for job in ("j", "k"):
+        fake_site.run(*args, job=job, cfg=to_img)
+        assert (fake_site.out / "Img/1 (1).jpg").read_text() == "mine now"
+
+
+def test_the_file_to_overwrite_survives_a_killed_job(fake_site, tmp_path):
+    fake_site.out.mkdir()
+    old = fake_site.out / "a.bin"
+    old.write_text("old")
+    fake_site.result = lambda: album("a.bin")
+    conn = connect(tmp_path / "t.sqlite3")
+    prepare_download(  # nothing after this: killed
+        conn, job_id="j", url="u", output_dir=fake_site.out, result=album("a.bin"),
+        on_duplicate="overwrite", config=udl_config(),
+    )  # fmt: skip
+    assert [p.read_text() for p in fake_site.out.iterdir()] == ["old"]
+    fake_site.fail = {0}
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 1
+    assert {p.name: p.read_text() for p in fake_site.out.iterdir()} == {"a.bin": "old"}
+
+
+def test_an_nfo_of_the_user_is_kept(fake_site):
+    fake_site.out.mkdir()
+    (fake_site.out / "a.nfo").write_text("mine")
+    fake_site.result = lambda: album("a.mp4", "b.mp4")
+    for _ in range(2):  # its own one may be written again
+        assert fake_site.run("--write-nfo", "--on-duplicate", "overwrite")[0] == 0
+    assert (fake_site.out / "a.nfo").read_text() == "mine"
+    assert (fake_site.out / "b.nfo").is_file()

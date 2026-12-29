@@ -64,6 +64,22 @@ def _media_candidates(
     return out
 
 
+def _existing_file_of_others(
+    conn: sqlite3.Connection | None, paths: list[Path]
+) -> Path | None:
+    """the first of these files that history does not know as made by this step."""
+    for path in paths:
+        if not path.exists():
+            continue
+        made = conn is not None and conn.execute(
+            "select 1 from history_files where path = ? and role is not null and size = ?",
+            (str(path), path.stat().st_size),
+        ).fetchone()
+        if not made:
+            return path
+    return None
+
+
 def run_postprocess(
     result: extract_result,
     output_dir: Path,
@@ -114,7 +130,17 @@ def run_postprocess(
         file_meta = extracted.metadata or result.metadata or item_metadata(site=site)
         media_file_id = f"{job_id}:{idx}"
 
-        if opts.nfo_enabled_for(site):
+        kept_nfo = _existing_file_of_others(conn, [media_path.with_suffix(".nfo")])
+        if opts.nfo_enabled_for(site) and kept_nfo and emit:
+            emit.postprocess(
+                job=job_id,
+                file=media_file_id,
+                step="nfo",
+                path=str(kept_nfo),
+                message="kept the nfo that was there already",
+                ok=True,
+            )
+        if opts.nfo_enabled_for(site) and kept_nfo is None:
             try:
                 if emit:
                     emit.postprocess(
@@ -168,8 +194,13 @@ def run_postprocess(
                         code=getattr(exc, "code", None) or "nfo_failed",
                     )
 
+        stem = "folder" if opts.cover_naming == "folder" else f"{media_path.stem}-poster"
         cover_path: Path | None = None
         if opts.cover_enabled_for(site):
+            cover_path = _existing_file_of_others(
+                conn, [media_path.with_name(stem + ext) for ext in (".jpg", ".jpeg", ".png")]
+            )
+        if opts.cover_enabled_for(site) and cover_path is None:
             try:
                 naming = opts.cover_naming
                 parent_key = str(media_path.parent.resolve())

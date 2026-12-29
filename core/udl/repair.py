@@ -546,7 +546,14 @@ def _is_copy(row: sqlite3.Row, other: sqlite3.Row, damaged_ids: set[int]) -> boo
         return False
     if row["item_id"] is None and other["name"] != row["name"]:
         return False  # files without an id share the URL of their folder
-    return not _is_damaged(other)
+    # the sound alone, or another quality, has the same id
+    if row["size"] is not None and other["size"] is not None and row["size"] != other["size"]:
+        return False
+    return _same_type(row, other) and not _is_damaged(other)
+
+
+def _same_type(row: sqlite3.Row, other: sqlite3.Row) -> bool:
+    return Path(row["path"]).suffix.lower() == Path(other["path"]).suffix.lower()
 
 
 def _forget_damaged_files(
@@ -593,7 +600,19 @@ def _is_replaced(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
     """an entry that failed or was re-queued, with an intact copy by now."""
     if row["status"] != "error" or row["role"] or not row["path"]:
         return False
-    return any(_is_copy(row, other, set()) for other in _same_file_rows(conn, row))
+    return any(
+        _is_copy(row, other, set())
+        # fetched after that, so any size is what the site has now
+        or (
+            other["id"] > row["id"]
+            and other["updated_at"] >= row["updated_at"]
+            and (
+                (other["path"] == row["path"] and not _is_damaged(other))
+                or _is_copy({**dict(row), "size": None}, other, set())
+            )
+        )
+        for other in _same_file_rows(conn, row)
+    )
 
 
 def requeue_job(

@@ -736,7 +736,10 @@ def _reader(stream: IO[str], sink: list[str], on_chunk) -> None:
     try:
         for line in stream:
             sink.append(line.rstrip("\n"))
-            on_chunk(line.rstrip("\n"))
+            try:
+                on_chunk(line.rstrip("\n"))
+            except Exception as exc:  # noqa: BLE001 — unread output blocks the tool
+                print(f"warning: tool output not handled: {exc}", file=sys.stderr)
     except OSError:
         return
 
@@ -1063,7 +1066,10 @@ class gallerydl_extractor(external_extractor):
         # path a page was announced with; its extension may be corrected later
         announced: dict[tuple[str, ...], str] = {}
 
-        def finish(path: str) -> None:
+        # versions before 1.32 do not know the path when they announce a file
+        unnamed: tuple[str, str, str, int | None] | None = None
+
+        def finish(path: str, *, fetched: bool | None = True) -> None:
             """one file is complete: put it where it was planned and report it."""
             if path in finished:
                 return
@@ -1072,11 +1078,19 @@ class gallerydl_extractor(external_extractor):
             final = Path(path)
             if idx is not None:
                 final = place_file(
-                    final, idx, result, output_dir, file_dest_overrides, skip_indexes
+                    final,
+                    idx,
+                    result,
+                    output_dir,
+                    file_dest_overrides,
+                    skip_indexes,
+                    fetched=fetched,
                 )
+            again = idx is not None and result.files[idx].meta.get("fetched_again")
             if skip_indexes and idx in skip_indexes:
-                refetched.add(path)
-                return
+                refetched.add(path)  # counted as skipped already
+                if not again:
+                    return
             if emit:
                 emit.done(job=job, file=fid, path=str(final))
 
@@ -1097,14 +1111,26 @@ class gallerydl_extractor(external_extractor):
 
         def handle_output(line: str) -> None:
             """only our own lines name files; everything else may quote the site."""
+            nonlocal unnamed
             event = _parse_print_line(line)
             if event is None:
+                with state_lock:
+                    # the tool prints the plain path as soon as a file is complete
+                    if line not in pending and unnamed and Path(line).is_file():
+                        name, gid, num, size = unnamed
+                        announce(line, name, gid=gid, num=num, size=size)
+                    if line in pending:
+                        unnamed = None
+                        finish(line)
+                        return
                 handle_log(line)
-                return
-            if cancel is not None and cancel.is_set():
                 return
             kind, path, name, gid, num, size = event
             with state_lock:
+                if not path:
+                    if kind == "file":
+                        unnamed = (name, gid, num, size)
+                    return
                 announce(path, name, gid=gid, num=num, size=size)
                 if kind == "after" and path in pending:
                     finish(path)
@@ -1165,9 +1191,9 @@ class gallerydl_extractor(external_extractor):
             t_out.join(timeout=5)
             t_err.join(timeout=5)
             with state_lock:
-                # no "after" line seen (old version, UNC path)
+                # stopped before the tool said that these are complete
                 for path in [p for p in pending if Path(p).is_file()]:
-                    finish(path)
+                    finish(path, fetched=None)
 
         if cancel is not None and cancel.is_set():
             raise InterruptedError("cancelled")
@@ -1202,15 +1228,17 @@ def _print_format(event: str) -> str:
 
 
 def _parse_print_line(line: str) -> tuple[str, str, str, str, str, int | None] | None:
-    """(event, path, name, id, num, size) of a line `_print_format` asked for."""
+    """(event, path, name, id, num, size) of a line `_print_format` asked for.
+
+    The path is empty for versions of the tool that do not tell it.
+    """
     if not line.startswith(('["file",', '["after",')):
         return None
     try:
         event, path, name, ext, gid, num, size = json.loads(line)
     except ValueError:
         return None
-    if not isinstance(path, str) or not path:
-        return None
+    path = path if isinstance(path, str) else ""
     name = f"{name}.{ext}" if name is not None and ext else str(name or Path(path).name)
     gid, num = ("" if v is None else str(v) for v in (gid, num))
     return event, path, name, gid, num, _int_or_none(size)

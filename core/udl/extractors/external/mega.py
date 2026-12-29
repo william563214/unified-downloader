@@ -189,6 +189,13 @@ def parse_link(url: str) -> link_info | None:
     return None
 
 
+def _node_handle(info: link_info) -> str:
+    """the file or folder a link means; links into one folder share its handle."""
+    inner = re.findall(r"/(?:file|folder)/([\w-]+)", unquote(info.url))
+    legacy = re.search(r"#F![\w-]+![\w-]+[!?]([\w-]+)", unquote(info.url))
+    return legacy.group(1) if legacy else inner[-1] if inner else info.handle
+
+
 def find_mega_tool(explicit: str | Path | None = None) -> mega_tool:
     """prefer megatools then mega-get; raise mega_tool_missing_error."""
     if explicit:
@@ -508,7 +515,7 @@ class mega_extractor(external_extractor):
         # item_id is the MEGA node handle dedupe also requires size see duplicates.py
         meta = item_metadata(
             site=self.site,
-            item_id=info.handle,
+            item_id=_node_handle(info),
             canonical_url=info.url,
             title=title,
             collection=title if info.kind == "folder" else None,

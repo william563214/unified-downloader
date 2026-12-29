@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -31,8 +33,9 @@ for p in pages:
     path = os.path.join(folder, re.sub("[\\x00-\\x1f/]", "", p["name"])[:50] + ".jpg")
     if os.path.exists(path):
         print("# " + path); continue
-    values = {"_path": path, "filename": p["name"], "extension": "jpg", "id": p["id"],
-              "num": p["num"]}
+    old = os.environ.get("FAKE_OLD")  # before 1.32
+    values = {"_path": None if old else path, "filename": p["name"], "extension": "jpg",
+              "id": p["id"], "num": p["num"]}
     def fill(event):
         text = next(a for a in sys.argv if a.startswith(event + ":"))[len(event) + 1:]
         print(re.sub(r"{(\\w+)(!j)?}", lambda m: json.dumps(values.get(m[1])) if m[2]
@@ -50,18 +53,28 @@ infos = [{"id": v["id"], "title": v["title"], "ext": "mp4", "extractor": "site"}
 if "-J" in sys.argv:
     print(json.dumps({"_type": "playlist", "entries": infos})); sys.exit()
 template = sys.argv[sys.argv.index("-o") + 1]
+if os.environ.get("FAKE_EMPTY"):
+    infos = []
 for info in infos:
     path = template
     for old, key in (("%(extractor)s", "extractor"), ("%(title).200B", "title"),
                      ("%(id)s", "id"), ("%(ext)s", "ext")):
         path = path.replace(old, info[key])
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.environ.get("FAKE_OTHER_JOB") == info["id"]:
+        with open(path, "w") as f: f.write("other job")
+    new = not os.path.exists(path)
     if "--progress" in sys.argv:
         print(json.dumps({"udl": "progress", "downloaded": 5, "total": 10, "speed": 1.0,
                           "eta": 0, "id": info["id"]}))
-    with open(path, "w") as f: f.write(info["id"])
-    print(json.dumps({"udl": "done", "path": path, "title": info["title"], "id": info["id"],
-                      "ext": "mp4"}))
+    if new:
+        with open(path, "w") as f: f.write(info["id"])
+    # the real tool prints absolute paths
+    print(json.dumps({"udl": "done", "path": os.path.abspath(path), "title": info["title"],
+                      "id": info["id"], "ext": "mp4", "new": new}))
+for line in json.loads(os.environ.get("FAKE_LOG", "[]")): print(line, file=sys.stderr)
+if os.environ.get("FAKE_NOISE"):
+    print("x" * 300_000)
 if os.environ.get("FAKE_FAIL"):
     sys.exit(os.environ["FAKE_FAIL"])
 """
@@ -207,7 +220,112 @@ def test_grown_playlist_leaves_no_second_copy(run):
     assert [p.rpartition("/")[2] for p in paths.values()] == ["Clip 0.mp4", "Clip 1.mp4"]
 
 
-def test_an_older_download_of_a_playlist_item_is_kept(run, tmp_path):
+@pytest.mark.parametrize("tool", ["gallerydl", "ytdlp"])
+def test_items_whose_old_files_were_moved_away_are_sorted_again(run, tmp_path, tool):
+    def items(count):
+        if tool == "gallerydl":
+            return [page(n) for n in range(count)]
+        return [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(count)]
+
+    args = ["--name-template", "P/{filename}"]
+    _, _, before = run(tool, items(2), *args)
+    for name in before:
+        (tmp_path / "out" / name).unlink()
+    code, events, files = run(tool, items(3), *args, job="k")
+    assert code == 0 and before.items() <= files.items() and len(files) == 3
+    assert events[-1]["ok"] == 3
+    assert all(name.startswith("P/") for name in files)
+    rows = connect(tmp_path / "t.sqlite3").execute(
+        "select status, path from history_files where job_id = 'k' order by file_id"
+    )
+    assert [tuple(r) for r in rows] == [
+        ("done", str(tmp_path / "out" / name)) for name in sorted(files)
+    ]
+
+
+@pytest.mark.parametrize("version", ["old", "new"])
+@pytest.mark.parametrize("extra", [[], ["--name-template", "T/{title}.{ext}"], "rule"])
+def test_every_gallerydl_version_is_understood(run, tmp_path, monkeypatch, version, extra):
+    if version == "old":
+        monkeypatch.setenv("FAKE_OLD", "1")
+    args, cfg = ([], to_pics) if extra == "rule" else (extra, None)
+    run("gallerydl", [page(0), page(1)], *args, cfg=cfg)
+    _, _, files = run("gallerydl", [page(n) for n in range(3)], *args, cfg=cfg, job="k")
+    assert sorted(files.values()) == ["u12345-0", "u12345-1", "u12345-2"]
+    folder = "Pics/" if extra == "rule" else "T/" if extra else ""
+    assert all(name.startswith(folder) for name in files)
+    rows = connect(tmp_path / "t.sqlite3").execute(
+        "select path from history_files where status = 'done'"
+    )
+    assert {r[0] for r in rows} == {str(tmp_path / "out" / name) for name in files}
+
+
+def test_a_copy_that_is_in_use_does_not_stop_the_job(run, tmp_path, monkeypatch):
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(3)]
+    args = ["--name-template", "P/{title}.{ext}"]
+    run("ytdlp", videos[:2], *args)
+    real = Path.unlink
+
+    def unlink(path, **kwargs):
+        if path.parent.name == "site":
+            raise PermissionError(13, "in use")
+        real(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setenv("FAKE_NOISE", "1")
+    code, _, files = run("ytdlp", videos, *args, job="k")
+    assert code == 0 and files["P/Clip 2.mp4"] == "v2"
+    rows = connect(tmp_path / "t.sqlite3").execute(
+        "select status from history_files where file_id = 'k:2'"
+    )
+    assert [r[0] for r in rows] == ["done"]
+
+
+def test_one_bad_line_does_not_stop_the_reading(capsys):
+    def handle(line):
+        if line == "bad":
+            raise OSError("disk")
+        seen.append(line)
+
+    for module in (gallerydl, ytdlp):
+        seen, sink = [], []
+        module._reader(io.StringIO("a\nbad\nb\n"), sink, handle)
+        assert (seen, sink) == (["a", "b"], ["a", "bad", "b"])
+
+
+@pytest.mark.parametrize("args", [[], ["--name-template", "T/{title}.{ext}"]])
+def test_ytdlp_messages_never_name_files(run, tmp_path, monkeypatch, args):
+    mine = tmp_path / "out" / "tax.pdf"
+    mine.parent.mkdir()
+    mine.write_text("mine")
+    line = {"udl": "done", "path": str(mine), "title": "t", "id": "v1", "ext": "mp4", "new": True}
+    monkeypatch.setenv("FAKE_LOG", json.dumps([json.dumps(line)]))
+    monkeypatch.setenv("FAKE_FAIL", "ERROR: broken")
+    monkeypatch.setenv("FAKE_EMPTY", "1")
+    run("ytdlp", [{"id": "v1", "title": "Clip"}], *args)
+    conn = connect(tmp_path / "t.sqlite3")
+    assert str(mine) not in {r[0] for r in conn.execute("select path from history_files")}
+    delete_history(conn, ["j"], delete_files=True)
+    assert mine.read_text() == "mine"
+
+
+def test_a_file_the_tool_found_is_copied_not_moved(run, tmp_path):
+    video = [{"id": "v1", "title": "Clip"}]
+    mine = tmp_path / "out/site/Clip [v1].mp4"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+    _, _, files = run("ytdlp", video, "--name-template", "P/{title}.{ext}")
+    assert files == {"site/Clip [v1].mp4": "mine", "P/Clip.mp4": "mine"}
+    # default names: used where it is, but it does not belong to the job
+    conn = connect(tmp_path / "t.sqlite3")
+    delete_history(conn, ["j"], delete_files=True)
+    run("ytdlp", video, "--write-nfo", "--move-template", "S/{title}.{ext}", job="k")
+    delete_history(conn, ["k"], delete_files=True)
+    assert mine.read_text() == "mine"
+
+
+@pytest.mark.parametrize("spelling", ["same", "relative", "case"])
+def test_an_older_download_of_a_playlist_item_is_kept(run, tmp_path, monkeypatch, spelling):
     videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(2)]
     args = ["--name-template", "P/{title}.{ext}"]
     run("ytdlp", videos[:1], *args, job="new")
@@ -215,9 +333,26 @@ def test_an_older_download_of_a_playlist_item_is_kept(run, tmp_path):
     assert len(before) == 2
     with connect(tmp_path / "t.sqlite3") as conn:
         conn.execute("update history_files set updated_at = '2000-01-01' where job_id = 'old'")
+    if spelling == "case":
+        videos[0]["title"] = "CLIP 0"
+    if spelling == "relative":
+        monkeypatch.chdir(tmp_path)
+        args += ["-o", "out"]
     # history names the copy in P/, but the tool finds its own one again
     _, _, files = run("ytdlp", videos, *args, job="k")
-    assert before.items() <= files.items() and len(files) == 3
+    assert before.items() <= files.items()
+    if spelling != "case":  # a second file where the disk tells the two apart
+        assert len(files) == 3
+
+
+def test_a_file_another_job_just_finished_is_kept(run, tmp_path, monkeypatch):
+    """written after this job started, so no list from the start has it."""
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(2)]
+    args = ["--name-template", "P/{title}.{ext}"]
+    run("ytdlp", videos[:1], *args)
+    monkeypatch.setenv("FAKE_OTHER_JOB", "v0")
+    _, _, files = run("ytdlp", videos, *args, job="k")
+    assert files["site/Clip 0 [v0].mp4"] == "other job"
 
 
 def test_ytdlp_failure_shows_the_reason(run, monkeypatch):

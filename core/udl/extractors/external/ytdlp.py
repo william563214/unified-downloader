@@ -606,7 +606,10 @@ def _reader(stream: IO[str], sink: list[str], on_chunk) -> None:
     try:
         for line in stream:
             sink.append(line.rstrip("\n"))
-            on_chunk(line.rstrip("\n"))
+            try:
+                on_chunk(line.rstrip("\n"))
+            except Exception as exc:  # noqa: BLE001 — unread output blocks the tool
+                print(f"warning: tool output not handled: {exc}", file=sys.stderr)
     except OSError:
         return
 
@@ -829,7 +832,9 @@ class ytdlp_extractor(external_extractor):
         done_print = (
             "after_move:"
             '{"udl":"done","path":%(filepath|webpage_url)j,'
-            '"title":%(title|)j,"id":%(id|)j,"ext":%(ext|)j}'
+            '"title":%(title|)j,"id":%(id|)j,"ext":%(ext|)j,'
+            # false for a file that was there already
+            '"new":%(__real_download|null)j}'
         )
         cmd = [
             *tool.prefix,
@@ -855,7 +860,6 @@ class ytdlp_extractor(external_extractor):
         finished: set[str] = set()
         filled: set[int] = set()
         refetched: set[str] = set()
-        on_disk = set(output_dir.rglob("*")) if skip_indexes else set()
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         last_emit = 0.0
@@ -973,20 +977,20 @@ class ytdlp_extractor(external_extractor):
                             else:
                                 filled.add(idx)
                                 fid = f"{job}:{idx}"
-                                skipped_before = bool(skip_indexes and idx in skip_indexes)
-                                # yt-dlp also names files it left as they were
-                                if not (skipped_before and final in on_disk):
-                                    final = place_file(
-                                        final,
-                                        idx,
-                                        result,
-                                        output_dir,
-                                        file_dest_overrides,
-                                        skip_indexes,
-                                    )
-                                if skipped_before:
-                                    refetched.add(path_s)
-                                    return
+                                final = place_file(
+                                    final,
+                                    idx,
+                                    result,
+                                    output_dir,
+                                    file_dest_overrides,
+                                    skip_indexes,
+                                    fetched=obj.get("new") is True,
+                                )
+                                again = result.files[idx].meta.get("fetched_again")
+                                if skip_indexes and idx in skip_indexes:
+                                    refetched.add(path_s)  # counted as skipped already
+                                    if not again:
+                                        return
                             if emit:
                                 emit.done(job=job, file=fid, path=str(final))
                             return
@@ -1016,7 +1020,8 @@ class ytdlp_extractor(external_extractor):
         )
         t_err = Thread(
             target=_reader,
-            args=(proc.stderr, stderr_lines, handle_line),
+            # only for the error message: it quotes what the site sent
+            args=(proc.stderr, stderr_lines, lambda _line: None),
             daemon=True,
         )
         t_out.start()

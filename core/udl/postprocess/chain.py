@@ -595,7 +595,7 @@ def _run_move_step(
             state.moved_from = str(old)
             state.path = target
             # move sidecar artifacts that share the old stem in the same dir
-            _move_sidecars(old, target)
+            _move_sidecars(old, target, {a.path.name for a in state.artifacts})
             if emit is not None:
                 emit.postprocess(
                     job=job_id,
@@ -683,8 +683,8 @@ def _resolve_move_target(
     return rendered.absolute
 
 
-def _move_sidecars(old: Path, new: Path) -> None:
-    """move common sidecars that sat next to the media file."""
+def _move_sidecars(old: Path, new: Path, written: set[str]) -> None:
+    """move the sidecars this job has `written` next to the media file."""
     stem = old.stem
     parent = old.parent
     new_parent = new.parent
@@ -695,7 +695,7 @@ def _move_sidecars(old: Path, new: Path) -> None:
         parent / f"{stem}-poster.webp",
     ]
     for src in candidates:
-        if not src.is_file():
+        if src.name not in written or not src.is_file():
             continue
         dest = new_parent / src.name
         try:

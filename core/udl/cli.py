@@ -1780,6 +1780,9 @@ def _run_get(
     file_failures: dict[int, dict[str, Any]] = {}
 
     def _failed_downloads() -> set[int]:
+        for i, f in enumerate(result.files):
+            if f.meta.get("fetched_again"):
+                skip_indexes.discard(i)  # its old copy was gone; this one is new
         return {
             i for i in range(len(result.files)) if f"{job_id}:{i}" in emit.failed_files
         }
@@ -1930,7 +1933,9 @@ def _run_get(
             result,
             out,
             job_id=job_id,
-            skip_indexes=skip_indexes | failed_indexes,
+            skip_indexes=skip_indexes
+            | failed_indexes
+            | {i for i, f in enumerate(result.files) if f.meta.get("found")},
             file_dest_overrides=overrides,
             cli_checksum=cli_checksum,
             checksum_auto=checksum_auto,
