@@ -15,6 +15,7 @@ import pytest
 
 from udl.download import http, segmented
 from udl.download.http import download_file, download_item, download_options
+from udl.download.partial import part_info
 from udl.events import emitter
 from udl.extractors.direct import direct_extractor
 from udl.network import reset_global_tuner, retry_delay
@@ -204,7 +205,7 @@ def test_cleanup_and_overwrite_remove_the_state_files_too(tmp_path):
 
     leave()
     result = cleanup_partial_files([dest])
-    assert result["removed"] == [str(tmp_path / "f.bin.part")]
+    assert result["removed"] == [str(tmp_path / f"f.bin{s}") for s in (".part", ".aria2part")]
     assert files(tmp_path) == ["other.bin.part", "other.bin.part.udl-seg.json"]
 
     leave()
@@ -247,8 +248,8 @@ def test_part_of_another_file_is_never_continued(server, tmp_path, change):
 
 def test_part_larger_than_the_remote_file_starts_over(server, tmp_path):
     dest = tmp_path / "f.mp4"
-    drop_midway(server, dest)
-    server.data = os.urandom(1000)
+    drop_midway(server, dest, at=14 * 65_536)
+    server.data = os.urandom(800_000)
     fetch(server, dest, retries=1)
     assert dest.read_bytes() == server.data
 
@@ -432,7 +433,7 @@ def test_part_survives_a_200_that_is_not_the_file(server, tmp_path, answer, agai
 
 def test_small_error_text_is_not_a_finished_file(server, tmp_path):
     server.answers = [json_error] * 20
-    with pytest.raises(RuntimeError, match="instead of"):
+    with pytest.raises(RuntimeError, match="JSON"):
         fetch(server, tmp_path / "f.mp4", expected_size=size)
     assert files(tmp_path) == []
 
@@ -454,6 +455,40 @@ def test_part_with_an_etag_needs_one_in_the_answer(server, tmp_path, connections
     server.data, server.etag = os.urandom(size), None
     fetch(server, dest, connections=connections)
     assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize(
+    ("saved", "answer", "same"),
+    [
+        ((9, '"a"', "d1"), (9, 'W/"a"', "d2"), True),  # nodes differ in the date
+        ((9, '"a"', "d1"), (9, '"b"', "d1"), True),  # or in the ETag
+        ((9, '"a"', "d1"), (9, '"b"', "d2"), False),
+        ((9, '"a"', None), (9, '"b"', None), False),
+        ((9, None, "d1"), (9, None, "d2"), False),
+        ((9, '"a"', None), (9, None, None), False),
+        ((9, None, None), (9, None, None), True),
+        ((9, '"a"', "d1"), (8, '"a"', "d1"), False),
+        ((None, '"a"', None), (9, '"a"', None), True),
+        ((None, None, None), (9, '"a"', None), False),
+    ],
+)
+def test_same_version_rule(saved, answer, same):
+    assert part_info(*saved).matches(part_info(*answer)) is same
+
+
+@pytest.mark.parametrize("connections", [1, 4])
+def test_error_with_an_etag_is_not_a_new_version(server, tmp_path, connections):
+    dest = tmp_path / "f.bin"
+    if connections == 1:
+        drop_midway(server, dest)
+    else:
+        saved_segments(server, dest, done=1_000_000)
+    before = progress(dest)
+    text = {"Content-Type": "text/plain", "ETag": '"e"', "Accept-Ranges": "bytes"}
+    server.answers = [(200, text, b"link expired")] * 50
+    with pytest.raises(RuntimeError, match="remove f.bin.part"):
+        fetch(server, dest, connections=connections)
+    assert progress(dest) == before
 
 
 # --- multi-connection answers ---
@@ -560,3 +595,23 @@ def test_repair_finds_and_removes_aria2_leftovers(tmp_path):
     assert [i.path for i in partial] == [str(tmp_path / leftovers[0])]
     assert cleanup_partial_files([partial[0].path])["errors"] == []
     assert files(tmp_path) == ["db"]
+
+
+@pytest.mark.parametrize(
+    ("chosen", "kept"),
+    [
+        ("v.mp4.aria2part", ["v.mp4.part", "v.mp4.part.udl-seg.json"]),
+        ("v.mp4.part", ["v.mp4.aria2part", "v.mp4.aria2part.aria2"]),
+    ],
+)
+def test_cleanup_leaves_the_other_engines_file(tmp_path, chosen, kept):
+    for name in (
+        "v.mp4.aria2part", "v.mp4.aria2part.aria2", "v.mp4.part",
+        "v.mp4.part.udl-seg.json", "v.mp4.udl.segments.json",
+    ):  # fmt: skip
+        (tmp_path / name).touch()
+    if chosen.endswith(".aria2part"):
+        kept = [*kept, "v.mp4.udl.segments.json"]
+    result = cleanup_partial_files([tmp_path / chosen])
+    assert result["removed"] == [str(tmp_path / chosen)]
+    assert files(tmp_path) == sorted(kept)

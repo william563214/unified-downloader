@@ -32,12 +32,16 @@ from udl.download.segmented import (
     content_encoding,
     default_connections,
     download_file_segmented,
-    is_html_instead_of_file,
     is_much_smaller,
-    load_state,
+    is_page_instead_of_file,
+    is_text_answer,
     remote_file_changed,
+    response_info,
     retry_after_message,
+    saved_segments,
     state_path_for,
+    unexpected_page,
+    version_check,
 )
 from udl.events import emitter
 from udl.network import (
@@ -234,54 +238,61 @@ def _is_cancelled(cancel: Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
 
-def _response_info(response: Response, name: str) -> part_info:
-    """total and version of the remote file, from a 206 or a 200 response."""
-    headers = response.headers
-    total = headers.get("Content-Length")
-    if content_encoding(headers, name):
-        total = None  # counts compressed bytes
-    return part_info(
-        total=int(total) if total else None,
-        etag=headers.get("ETag"),
-        last_modified=headers.get("Last-Modified"),
-    )
-
-
-def _resumed_info(response: Response, part_size: int, name: str) -> part_info | None:
-    """what a 206 continues at ``part_size``; None when it is something else."""
-    match = re.fullmatch(
-        r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("Content-Range") or ""
-    )
-    if match is None or int(match[1]) != part_size:
-        return None
+def _resumed_info(
+    response: Response, part_size: int, name: str, saved: part_info
+) -> part_info | None:
+    """what a 206 continues at ``part_size``; None when it does not say so."""
     if content_encoding(response.headers, name):
         return None
-    info = _response_info(response, name)
-    info.total = int(match[2]) if match[2] != "*" else None
+    info = response_info(response, name)
+    sent = response.headers.get("Content-Range")
+    if sent:
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", sent)
+        if match is None or int(match[1]) != part_size:
+            return None
+        end = int(match[2]) + 1
+    else:
+        end = part_size + int(response.headers.get("Content-Length") or 0)
+        if end != saved.total:
+            return None
+    if info.total is None and saved.total is not None:
+        if end > saved.total:
+            return None  # a larger file
+        if end == saved.total:
+            info.total = end
     return info
 
 
-def _saved_total(tmp: Path) -> int | None:
-    """size of the remote file that ``tmp`` holds a part of."""
-    if not tmp.is_file():
-        return None
+def _saved_info(tmp: Path) -> part_info | None:
+    """the remote file that ``tmp`` holds a part of."""
     if state_path_for(tmp).is_file():
-        state = load_state(state_path_for(tmp))
-        return state.total if state else None
-    info = load_part_info(tmp)
-    return info.total if info else None
+        state = saved_segments(tmp)
+        return state.info() if state else None
+    return load_part_info(tmp) if tmp.is_file() and tmp.stat().st_size else None
 
 
-def _is_other_answer(
-    info: part_info, *, saved_total: int | None, expected_size: int | None
-) -> bool:
-    """true when a 200 is not the file but, say, an error text."""
-    if info.etag or info.last_modified:
-        return False  # a new version of the file
-    if saved_total is not None:
-        return info.total != saved_total
-    # sites may give a rounded size, so only a much smaller answer is wrong
-    return is_much_smaller(info.total, expected_size)
+def _refusal(
+    response: Response,
+    info: part_info,
+    saved: part_info | None,
+    *,
+    expected_size: int | None,
+    part_is_useless: bool,
+) -> str | None:
+    """why a 200 must not replace the saved part, or None when it is the file."""
+    got = "an unknown number of" if info.total is None else info.total
+    if saved is None or saved.total is None:
+        # sites may give a rounded or wrong size: only an error text is refused
+        if is_much_smaller(info.total, expected_size) and is_text_answer(response.headers):
+            return f"the server sent {got} bytes instead of {expected_size}"
+        return None
+    if saved.matches(info) or (
+        info.total is not None
+        and not is_much_smaller(info.total, saved.total)
+        and (info.has_version or part_is_useless)
+    ):
+        return None
+    return f"the server sent {got} bytes instead of {saved.total}"
 
 
 def _iter_body(response: Response, chunk_size: int, name: str) -> Iterator[bytes]:
@@ -341,8 +352,13 @@ def download_file(
     # multi-connection segmented path (falls back on SegmentedUnsupported)
     # callers (base/direct) set opts.segmented via should_use_segmented(site=...)
     conns = effective_connections(opts, item.url)
+    expected_size = item.expected_size or None  # some servers answer HEAD with 0
     # saved segments are finished here even when the host limit has dropped to one
-    if opts.segmented is True and (conns > 1 or state_path_for(tmp).is_file()):
+    # and a .part of the single connection is finished by a single connection
+    has_segments = state_path_for(tmp).is_file()
+    if opts.segmented is True and (
+        has_segments or (conns > 1 and _saved_info(tmp) is None)
+    ):
         for _ in range(2):
             try:
                 with active_download_guard():
@@ -360,7 +376,7 @@ def download_file(
                         cancel=cancel,
                         emit=emit,
                         headers=item.headers,
-                        expected_size=item.expected_size,
+                        expected_size=expected_size,
                         etag=item.etag,
                         last_modified=item.last_modified,
                         accept_ranges=item.accept_ranges,
@@ -380,21 +396,35 @@ def download_file(
                     session.close()
                 raise
 
+    def _version_check(saved: part_info) -> version_check:
+        return version_check(
+            session, item.url, dest.name, saved,
+            headers=item.headers, timeout=opts.timeout, cancel=cancel,
+        )  # fmt: skip
+
     last_error: Exception | None = None
     host = host_key_from_url(item.url)
     tuner = global_tuner()
     try:
         with active_download_guard():
+            # Saved bytes stay until the server really sends the file again.
+            from_start = False  # they cannot be continued
+            refused_range = False  # a 416 said so; it may be wrong
+            check: version_check | None = None
             attempt = 0
             while attempt < opts.retries:
                 if _is_cancelled(cancel):
                     raise InterruptedError("cancelled")
 
-                # Only continue a .part this path started and can check. Any other
-                # one stays until the server really sends the file again.
+                saved = _saved_info(tmp)
                 part_size = 0
-                if load_part_info(tmp) and not state_path_for(tmp).is_file():
-                    part_size = tmp.stat().st_size if tmp.is_file() else 0
+                if (
+                    saved is not None
+                    and saved != part_info()  # nothing to check an answer against
+                    and not from_start
+                    and not state_path_for(tmp).is_file()
+                ):
+                    part_size = tmp.stat().st_size
                 req_headers: dict[str, str] = {}
                 if item.headers:
                     req_headers.update(item.headers)
@@ -420,8 +450,8 @@ def download_file(
                 with response:
                     status = response.status_code
                     if status == 416 and part_size > 0:
-                        # .part does not fit the remote file; costs no attempt
-                        discard_partial(tmp)
+                        # .part may not fit the remote file; costs no attempt
+                        from_start = refused_range = True
                         continue
                     if status not in (200, 206):
                         last_error = RuntimeError(f"HTTP {status} for {item.url}")
@@ -440,7 +470,7 @@ def download_file(
                                 job=job_id,
                                 file=item.file_id,
                                 bytes=part_size,
-                                total=item.expected_size,
+                                total=expected_size,
                                 bps=0,
                                 message=retry_after_message(status, ra),
                             )
@@ -448,49 +478,79 @@ def download_file(
                         attempt += 1
                         continue
 
-                    info = _response_info(response, dest.name)
-                    if status == 206 and part_size > 0:
-                        resumed = _resumed_info(response, part_size, dest.name)
-                        saved = load_part_info(tmp)
-                        if resumed is None or saved is None or not saved.matches(resumed):
-                            # another file or version; costs no attempt
-                            discard_partial(tmp)
+                    info = response_info(response, dest.name)
+                    hint = ""
+                    if saved is not None:
+                        hint = f"; if the file has changed, remove {tmp.name}"
+                    if is_page_instead_of_file(
+                        response.headers,
+                        dest.name,
+                        info,
+                        expected_size=expected_size,
+                        saved=saved,
+                    ):
+                        last_error = RuntimeError(unexpected_page + hint)
+                        wait_retry(retry_delay(attempt), cancel)
+                        attempt += 1
+                        continue
+
+                    if status == 206 and part_size > 0 and saved is not None:
+                        resumed = _resumed_info(response, part_size, dest.name, saved)
+                        if resumed is None:
+                            from_start = True  # costs no attempt
+                            continue
+                        if not saved.matches(resumed):
+                            check = check or _version_check(saved)
+                            response.close()
+                            replaced = check.is_replaced()
+                            if replaced is None:
+                                last_error = RuntimeError(
+                                    f"the server sends different versions{hint}"
+                                )
+                                wait_retry(retry_delay(attempt), cancel)
+                                attempt += 1
+                            elif replaced:
+                                from_start = True
                             continue
                         info = resumed
 
-                    if is_html_instead_of_file(
-                        response.headers,
-                        dest.name,
-                        total=info.total,
-                        expected_size=item.expected_size,
-                    ):
-                        # likely an auth/error interstitial rather than the payload
-                        last_error = RuntimeError(
-                            f"unexpected HTML response for {item.url} "
-                            f"(status {status}); check auth headers"
+                    if status == 200:
+                        problem = _refusal(
+                            response,
+                            info,
+                            saved,
+                            expected_size=expected_size,
+                            part_is_useless=from_start,
                         )
-                        wait_retry(retry_delay(attempt), cancel)
-                        attempt += 1
-                        continue
-
-                    saved_total = _saved_total(tmp)
-                    if status == 200 and _is_other_answer(
-                        info, saved_total=saved_total, expected_size=item.expected_size
-                    ):
-                        got = "an unknown number of" if info.total is None else info.total
-                        wanted = item.expected_size if saved_total is None else saved_total
-                        problem = f"the server sent {got} bytes instead of {wanted}"
-                        if saved_total is not None:
-                            problem += f"; if the file has changed, remove {tmp.name}"
-                        last_error = RuntimeError(problem)
-                        wait_retry(retry_delay(attempt), cancel)
-                        attempt += 1
-                        continue
+                        if problem is not None:
+                            last_error = RuntimeError(problem + hint)
+                            wait_retry(retry_delay(attempt), cancel)
+                            attempt += 1
+                            continue
+                        if (
+                            refused_range
+                            and saved is not None
+                            and tmp.stat().st_size != saved.total  # nothing left to ask
+                            and attempt + 1 < opts.retries
+                        ):
+                            response.close()
+                            refused_range = False
+                            check = check or _version_check(saved)
+                            if not saved.matches(info) and check.is_replaced():
+                                continue
+                            # the same file after all: ask for the rest again
+                            from_start = False
+                            last_error = RuntimeError(f"HTTP 416 for {item.url}")
+                            wait_retry(retry_delay(attempt), cancel)
+                            attempt += 1
+                            continue
 
                     if status == 200 or part_size == 0:
                         # the whole file: a server without Range starts over
                         discard_partial(tmp)
                         part_size = 0
+                        from_start = refused_range = False
+                        check = None
                         if not content_encoding(response.headers, dest.name):
                             save_part_info(tmp, info)
 
@@ -498,7 +558,7 @@ def download_file(
                     if total is None and not content_encoding(
                         response.headers, dest.name
                     ):
-                        total = item.expected_size
+                        total = expected_size
 
                     try:
                         _write_stream(
@@ -526,11 +586,20 @@ def download_file(
                         attempt += 1
                         continue
 
-                    if total is not None and tmp.stat().st_size != total:
-                        last_error = RuntimeError(
-                            f"size mismatch: got {tmp.stat().st_size} expected {total}"
+                    size = tmp.stat().st_size
+                    if size != total and (
+                        total is not None
+                        or (
+                            is_much_smaller(size, expected_size)
+                            and is_text_answer(response.headers)
                         )
-                        discard_partial(tmp)
+                    ):
+                        last_error = RuntimeError(
+                            f"size mismatch: got {size} expected {total or expected_size}"
+                        )
+                        # a shorter file is what a lost connection leaves
+                        if total is None or size > total or not load_part_info(tmp):
+                            discard_partial(tmp)
                         attempt += 1
                         continue
 

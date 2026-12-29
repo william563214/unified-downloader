@@ -26,26 +26,33 @@ aria2_control_suffix = ".aria2"
 
 @dataclass
 class part_info:
-    """the remote file a single-connection ``.part`` was started from."""
+    """what is known about the remote file that a ``.part`` was started from."""
 
     total: int | None = None
     etag: str | None = None
     last_modified: str | None = None
 
     def matches(self, other: part_info) -> bool:
-        """true when nothing differs; an equal size is enough without validators."""
-        if (self.etag or self.last_modified) and not (other.etag or other.last_modified):
+        """true when ``other`` describes the same version of the file.
+
+        Servers behind one address may give the same file different ETags, so an
+        equal date is enough; without any version info an equal size is.
+        """
+        if None not in (self.total, other.total) and self.total != other.total:
             return False
-        pairs = [
-            (mine, theirs)
-            for mine, theirs in zip(
-                (self.total, self.etag, self.last_modified),
-                (other.total, other.etag, other.last_modified),
-                strict=True,
-            )
-            if mine is not None and theirs is not None
-        ]
-        return bool(pairs) and all(mine == theirs for mine, theirs in pairs)
+        if self.last_modified and self.last_modified == other.last_modified:
+            return True
+        if self.etag and other.etag:
+            return self.etag.strip().removeprefix("W/") == other.etag.strip().removeprefix("W/")
+        if self.last_modified and other.last_modified:
+            return False
+        if self.has_version and not other.has_version:
+            return False
+        return None not in (self.total, other.total)
+
+    @property
+    def has_version(self) -> bool:
+        return bool(self.etag or self.last_modified)
 
 
 def _beside(path: Path, suffix: str) -> Path:
@@ -72,13 +79,22 @@ def discard_partial(tmp: Path) -> None:
     tmp.unlink(missing_ok=True)
 
 
+def discard_partial_of_one_engine(partial: Path) -> None:
+    """remove an unfinished file and its state, not what another engine left."""
+    if partial.name.endswith(aria2_part_suffix):
+        partial.unlink(missing_ok=True)
+        _beside(partial, aria2_control_suffix).unlink(missing_ok=True)
+        return
+    mega_state_path(partial.with_name(partial.name.removesuffix(part_suffix))).unlink(
+        missing_ok=True
+    )
+    discard_partial(partial)
+
+
 def discard_all_partials(dest: Path) -> None:
     """remove what any engine left behind for ``dest``."""
-    mega_state_path(dest).unlink(missing_ok=True)
-    discard_partial(_beside(dest, part_suffix))
-    aria2_part = _beside(dest, aria2_part_suffix)
-    aria2_part.unlink(missing_ok=True)
-    _beside(aria2_part, aria2_control_suffix).unlink(missing_ok=True)
+    for suffix in (part_suffix, aria2_part_suffix):
+        discard_partial_of_one_engine(_beside(dest, suffix))
 
 
 def finish_partial(tmp: Path, dest: Path) -> None:

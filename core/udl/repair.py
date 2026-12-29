@@ -466,7 +466,7 @@ def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
 
 def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:
     # udl.download imports the store package
-    from udl.download.partial import discard_all_partials
+    from udl.download.partial import discard_partial_of_one_engine
 
     removed: list[str] = []
     missing: list[str] = []
@@ -484,10 +484,8 @@ def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:
             if not target.name.endswith(partial_suffixes):
                 continue
             try:
-                target.unlink()
                 # the state files would describe a .part that is gone
-                if name := target.name.rpartition(".")[0]:
-                    discard_all_partials(target.with_name(name))
+                discard_partial_of_one_engine(target)
                 removed.append(str(target))
             except OSError as exc:
                 errors.append({"path": str(target), "error": str(exc)})
