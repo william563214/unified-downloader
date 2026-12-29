@@ -18,7 +18,13 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
+import {
+  type JobRow,
+  type QueueFilter,
+  finishedJob,
+  newJobId,
+  skippedVideos,
+} from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
@@ -87,6 +93,8 @@ import {
   type PendingPowerAction,
   type SchedulerStatus,
   after_completion_labels,
+  blocksPower,
+  finishedQueues,
   statusReader,
 } from "./scheduler";
 import "./App.css";
@@ -380,6 +388,8 @@ export default function App() {
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(
     null,
   );
+  // false until the first answer, or failure, about schedules and quota
+  const [schedulerAsked, setSchedulerAsked] = useState(false);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const [pendingPower, setPendingPower] = useState<PendingPowerAction | null>(
     null,
@@ -408,7 +418,11 @@ export default function App() {
     }),
   );
   const notifiedRef = useRef<Set<string>>(new Set());
-  const afterFiredRef = useRef<Set<string>>(new Set());
+  // queues that had unfinished jobs and have not run their after-action yet
+  const busyQueuesRef = useRef<Set<string>>(new Set());
+  // limit being written to the default queue, and how many writes have ended
+  const wantedLimitRef = useRef<number | null>(null);
+  const limitWritesRef = useRef(0);
   const powerTimerRef = useRef<number | null>(null);
   // when the user last changed a job; older DB snapshots must not undo it
   const touchedRef = useRef<Map<string, number>>(new Map());
@@ -931,16 +945,7 @@ export default function App() {
                 ),
               };
             }
-            return {
-              ...job,
-              status: "done",
-              ok: typeof line.ok === "number" ? line.ok : job.ok,
-              failed: typeof line.failed === "number" ? line.failed : job.failed,
-              message:
-                line.already_downloaded === true
-                  ? "已下載（略過）"
-                  : job.message,
-            };
+            return finishedJob(job, line);
           }
           if (ev === "error") {
             const code = line.code ? String(line.code) : null;
@@ -1033,12 +1038,16 @@ export default function App() {
   }, []);
 
   const refreshScheduler = useCallback(async () => {
+    const writes = limitWritesRef.current;
     try {
       const { status, startedAt } = await readSchedulerStatus(
         settings.speedLimit || null,
       );
       // copied, so a reused answer still re-runs the effect that starts jobs
-      setSchedulerStatus({ ...status });
+      // an answer from before the end of a write may have the old limit
+      if (wantedLimitRef.current == null && writes === limitWritesRef.current) {
+        setSchedulerStatus({ ...status });
+      }
       if (status.jobs && restoredRef.current) {
         const rows = status.jobs;
         setJobs((prev) =>
@@ -1051,6 +1060,8 @@ export default function App() {
       }
     } catch {
       /* schedule optional when sidecar missing */
+    } finally {
+      setSchedulerAsked(true);
     }
   }, [settings.speedLimit]);
 
@@ -1061,6 +1072,19 @@ export default function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [refreshScheduler]);
+
+  // the default queue decides how many jobs run; settings only show its limit
+  const queueLimit = schedulerStatus?.queues.find(
+    (q) => q.name === "default",
+  )?.max_concurrent;
+  useEffect(() => {
+    const shown = settings.maxConcurrent;
+    if (queueLimit == null || queueLimit === shown) return;
+    setSettings((s) => ({ ...s, maxConcurrent: queueLimit }));
+    setSettingsDraft((s) =>
+      s.maxConcurrent === shown ? { ...s, maxConcurrent: queueLimit } : s,
+    );
+  }, [queueLimit, settings.maxConcurrent]);
 
   // the first check comes 30 seconds after the start, once the app has settled
   useEffect(() => {
@@ -1098,6 +1122,7 @@ export default function App() {
               powerTimerRef.current = null;
             }
             void (async () => {
+              if (blocksPower(jobsRef.current, prev.queueName)) return;
               try {
                 if (prev.action === "quit") {
                   const { getCurrentWindow } = await import(
@@ -1237,7 +1262,18 @@ export default function App() {
     })();
   }, []);
 
+  const historyKey = JSON.stringify([
+    historySite,
+    historyStatus,
+    historyTag,
+    historyQuery,
+  ]);
+  const historyKeyRef = useRef(historyKey);
+  historyKeyRef.current = historyKey;
+
   const refreshHistory = useCallback(async () => {
+    // answers can arrive out of order; only the one for the current filters counts
+    const isCurrent = () => historyKeyRef.current === historyKey;
     setHistoryBusy(true);
     setError(null);
     try {
@@ -1250,18 +1286,20 @@ export default function App() {
         order: "desc",
         limit: 200,
       });
+      if (!isCurrent()) return;
       setHistoryRows(Array.isArray(rows) ? rows : []);
       setSelectedHistory(new Set());
     } catch (e) {
-      setError(humanizeError(String(e)));
+      if (isCurrent()) setError(humanizeError(String(e)));
     } finally {
-      setHistoryBusy(false);
+      if (isCurrent()) setHistoryBusy(false);
     }
-  }, [historyQuery, historySite, historyStatus, historyTag]);
+  }, [historyKey, historyQuery, historySite, historyStatus, historyTag]);
 
   useEffect(() => {
     if (page !== "history") return;
-    void refreshHistory();
+    const handle = window.setTimeout(() => void refreshHistory(), 300);
+    return () => window.clearTimeout(handle);
   }, [page, refreshHistory]);
 
   useEffect(() => {
@@ -1286,7 +1324,7 @@ export default function App() {
   }, [historyRows]);
 
   useEffect(() => {
-    if (schedulerStatus?.quota?.exceeded) return;
+    if (!schedulerAsked || schedulerStatus?.quota?.exceeded) return;
     const queued = jobs.filter((j) => j.status === "queued");
     if (queued.length === 0 || startingRef.current) return;
 
@@ -1319,27 +1357,23 @@ export default function App() {
       }
       startingRef.current = false;
     })();
-  }, [jobs, settings.maxConcurrent, launchJob, schedulerStatus]);
+  }, [jobs, settings.maxConcurrent, launchJob, schedulerAsked, schedulerStatus]);
 
   useEffect(() => {
-    if (!schedulerStatus) return;
-    for (const runtime of schedulerStatus.queues) {
+    const pending = pendingPower?.queueName;
+    if (pending != null && blocksPower(jobs, pending)) {
+      cancelPendingPower();
+      // counts down again once that work has finished
+      busyQueuesRef.current.add(pending);
+    }
+    const finished = finishedQueues(
+      busyQueuesRef.current,
+      jobs,
+      schedulerStatus?.queues ?? [],
+    );
+    for (const runtime of finished) {
       if (runtime.after_completion === "none") continue;
       const name = runtime.name;
-      const related = jobs.filter((j) => (j.queueName || "default") === name);
-      if (related.length === 0) continue;
-      const unfinished = related.some(
-        (j) => j.status === "queued" || j.status === "running" || j.status === "paused",
-      );
-      if (unfinished) {
-        afterFiredRef.current.delete(name);
-        continue;
-      }
-      const allTerminal = related.every((j) =>
-        ["done", "error", "cancelled"].includes(j.status),
-      );
-      if (!allTerminal || afterFiredRef.current.has(name)) continue;
-      afterFiredRef.current.add(name);
       beginAfterAction(runtime.after_completion, name);
       if (runtime.queue.repeat_mode === "once") {
         void invoke("schedule_complete_once", { name })
@@ -1349,7 +1383,14 @@ export default function App() {
           });
       }
     }
-  }, [jobs, schedulerStatus, beginAfterAction, refreshScheduler]);
+  }, [
+    jobs,
+    schedulerStatus,
+    pendingPower?.queueName,
+    cancelPendingPower,
+    beginAfterAction,
+    refreshScheduler,
+  ]);
 
   useEffect(() => {
     for (const job of jobs) {
@@ -1700,16 +1741,57 @@ export default function App() {
     });
   }
 
+  /** gives the default queue its limit; quick changes are written in order */
+  async function setQueueLimit(value: number) {
+    setSchedulerStatus(
+      (s) =>
+        s && {
+          ...s,
+          queues: s.queues.map((q) =>
+            q.name === "default" ? { ...q, max_concurrent: value } : q,
+          ),
+        },
+    );
+    const writing = wantedLimitRef.current != null;
+    wantedLimitRef.current = value;
+    if (writing) return;
+    try {
+      let written: number | null = null;
+      while (written !== wantedLimitRef.current) {
+        written = wantedLimitRef.current;
+        await invoke("schedule_set", { name: "default", maxConcurrent: written });
+      }
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
+    wantedLimitRef.current = null;
+    limitWritesRef.current += 1;
+    await refreshScheduler();
+  }
+
+  async function writeSettingsDraft() {
+    const saved = await invoke<AppSettings>("save_settings", {
+      settings: settingsDraft,
+    });
+    setSettings(saved);
+    if (settingsDraft.maxConcurrent !== settings.maxConcurrent) {
+      void setQueueLimit(saved.maxConcurrent);
+    }
+    return saved;
+  }
+
   async function persistConcurrency(n: number) {
     const value = Math.min(8, Math.max(1, n || 1));
     setSettings((s) => ({ ...s, maxConcurrent: value }));
     setSettingsDraft((s) => ({ ...s, maxConcurrent: value }));
+    void setQueueLimit(value);
     try {
       const saved = await invoke<AppSettings>("save_settings", {
         settings: { ...settings, maxConcurrent: value },
       });
       setSettings(saved);
-      setSettingsDraft(saved);
+      // only this field: the settings page may hold other unsaved changes
+      setSettingsDraft((s) => ({ ...s, maxConcurrent: saved.maxConcurrent }));
     } catch (e) {
       setError(humanizeError(String(e)));
     }
@@ -1887,10 +1969,7 @@ export default function App() {
       } else if (proxyPassword.trim()) {
         await invoke("set_proxy_password", { password: proxyPassword });
       }
-      const saved = await invoke<AppSettings>("save_settings", {
-        settings: settingsDraft,
-      });
-      setSettings(saved);
+      const saved = await writeSettingsDraft();
       setSettingsDraft(saved);
       setSettingsDirty(false);
       setProxyPassword("");
@@ -1969,7 +2048,7 @@ export default function App() {
     setRulesTestBusy(true);
     try {
       // persist draft rules first so core config matches editor
-      await invoke("save_settings", { settings: settingsDraft });
+      await writeSettingsDraft();
       const result = await invoke<{
         decision?: {
           matched?: boolean;
