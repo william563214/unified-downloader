@@ -52,11 +52,12 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 
 - URL：`/video/<id>`、`/playlist/<id>`、`/profile/<user>`（含 `/videos`）
 - 畫質：`--quality Source|540|360`（預設 Source，自動往下回退）
-- 公開內容匿名可抓；帳號：`udl iwara login|logout|whoami`（憑證進 OS keychain），也可用瀏覽器的 Token 登入。`--token` 可覆寫 session
+- 公開內容匿名可抓；帳號：`udl iwara login|logout|whoami`（憑證進 OS keychain）。`--token` 可覆寫 session
 - API 與登入以瀏覽器的 TLS 握手連線（curl_cffi）；被 Cloudflare 擋下時會說明原因，不會代為通過真人驗證
 - **不**預設開 Cloudflare 繞過。需要時：`udl get … --cloudflare-bypass`（需 `uv sync --extra iwara` 或安裝 cloudscraper），GUI 有對應核取方塊且預設關閉
 - `X-Version` salt 在 `core/udl/extractors/iwara_xversion.py`；全部失敗會拋清楚錯誤
 - **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara」（瀏覽／首頁／訂閱）＋設定帳號區。詳見 `docs/iwara-browse.md`
+- **v0.10.0：** 可用瀏覽器的 Token 登入；訂閱可設定間隔自動同步（預設關閉，只在程式開啟時執行）
 
 ### Bilibili 備註（v0.7-B）
 
@@ -173,7 +174,7 @@ GitHub Actions `release.yml` 產出**未簽章**安裝包：
 | 平台 | 產物 | sidecar 檔名 |
 |------|------|----------------|
 | macOS arm64 | `unified-downloader-macos-arm64.dmg`（另可有 `.app.zip`） | `udl-aarch64-apple-darwin` |
-| Windows x64 | `unified-downloader-windows-x64-setup.exe`（NSIS；另可有 `.msi`） | `udl-x86_64-pc-windows-msvc.exe` |
+| Windows x64 | `unified-downloader-windows-x64-setup.exe`（NSIS） | `udl-x86_64-pc-windows-msvc.exe` |
 
 Tauri `externalBin` 使用 `binaries/udl`，建置腳本必須把 PyInstaller 產物命名為 `udl-<target-triple>[.exe]`。
 
@@ -245,7 +246,7 @@ cd app && npm run tauri build
 ### CI 產物
 
 - `.github/workflows/ci.yml`：Python lint 與測試、前端測試與 build、Tauri 編譯檢查
-- `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS／MSI，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
+- `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
 
 正式打包請用 `./scripts/build-sidecar.sh <target-triple>`（CI matrix 會傳入），再 `npm run tauri -- build --target <triple>`。
 
