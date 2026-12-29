@@ -17,23 +17,40 @@ cd app && npx tsc --noEmit && npm test && npm run build
 
 ## 安裝（未簽章）
 
+### 升級前先備份（從舊版升級時）
+
+新版的 App 或內附的 `udl` 一執行就可能升級資料庫，所以要在安裝與啟動新版之前備份。
+
+- [ ] 結束程式並備份資料夾：macOS 為 `~/Library/Application Support/io.github.william563214.unified-downloader`，Windows 為 `%APPDATA%\io.github.william563214.unified-downloader`
+
 ### macOS arm64（.dmg）
 
 - [ ] 下載並開啟 dmg，將 App 拖入 Applications
 - [ ] 若 Gatekeeper 阻擋：對 App **按右鍵 → 打開**，或執行  
       `xattr -cr "/Applications/整合下載器.app"`（實際 App 名稱以安裝包為準）後再開啟
 - [ ] App 可正常啟動，版本顯示與安裝檔相同
+- [ ] 內附的 `udl`（`/Applications/整合下載器.app/Contents/MacOS/udl`）能載入 curl_cffi，步驟見下方
 
 ### Windows x64（NSIS）
 
 - [ ] 執行安裝程式
 - [ ] 若 SmartScreen 出現：「More info」→「Run anyway」
 - [ ] 安裝完成後可啟動，版本顯示與安裝檔相同
-- [ ] 內附的 `udl.exe` 能載入 curl_cffi。載入失敗時會默默改用 requests，所以要這樣確認：在本機開一個會記錄請求並回 502 的 HTTP 代理，執行 `udl.exe get https://www.iwara.tv/video/x -o <暫存資料夾> --proxy http://127.0.0.1:<埠號> --json`。代理收到的 `CONNECT` 請求含 `Proxy-Connection` 表示已載入；沒有則是退回 requests。請求只到本機代理，不會連到 Iwara
+- [ ] 內附的 `udl.exe`（在安裝資料夾內）能載入 curl_cffi，步驟見下方
+
+### 確認內附的 udl 能載入 curl_cffi
+
+載入失敗時會默默改用 requests，不會報錯，所以要從連線內容判斷。請求只到本機代理，不會連到 Iwara。
+
+1. 在本機開一個會記錄請求並一律回 502 的 HTTP 代理
+2. 開新的終端機，把環境變數 `UDL_DATA_DIR` 設為暫存資料夾：macOS 為 `export UDL_DATA_DIR=<暫存資料夾>`，Windows PowerShell 為 `$env:UDL_DATA_DIR = "<暫存資料夾>"`。沒有設定時，下一步會開啟並升級正式資料庫，還會留下一筆失敗的任務；只加 `--no-history` 仍會開啟資料庫
+3. 在同一個終端機執行 `<內附的 udl> get https://www.iwara.tv/video/x -o <暫存資料夾> --proxy http://127.0.0.1:<埠號> --json`
+4. 代理收到的 `CONNECT` 請求含 `Proxy-Connection` 表示已載入；沒有則是退回 requests
+
+**不要公開貼出代理記錄**：若曾在設定中儲存自訂代理的密碼，`Proxy-Authorization` 會帶上它，改用暫存資料夾也一樣。
 
 ### 從舊版升級
 
-- [ ] 先結束程式並備份資料夾：macOS 為 `~/Library/Application Support/io.github.william563214.unified-downloader`，Windows 為 `%APPDATA%\io.github.william563214.unified-downloader`
 - [ ] 用新版開啟後，歷史、佇列、Iwara 訂閱與設定都還在；未完成的任務可繼續
 - [ ] 再次開啟程式仍正常；升級後第一次同步訂閱，已下載或已在佇列的影片沒有重複
 
@@ -106,8 +123,8 @@ cd app && npx tsc --noEmit && npm test && npm run build
 - [ ] 歷史：搜尋、篩選（站點／狀態／日期）、刪除（可選刪檔）
 - [ ] 去重：已下載項目以 skip 略過並顯示提示
 - [ ] 佇列：App 重啟後未完成任務自動恢復／續傳
-- [ ] 閒置：沒有任務、流量配額或佇列時段時，讓程式閒置約 3 分鐘，工作管理員（macOS 為活動監視器）不再每 15 秒出現新的 `udl` 程序，最多約每 5 分鐘一次。使用 MCP 時，`udl mcp` 本身會一直執行，不算在內
-- [ ] 閒置時由 MCP 加入任務：約 15 秒內出現在佇列並開始（macOS 與 Windows 各測一次）
+- [ ] 閒置：沒有任務、未啟用流量配額，且所有佇列都沒有設定時段、星期或限速設定檔時，讓程式閒置約 3 分鐘，工作管理員（macOS 為活動監視器）不再每 15 秒出現新的 `udl` 程序，最多約每 5 分鐘一次。使用 MCP 時，`udl mcp` 本身會一直執行，不算在內
+- [ ] 閒置時由 MCP 加入任務：約 15 秒內出現在佇列並開始（以 Windows 安裝檔測試；macOS 可用本機打包選測，不列為 v0.10.0 的發布條件）
 - [ ] 佇列：暫停／繼續／取消／重試、勾選後的批次操作、清除已完成
 - [ ] 修復：scan 找出缺檔／`.part`／大小不符
 - [ ] 修復：fix（requeue／relink／cleanup／remove-stale）行為正確

@@ -3,8 +3,8 @@
 對齊 Moeary/IwaraTool（MIT；上游 commit 見根目錄 `NOTICE`）。
 
 - **v0.6-A**：公開搜尋／標籤／作者／播放清單／首頁、本機訂閱、篩選、預覽
-- **v0.6-B**：帳號登入（email／password → token，或貼上瀏覽器的 Token）、OS keychain、私有／好友可見片、Following 匯入＋批次同步
-- **v0.10.0**：以瀏覽器的 TLS 握手連線、登入失效處理、訂閱自動同步
+- **v0.6-B**：帳號登入（email／password → token）、OS keychain、私有／好友可見片、Following 匯入＋批次同步
+- **v0.10.0**：以瀏覽器的 TLS 握手連線、貼上瀏覽器的 Token 登入、登入失效處理、訂閱自動同步
 
 ## 帳號（v0.6-B）
 
@@ -17,7 +17,7 @@ udl iwara import-following [--sync -o DIR] --json
 ```
 
 - 登入後會把 **email／password／user token／access token** 寫入 `udl.secrets`（OS keychain；無後端時才用 mode-0600 檔案後備）。**不會**寫進 `settings.json` 或日誌。
-- **Token 登入**：帳密登入被 Cloudflare 擋下、瀏覽器卻能登入時使用。在電腦瀏覽器登入 www.iwara.tv，按 F12 → 「應用程式」（Firefox 為「儲存空間」）→「本機儲存空間」，複製 `token` 的值（不是 `accessToken`）。Token 等同密碼；保存位置與帳密相同，登入成功後會移除先前保存的帳密，過期後需重新貼上。Token 只經 stdin 傳給核心，不放在命令列參數。
+- **Token 登入**（v0.10.0）：帳密登入被 Cloudflare 擋下、瀏覽器卻能登入時使用。在電腦瀏覽器登入 www.iwara.tv，按 F12 → 「應用程式」（Firefox 為「儲存空間」）→「本機儲存空間」，複製 `token` 的值（不是 `accessToken`）。Token 等同密碼；保存位置與帳密相同，登入成功後會移除先前保存的帳密，過期後需重新貼上。Token 只經 stdin 傳給核心，不放在命令列參數。
 - Access token 過期時會用 user token 呼叫 `POST /user/token` 刷新；user token 到期則用保存的帳密重新登入，沒有帳密就登出。
 - **登入被 Iwara 作廢**（刷新時回 401 或 `errors.forbidden`）：清除本機登入資料並提示重新登入，不會自動用帳密重登。斷線、逾時、5xx、429 與 Cloudflare 攔截只回報錯誤，登入資料不動。
 - 更新登入途中若已登出或換帳號，以後來的狀態為準，不寫回舊登入。比對與寫入由跨程序的鎖保護（檔案後備資料夾內的 `iwara-login.lock`），等待網路時不持有，程序結束時由系統釋放。
@@ -93,7 +93,7 @@ udl iwara section-remove ID --json
 - 從舊版升級的訂閱，無法得知以前是否登入過，因此視為訪客：不會顯示登入提示，但保留升級當時的進度，登入後從那裡補齊，並重新檢查最近 5 頁一次。舊版漏掉的影片若在 5 頁以前，不會補上。
 - 同一個資料庫一次只能有一個同步（介面、「匯入並同步」與終端機的 `udl iwara sync` 都算）。後來的會直接結束並回報 `iwara sync already running`。鎖定檔是資料庫旁的 `udl.sqlite3.iwara-sync`，程序結束時由系統釋放，不必手動刪除。
 
-### 自動同步（GUI）
+### 自動同步（GUI，v0.10.0）
 
 在「設定 → 帳號 · Iwara → 訂閱自動同步」選擇間隔，預設關閉。沿用手動同步的邏輯與各訂閱的篩選條件。
 

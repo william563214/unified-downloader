@@ -16,14 +16,15 @@
 
 macOS 已測（PR #80、#81 併入之前）：一般直連、Iwara 公開影片、暫停與續傳、ZIP 解壓、從 v0.7.0 升級資料庫。
 
-- [x] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳（在 GitHub 的 Windows 環境測試，未含繁中實機）
+- [x] Windows：安裝、啟動、下載、暫停，以及下載中關閉後續傳（在 GitHub 的 Windows 環境測試，未含繁中實機；2026-12-24 記錄，早於 curl_cffi 與第 6 版資料庫）
+- [ ] 重新打包後，複測 Windows 基本流程：安裝、啟動、下載、暫停，以及下載中關閉後續傳
 - [x] 各站實際下載：Gofile、Bunkr、Filester、MEGA（單檔與資料夾）、Bilibili（在 macOS 用核心指令測試，未經介面）
 - [x] 外部工具實際下載：gallery-dl、yt-dlp（同上）
 - [ ] 需本人帳號：Bilibili 登入（含簡訊驗證）、Iwara 登入與私有影片
 - [ ] 需本人帳號：Iwara Token 登入，以及登入被作廢後的提示與重新登入
 - [ ] 需本人帳號：Iwara 訂閱自動同步，含登入失效後補齊與大量訂閱
 - [ ] 舊資料升級到第 6 版資料庫：歷史、佇列、訂閱與設定都保留（先備份）
-- [ ] 閒置行為（[PR #79](https://github.com/william563214/unified-downloader/pull/79)）：安裝檔閒置時不再每 15 秒啟動核心，外部加入的任務仍會開始；macOS 與 Windows 各測一次
+- [ ] 閒置行為（[PR #79](https://github.com/william563214/unified-downloader/pull/79)）：Windows 安裝檔閒置時不再每 15 秒啟動核心，外部加入的任務仍會開始。macOS 可用本機打包選測，不列為發布條件
 - [ ] NFO 與封面在 Kodi 或 Jellyfin 可正確讀取
 
 ### 公開
@@ -58,7 +59,7 @@ macOS 已測（PR #80、#81 併入之前）：一般直連、Iwara 公開影片�
 
 ## 4. 有明確需求再做
 
-- macOS 安裝檔：暫緩，不列為 v0.10.0 的發布條件。本機打包已通過，但 GitHub 尚未成功打包（2026-12-23 三次都排不到 `macos-15` 機器），下載後首次開啟也未驗證
+- macOS 安裝檔：暫緩，不列為 v0.10.0 的發布條件。本機打包已通過（2026-12-23 記錄，早於 PR #80 加入 curl_cffi，尚未重新打包），但 GitHub 尚未成功打包（2026-12-23 三次都排不到 `macos-15` 機器），下載後首次開啟也未驗證
 - 7z／RAR 解壓（目前只支援 ZIP）
 - 新增原生站點：多數網站已可由 gallery-dl 與 yt-dlp 處理
 - Apple 公證與 Windows 程式碼簽章：需要付費憑證；目前安裝時須手動允許

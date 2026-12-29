@@ -49,7 +49,7 @@
 - Iwara 更新登入途中登出或換帳號，舊登入會被寫回
 - Iwara 登入失敗時仍顯示「已登入」，沒有說明原因
 - Iwara 的瀏覽、登入與訂閱沒有套用設定裡的代理與 User-Agent
-- Iwara 訂閱同步會漏掉影片：讀到一半失敗、新影片超過 5 頁（約 160 部），或登入失效後以訪客身分同步時，沒讀到的影片之後不會再補上。現在會接著補齊，數量很多時分幾次；登入失效期間會持續提示，重新登入後補上私有影片
+- Iwara 訂閱同步會漏掉影片：讀到一半失敗、新影片超過 5 頁（約 160 部），或登入失效後以訪客身分同步時，沒讀到的影片之後不會再補上。現在會接著補齊，數量很多時分幾次；登入失效期間會持續提示，重新登入後補上私有影片。升級前已漏掉的影片不會自動補上；登入後只會重新檢查最近 5 頁
 - Iwara 訂閱同步會把已在佇列中的影片再加入一次
 - Iwara 單一訂閱發生錯誤時，其餘訂閱可能不再同步；同步失敗時，介面也顯示成沒有新內容。現在會列出失敗的訂閱與原因
 - Iwara 訂閱頁的「上次檢查」顯示為 UTC，不是本機時間
@@ -78,7 +78,7 @@
 - v0.10 自動分資料夾：檔案類型（副檔名／MIME／媒體類型）＋來源網址（網域／路徑）規則；priority 排序
 - 規則 JSON 對齊 download_classify（`rules`／`site_rules`／`extension_rules`）；GUI 編輯／預覽／匯入匯出；下載路徑與 ZIP 解壓後套用（closes #27）
 - v0.10：`udl.network` 抽象成 RequestHandler（urllib／requests／可選 curl_cffi／websockets）
-- proxy、UA、限速集中於網路層；curl_cffi 指紋模擬選用預設關（同 Cloudflare；Iwara 的 API 與登入除外，一律使用）
+- proxy、UA、限速集中於網路層；curl_cffi 指紋模擬選用預設關（同 Cloudflare；Iwara 的 API 與登入除外：預設使用；開啟 Cloudflare 繞過時改用 cloudscraper，無法載入時退回 requests）
 - CLI `--impersonate`／`--request-handler`；GUI 網路設定；NOTICE 記載 yt-dlp Unlicense `8973412`（closes #24）
 - Extractor 註冊表＋lazy 載入：每站 `_VALID_URL`；`scripts/make_lazy_extractors.py` 產生 stub；sidecar 啟動不 import 全部模組（closes #23；參考 yt-dlp Unlicense commit 8973412）
 - v0.10：可設定順序的 postprocessor 鏈（checksum／av／extract／nfo／cover／move／exec）
