@@ -12,6 +12,7 @@ import json
 import math
 import struct
 from collections.abc import Iterable
+from threading import Event
 from typing import Any
 
 from Crypto.Cipher import AES
@@ -214,6 +215,7 @@ def verify_cbc_mac(
     key_a32: Iterable[int],
     iv_a32: Iterable[int],
     meta_mac: tuple[int, int],
+    cancel: Event | None = None,
 ) -> bool:
     """CBC-MAC integrity check (MegaBasterd verifyFileCBCMAC / mega.py)."""
     k_bytes = a32_to_bytes(key_a32)
@@ -224,20 +226,11 @@ def verify_cbc_mac(
 
     def feed(chunk: bytes) -> None:
         nonlocal mac
-        encryptor = AES.new(k_bytes, AES.MODE_CBC, iv_str)
-        i = 0
-        for i in range(0, max(len(chunk) - 16, 0), 16):
-            encryptor.encrypt(chunk[i : i + 16])
-        if file_size > 16:
-            i += 16
-        else:
-            i = 0
-        block = chunk[i : i + 16]
-        if len(block) % 16:
-            block += b"\0" * (16 - len(block) % 16)
-        if not block:
-            block = b"\0" * 16
-        mac = mac_encryptor.encrypt(encryptor.encrypt(block))
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("cancelled")
+        padded = chunk + b"\0" * (-len(chunk) % aes_block)
+        encrypted = AES.new(k_bytes, AES.MODE_CBC, iv_str).encrypt(padded)
+        mac = mac_encryptor.encrypt(encrypted[-aes_block:])
 
     if isinstance(path_or_data, bytes):
         data = path_or_data

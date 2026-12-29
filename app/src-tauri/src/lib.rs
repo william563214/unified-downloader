@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -3777,6 +3778,33 @@ async fn mega_whoami(app: AppHandle) -> Result<serde_json::Value, String> {
     .await
 }
 
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What `udl mega stream --json` said in this output, if it said anything yet.
+fn parse_stream_reply(output: &[u8]) -> Option<Result<serde_json::Value, String>> {
+    let text = String::from_utf8_lossy(output);
+    let reply = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|value| value.is_object())?;
+    Some(match reply.get("error") {
+        Some(error) => Err(error.as_str().map_or_else(|| error.to_string(), str::to_string)),
+        None => Ok(reply),
+    })
+}
+
+fn kill_child(app: &AppHandle, id: &str) {
+    let child = app
+        .state::<JobState>()
+        .children
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(id));
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+}
+
 #[tauri::command]
 async fn mega_stream(
     app: AppHandle,
@@ -3794,36 +3822,63 @@ async fn mega_stream(
     append_network_args(&mut args, &load_settings_file(&app), None);
     let (mut rx, child) = spawn_udl(&app, args)?;
     let stream_job = format!("{STREAM_JOB_PREFIX}{}", Uuid::new_v4());
+    // registered before the first output, so quitting the app always stops it
+    state
+        .children
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(stream_job.clone(), child);
+
+    // killing the process ends the wait below
+    let answered = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (app, job) = (app.clone(), stream_job.clone());
+        let (answered, timed_out) = (answered.clone(), timed_out.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + STREAM_START_TIMEOUT;
+            while Instant::now() < deadline {
+                if answered.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !answered.load(Ordering::SeqCst) {
+                timed_out.store(true, Ordering::SeqCst);
+                kill_child(&app, &job);
+            }
+        });
+    }
+
+    let mut reply = None;
     while let Some(event) = rx.recv().await {
         match event {
-            CommandEvent::Stdout(line_bytes) => {
-                let text = String::from_utf8_lossy(&line_bytes);
-                for raw in text.split('\n') {
-                    let raw = raw.trim();
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-                        state
-                            .children
-                            .lock()
-                            .map_err(|e| e.to_string())?
-                            .insert(stream_job.clone(), child);
-                        let mut out = value;
-                        if let Some(obj) = out.as_object_mut() {
-                            obj.insert("job_id".into(), serde_json::json!(stream_job));
-                        }
-                        return Ok(out);
-                    }
+            CommandEvent::Stdout(output) => {
+                reply = parse_stream_reply(&output);
+                if reply.is_some() {
+                    break;
                 }
             }
-            CommandEvent::Terminated(_) => {
-                return Err("MEGA stream process exited early".into());
-            }
+            CommandEvent::Terminated(_) => break,
             _ => {}
         }
     }
-    Err("MEGA stream produced no output".into())
+    answered.store(true, Ordering::SeqCst);
+    let result = if timed_out.load(Ordering::SeqCst) {
+        Err("MEGA stream did not start in time".into())
+    } else {
+        reply.unwrap_or_else(|| Err("MEGA stream process exited early".into()))
+    };
+    match result {
+        Ok(mut out) => {
+            out["job_id"] = serde_json::json!(stream_job);
+            Ok(out)
+        }
+        Err(error) => {
+            kill_child(&app, &stream_job);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -4194,6 +4249,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("udl-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stream_reply_is_the_first_json_object() {
+        assert_eq!(parse_stream_reply(b"\n"), None);
+        assert_eq!(parse_stream_reply(b"{\n"), None);
+        let ok = parse_stream_reply(b"note\n{\"url\":\"http://127.0.0.1:1/t\"}\n");
+        assert_eq!(ok.unwrap().unwrap()["url"], "http://127.0.0.1:1/t");
+        let failed = parse_stream_reply(b"{\"ok\":false,\"error\":\"ENOENT\"}");
+        assert_eq!(failed, Some(Err("ENOENT".into())));
     }
 
     #[test]
