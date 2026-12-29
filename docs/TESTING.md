@@ -1,6 +1,6 @@
 # 手動測試清單
 
-發布前手動驗證用，涵蓋 v0.7.0 與之後尚未發布的功能。v0.7.0 當時的紀錄見 [issue #15](https://github.com/william563214/unified-downloader/issues/15)。
+發布前手動驗證用，涵蓋 v0.7.0 到 v0.10.0（尚未發布）的功能。v0.7.0 當時的紀錄見 [issue #15](https://github.com/william563214/unified-downloader/issues/15)。
 
 安裝檔**未簽章**；安裝步驟含 Gatekeeper／SmartScreen 繞過說明。
 
@@ -29,6 +29,13 @@ cd app && npx tsc --noEmit && npm test && npm run build
 - [ ] 執行安裝程式
 - [ ] 若 SmartScreen 出現：「More info」→「Run anyway」
 - [ ] 安裝完成後可啟動，版本顯示與安裝檔相同
+- [ ] 內附的 `udl.exe` 能載入 curl_cffi。載入失敗時會默默改用 requests，所以要這樣確認：在本機開一個會記錄請求並回 502 的 HTTP 代理，執行 `udl.exe get https://www.iwara.tv/video/x -o <暫存資料夾> --proxy http://127.0.0.1:<埠號> --json`。代理收到的 `CONNECT` 請求含 `Proxy-Connection` 表示已載入；沒有則是退回 requests。請求只到本機代理，不會連到 Iwara
+
+### 從舊版升級
+
+- [ ] 先結束程式並備份資料夾：macOS 為 `~/Library/Application Support/io.github.william563214.unified-downloader`，Windows 為 `%APPDATA%\io.github.william563214.unified-downloader`
+- [ ] 用新版開啟後，歷史、佇列、Iwara 訂閱與設定都還在；未完成的任務可繼續
+- [ ] 再次開啟程式仍正常；升級後第一次同步訂閱，已下載或已在佇列的影片沒有重複
 
 ---
 
@@ -99,6 +106,8 @@ cd app && npx tsc --noEmit && npm test && npm run build
 - [ ] 歷史：搜尋、篩選（站點／狀態／日期）、刪除（可選刪檔）
 - [ ] 去重：已下載項目以 skip 略過並顯示提示
 - [ ] 佇列：App 重啟後未完成任務自動恢復／續傳
+- [ ] 閒置：沒有任務、流量配額或佇列時段時，讓程式閒置約 3 分鐘，工作管理員（macOS 為活動監視器）不再每 15 秒出現新的 `udl` 程序，最多約每 5 分鐘一次。使用 MCP 時，`udl mcp` 本身會一直執行，不算在內
+- [ ] 閒置時由 MCP 加入任務：約 15 秒內出現在佇列並開始（macOS 與 Windows 各測一次）
 - [ ] 佇列：暫停／繼續／取消／重試、勾選後的批次操作、清除已完成
 - [ ] 修復：scan 找出缺檔／`.part`／大小不符
 - [ ] 修復：fix（requeue／relink／cleanup／remove-stale）行為正確

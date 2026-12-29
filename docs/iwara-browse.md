@@ -3,7 +3,8 @@
 對齊 Moeary/IwaraTool（MIT；上游 commit 見根目錄 `NOTICE`）。
 
 - **v0.6-A**：公開搜尋／標籤／作者／播放清單／首頁、本機訂閱、篩選、預覽
-- **v0.6-B**：帳號登入（email／password → token）、OS keychain、私有／好友可見片、Following 匯入＋批次同步
+- **v0.6-B**：帳號登入（email／password → token，或貼上瀏覽器的 Token）、OS keychain、私有／好友可見片、Following 匯入＋批次同步
+- **v0.10.0**：以瀏覽器的 TLS 握手連線、登入失效處理、訂閱自動同步
 
 ## 帳號（v0.6-B）
 

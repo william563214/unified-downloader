@@ -56,7 +56,7 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 - API 與登入以瀏覽器的 TLS 握手連線（curl_cffi）；被 Cloudflare 擋下時會說明原因，不會代為通過真人驗證
 - **不**預設開 Cloudflare 繞過。需要時：`udl get … --cloudflare-bypass`（需 `uv sync --extra iwara` 或安裝 cloudscraper），GUI 有對應核取方塊且預設關閉
 - `X-Version` salt 在 `core/udl/extractors/iwara_xversion.py`；全部失敗會拋清楚錯誤
-- **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara」（瀏覽／首頁／訂閱）＋設定帳號區。詳見 `docs/iwara-browse.md`
+- **v0.6：** `udl iwara search|tag|…|sync|login|import-following`；GUI「Iwara」（瀏覽／首頁／訂閱）＋設定帳號區；訂閱可設定間隔自動同步（預設關閉，只在程式開啟時執行）。詳見 `docs/iwara-browse.md`
 
 ### Bilibili 備註（v0.7-B）
 
@@ -245,7 +245,7 @@ cd app && npm run tauri build
 ### CI 產物
 
 - `.github/workflows/ci.yml`：Python lint 與測試、前端測試與 build、Tauri 編譯檢查
-- `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS／MSI，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
+- `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
 
 正式打包請用 `./scripts/build-sidecar.sh <target-triple>`（CI matrix 會傳入），再 `npm run tauri -- build --target <triple>`。
 
