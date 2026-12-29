@@ -8,6 +8,7 @@ and udl.secrets (bilibili.session).
 from __future__ import annotations
 
 import shutil
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -125,6 +126,9 @@ class part_info:
     needs_expand: bool = False
     kind: str = "video"
     audio_id: int | None = None
+    # `page` is the place in the list; these describe the video itself
+    video_page: int | None = None  # the part a list entry points at
+    part_count: int | None = None
 
 
 @dataclass
@@ -191,15 +195,15 @@ class bilibili_extractor(extractor):
         options: bili_options | None = None,
         codecid: int | None = None,
         audio_quality: int | None = None,
-        container: str = "mp4",
+        container: str | None = None,
         danmaku_format: str | None = None,
         subtitle_format: str | None = None,
         subtitle_languages: list[str] | None = None,
         embed_danmaku: bool = False,
         embed_subtitle: bool = False,
-        write_chapters: bool = True,
+        write_chapters: bool | None = None,
         select: select_filter | None = None,
-        page_num: int = 1,
+        page_num: int | None = None,
         expand_all: bool = False,
         node_names: dict[str, str] | None = None,
         on_progress: Any | None = None,
@@ -224,10 +228,12 @@ class bilibili_extractor(extractor):
             opts.subtitle_languages = list(subtitle_languages)
         opts.embed_danmaku = embed_danmaku or opts.embed_danmaku
         opts.embed_subtitle = embed_subtitle or opts.embed_subtitle
-        opts.write_chapters = write_chapters
+        if write_chapters is not None:
+            opts.write_chapters = write_chapters
         if select is not None:
             opts.select = select
-        opts.page_num = page_num
+        if page_num is not None:
+            opts.page_num = page_num
         opts.expand_all = expand_all or opts.expand_all
         if node_names is not None:
             opts.node_names = dict(node_names)
@@ -241,6 +247,7 @@ class bilibili_extractor(extractor):
         self.ffmpeg = ffmpeg
         self._client = client
         self._own_client = client is None
+        self._notices: list[str] = []
 
     def _cli(self) -> bilibili_client:
         if self._client is None:
@@ -281,9 +288,12 @@ class bilibili_extractor(extractor):
         if not parts:
             raise RuntimeError("no downloadable parts after filtering")
 
-        multi = len(parts) > 1 or len(probe.parts) > 1
+        # an entry of a list is never named after the list
+        multi = len(parts) > 1 or len(probe.parts) > 1 or probe.kind in list_kinds
         files: list[extracted_file] = []
         job_meta = self._job_metadata(probe)
+        if missing := self._missing_selection(parts, probe.kind):
+            job_meta.extra["notice"] = f"找不到已勾選的項目，未下載：{'、'.join(missing)}"
         if probe.kind in {"audio", "audio_menu"} or self.options.audio_only:
             ext = ".m4a"
         else:
@@ -348,6 +358,8 @@ class bilibili_extractor(extractor):
                         "audio_id": part.audio_id,
                         "container": self.options.container,
                         "duration": part.duration,
+                        "video_page": part.video_page,
+                        "part_count": part.part_count,
                     },
                     metadata=part_meta,
                 )
@@ -403,6 +415,9 @@ class bilibili_extractor(extractor):
         probe = handler(cli, target, final_url)
         if self.options.expand_all and probe.kind in expand_all_kinds:
             probe = self._expand_probe(cli, probe, target)
+        for p in probe.parts:
+            if key := _item_key(_dict_to_part(p), probe.kind):
+                p["item"] = key
         probe.naming_template = default_template_for(
             probe.kind, multi=len(probe.parts) > 1
         )
@@ -453,6 +468,10 @@ class bilibili_extractor(extractor):
         )
         ok = 0
         failed = 0
+        notice = result.metadata.extra.get("notice") if result.metadata else None
+        self._notices = [notice] if notice else []
+        if notice and emit is None:
+            print(notice, file=sys.stderr)
         for idx, f in enumerate(result.files):
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("cancelled")
@@ -1275,6 +1294,7 @@ class bilibili_extractor(extractor):
                     upload_date=_pubdate_iso(m.get("fav_time") or m.get("ctime")),
                     needs_expand=not m.get("cid"),
                     kind="video",
+                    part_count=_int_or_none(m.get("page")),
                 )
             )
         total = int(info.get("media_count") or len(parts))
@@ -1336,6 +1356,7 @@ class bilibili_extractor(extractor):
                     duration=_int_or_none(v.get("duration")),
                     needs_expand=not v.get("cid"),
                     kind="video",
+                    part_count=_int_or_none(v.get("videos")),
                 )
             )
         total = int(data.get("count") or len(parts))
@@ -1389,6 +1410,8 @@ class bilibili_extractor(extractor):
                     duration=_int_or_none(v.get("duration")),
                     needs_expand=not history.get("cid"),
                     kind="video",
+                    video_page=_history_page(history),
+                    part_count=_int_or_none(v.get("videos")),
                 )
             )
         page = data.get("page") or {}
@@ -1787,16 +1810,26 @@ class bilibili_extractor(extractor):
         meta = dict(f.meta)
         kind = str(meta.get("kind") or "video")
 
+        def warn(text: str) -> None:
+            self._warn(f, text, emit=emit, job_id=job_id, file_id=file_id)
+
         if meta.get("needs_expand") and meta.get("bvid"):
             view = cli.view(str(meta["bvid"]))
             pages = view.get("pages") or []
             if pages:
+                meta["part_count"] = len(pages)
                 meta["cid"] = int(pages[0]["cid"])
                 meta["aid"] = view.get("aid")
                 if not meta.get("part_title"):
                     meta["part_title"] = view.get("title")
             elif view.get("cid"):
                 meta["cid"] = int(view["cid"])
+
+        if str(meta.get("probe_kind")) in list_kinds and (meta.get("part_count") or 0) > 1:
+            warn(
+                f"「{meta.get('part_title') or f.name}」只下載第 {meta.get('video_page') or 1} P，"
+                f"還有 {meta['part_count'] - 1} 個分 P 沒下載"
+            )
 
         if kind == "audio" or meta.get("audio_id"):
             return self._download_audio(
@@ -1844,6 +1877,8 @@ class bilibili_extractor(extractor):
                 headers=stream_headers(),
             )
             path = download_file(item, opts, job_id=job_id, emit=emit)
+            if self.options.embed_danmaku:
+                warn(f"「{meta.get('part_title') or f.name}」不是 DASH 串流，彈幕未嵌入影片")
             self._write_extras(cli, meta, dest=path, emit=emit, job_id=job_id, file_id=file_id)
             return path
 
@@ -1852,6 +1887,9 @@ class bilibili_extractor(extractor):
             candidate_urls(stream_urls(audio_stream)) if audio_stream else []
         )
         audio_only = bool(self.options.audio_only)
+        # a resumed job continues these files, and by then the list may have
+        # moved: the names must say which stream they hold
+        audio_name = f"audio_{cid}_{(audio_stream or {}).get('id')}.m4s"
 
         if audio_only:
             if not a_urls:
@@ -1861,7 +1899,7 @@ class bilibili_extractor(extractor):
                 dest = dest.with_suffix(".m4a")
             work = work_dir(dest, file_id)
             work.mkdir(parents=True, exist_ok=True)
-            audio_part = work / "audio.m4s"
+            audio_part = work / audio_name
             media_headers = stream_headers()
             try:
                 self._download_with_fallbacks(
@@ -1910,10 +1948,11 @@ class bilibili_extractor(extractor):
 
         work = work_dir(dest, file_id)
         work.mkdir(parents=True, exist_ok=True)
-        video_part = work / f"video_q{used_qn}.m4s"
-        audio_part = work / "audio.m4s" if a_urls else None
+        video_part = work / f"video_{cid}_q{used_qn}_{video_stream.get('codecid')}.m4s"
+        audio_part = work / audio_name if a_urls else None
         chapters_path: Path | None = None
         embed_subs: list[tuple[Path, str | None]] = []
+        danmaku: list[dict[str, Any]] | None = None
         media_headers = stream_headers()
 
         try:
@@ -1988,6 +2027,21 @@ class bilibili_extractor(extractor):
                             )
                         except bilibili_api_error:
                             continue
+            if self.options.embed_danmaku:
+                try:
+                    danmaku = self._danmaku_entries(cli, meta)
+                except bilibili_api_error as exc:
+                    warn(f"「{meta.get('part_title') or f.name}」彈幕未嵌入影片：{exc}")
+                if danmaku:
+                    path = write_danmaku(
+                        danmaku,
+                        work / "danmaku.ass",
+                        fmt="ass",
+                        cid=cid,
+                        title=str(meta.get("part_title") or dest.stem),
+                        style=self.options.ass_style,
+                    )
+                    embed_subs.append((path, "chi"))
 
             if emit:
                 emit.merging(
@@ -1996,19 +2050,16 @@ class bilibili_extractor(extractor):
                     path=str(dest),
                     message="merging DASH video+audio with FFmpeg",
                 )
+            streams = (video_part, audio_part, dest)
+            tools = {"ffmpeg": self.ffmpeg, "chapters_path": chapters_path}
             try:
-                merge_dash(
-                    video_part,
-                    audio_part,
-                    dest,
-                    ffmpeg=self.ffmpeg,
-                    chapters_path=chapters_path,
-                    subtitle_paths=embed_subs or None,
-                )
-            except ffmpeg_missing_error:
-                raise
-            except merge_error:
-                raise
+                merge_dash(*streams, **tools, subtitle_paths=embed_subs or None)
+            except merge_error as exc:
+                if not embed_subs:
+                    raise
+                merge_dash(*streams, **tools)
+                reason = str(exc).splitlines()[-1][-200:]
+                warn(f"「{meta.get('part_title') or f.name}」彈幕／字幕未嵌入影片：{reason}")
 
             self._write_extras(
                 cli,
@@ -2018,6 +2069,7 @@ class bilibili_extractor(extractor):
                 job_id=job_id,
                 file_id=file_id,
                 player_hint=None,
+                danmaku=danmaku,
             )
         except InterruptedError:
             raise  # a resumed job continues from these partial streams
@@ -2071,6 +2123,35 @@ class bilibili_extractor(extractor):
                 last = exc
         raise RuntimeError(f"audio download failed: {last}")
 
+    def _warn(
+        self,
+        f: extracted_file,
+        text: str,
+        *,
+        emit: emitter | None,
+        job_id: str,
+        file_id: str,
+    ) -> None:
+        """tell the user now, and keep it with the file in the history."""
+        if f.metadata is not None:
+            old = f.metadata.extra.get("notice")
+            f.metadata.extra["notice"] = f"{old}；{text}" if old else text
+        self._notices.append(text)
+        if emit is None:
+            print(text, file=sys.stderr)
+        else:
+            # each event repeats the earlier notices: the app shows the last one
+            emit.warning(job=job_id, file=file_id, message="；".join(self._notices))
+
+    @staticmethod
+    def _danmaku_entries(
+        cli: bilibili_client, meta: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        aid = int(meta["aid"]) if meta.get("aid") is not None else None
+        return cli.fetch_danmaku_entries(
+            int(meta["cid"]), aid=aid, duration=meta.get("duration")
+        )
+
     def _write_extras(
         self,
         cli: bilibili_client,
@@ -2081,6 +2162,7 @@ class bilibili_extractor(extractor):
         job_id: str,
         file_id: str,
         player_hint: dict[str, Any] | None = None,
+        danmaku: list[dict[str, Any]] | None = None,
     ) -> None:
         cid = int(meta.get("cid") or 0)
         bvid = str(meta.get("bvid") or "")
@@ -2088,15 +2170,13 @@ class bilibili_extractor(extractor):
 
         if self.options.danmaku_format and cid:
             try:
-                aid = int(meta["aid"]) if meta.get("aid") is not None else None
-                duration = meta.get("duration")
-                entries = cli.fetch_danmaku_entries(
-                    cid, aid=aid, duration=duration
-                )
+                if danmaku is None:
+                    danmaku = self._danmaku_entries(cli, meta)
+                fmt = self.options.danmaku_format.lower().strip()
                 path = write_danmaku(
-                    entries,
-                    Path(f"{stem}.danmaku"),
-                    fmt=self.options.danmaku_format,
+                    danmaku,
+                    Path(f"{stem}.danmaku.{fmt}"),
+                    fmt=fmt,
                     cid=cid,
                     title=str(meta.get("part_title") or dest.stem),
                     style=self.options.ass_style,
@@ -2109,24 +2189,6 @@ class bilibili_extractor(extractor):
                         path=str(path),
                         role="danmaku",
                     )
-                if (
-                    self.options.embed_danmaku
-                    and self.options.danmaku_format == "ass"
-                    and dest.suffix.lower() in {".mkv", ".mp4"}
-                ):
-                    # re-mux with danmaku as subtitle track
-                    try:
-                        tmp = dest.with_suffix(dest.suffix + ".tmp")
-                        merge_dash(
-                            dest,
-                            None,
-                            tmp,
-                            ffmpeg=self.ffmpeg,
-                            subtitle_paths=[(path, "chi")],
-                        )
-                        tmp.replace(dest)
-                    except merge_error:
-                        pass
             except bilibili_api_error:
                 pass
 
@@ -2141,12 +2203,13 @@ class bilibili_extractor(extractor):
                     tracks_from_player(player),
                     languages=self.options.subtitle_languages or None,
                 )
+                fmt = self.options.subtitle_format.lower().strip()
                 for track in tracks:
                     raw = cli.get_json_url(track.url)
                     path = write_subtitle(
                         raw,
-                        Path(f"{stem}.{safe_filename(track.language)}"),
-                        fmt=self.options.subtitle_format,
+                        Path(f"{stem}.{safe_filename(track.language)}.{fmt}"),
+                        fmt=fmt,
                         title=track.language_doc,
                         style=self.options.ass_style,
                     )
@@ -2248,17 +2311,12 @@ class bilibili_extractor(extractor):
         else:
             return probe
 
-        # renumber pages then apply existing filters
+        # number the whole list, then filter: _select_parts filters once more, so
+        # the survivors must keep their numbers
         for i, p in enumerate(parts, start=1):
             p.page = i
-        filtered = apply_filter(
-            [_part_dict(p) for p in parts],
-            self.options.select,
-            checked_pages=set(self.options.checked_pages or []) or None,
-        )
-        parts = [_dict_to_part(p) for p in filtered]
-        for i, p in enumerate(parts, start=1):
-            p.page = i
+        total = len(parts)
+        parts = self._filter_parts(parts, kind)
         self._progress("expand", 1, 1, f"expanded to {len(parts)} items")
         probe.parts = [_part_dict(p) for p in parts]
         probe.message = (probe.message or "") + f" — expanded {len(parts)} items"
@@ -2267,6 +2325,7 @@ class bilibili_extractor(extractor):
             "total_items": len(parts),
             "current_page": 1,
             "expanded": True,
+            "filtered": len(parts) < total,
         }
         meta = dict(probe.meta or {})
         meta["expanded"] = True
@@ -2329,6 +2388,7 @@ class bilibili_extractor(extractor):
                         upload_date=_pubdate_iso(m.get("fav_time") or m.get("ctime")),
                         needs_expand=not m.get("cid"),
                         kind="video",
+                        part_count=_int_or_none(m.get("page")),
                     )
                 )
             if not (data.get("medias") or []):
@@ -2438,6 +2498,7 @@ class bilibili_extractor(extractor):
                         duration=_int_or_none(v.get("duration")),
                         needs_expand=not v.get("cid"),
                         kind="video",
+                        part_count=_int_or_none(v.get("videos")),
                     )
                 )
             if not (data.get("list") or []):
@@ -2475,6 +2536,8 @@ class bilibili_extractor(extractor):
                         duration=_int_or_none(v.get("duration")),
                         needs_expand=not history.get("cid"),
                         kind="video",
+                        video_page=_history_page(history),
+                        part_count=_int_or_none(v.get("videos")),
                     )
                 )
             if not (data.get("list") or []):
@@ -2620,17 +2683,35 @@ class bilibili_extractor(extractor):
                 parts.append(p)
         return parts
 
-    def _select_parts(self, probe: probe_info) -> list[part_info]:
-        all_parts = [_dict_to_part(p) for p in probe.parts]
-        checked = set(self.options.checked_pages or [])
+    def _filter_parts(self, parts: list[part_info], kind: str) -> list[part_info]:
         filtered = apply_filter(
-            [_part_dict(p) for p in all_parts],
+            [_part_dict(p) for p in parts],
             self.options.select,
-            checked_pages=checked or None,
+            checked_pages=set(self.options.checked_pages or []) or None,
         )
-        if filtered:
-            all_parts = [_dict_to_part(p) for p in filtered]
-        elif self.options.select and not self.options.select.is_empty():
+        parts = [_dict_to_part(p) for p in filtered]
+        wanted = set(self.options.checked_items or [])
+        if not wanted:
+            return parts
+        # keyed, because one video can be in several folders
+        found: dict[str, part_info] = {}
+        for p in parts:
+            key = _item_key(p, kind)
+            if key and not wanted.isdisjoint({key, p.bvid}):
+                found.setdefault(key, p)
+        return list(found.values())
+
+    def _missing_selection(self, parts: list[part_info], kind: str) -> list[str]:
+        """ticked entries that the list no longer has."""
+        found = {p.bvid for p in parts} | {_item_key(p, kind) for p in parts}
+        pages = {p.page for p in parts}
+        return [i for i in self.options.checked_items or [] if i not in found] + [
+            f"P{n}" for n in self.options.checked_pages or [] if n not in pages
+        ]
+
+    def _select_parts(self, probe: probe_info) -> list[part_info]:
+        all_parts = self._filter_parts([_dict_to_part(p) for p in probe.parts], probe.kind)
+        if not all_parts:
             return []
 
         selector = self.part
@@ -2671,8 +2752,10 @@ class bilibili_extractor(extractor):
     def _part_item_id(part: part_info, kind: str) -> str:
         if part.audio_id:
             return f"au{part.audio_id}"
+        if part.ep_id and kind in list_kinds:
+            return f"bangumi/ep{part.ep_id}"
         if part.bvid:
-            return f"{part.bvid}/p{part.page}"
+            return f"{part.bvid}/p{_video_page(part, kind)}"
         if part.ep_id:
             return f"{kind}/ep{part.ep_id}"
         return f"{kind}/p{part.page}"
@@ -2683,16 +2766,37 @@ class bilibili_extractor(extractor):
             return f"https://www.bilibili.com/audio/au{part.audio_id}"
         if kind == "cheese" and part.ep_id:
             return f"https://www.bilibili.com/cheese/play/ep{part.ep_id}"
-        if part.ep_id and kind == "bangumi":
+        if part.ep_id and (kind == "bangumi" or kind in list_kinds):
             return f"https://www.bilibili.com/bangumi/play/ep{part.ep_id}"
         if part.bvid:
-            return f"https://www.bilibili.com/video/{part.bvid}?p={part.page}"
+            return f"https://www.bilibili.com/video/{part.bvid}?p={_video_page(part, kind)}"
         return "https://www.bilibili.com/"
 
 
 def work_dir(dest: Path, file_id: str) -> Path:
     """where the separate video / audio streams of `dest` are kept until merged."""
     return dest.parent / f".udl-bili-{file_id.replace(':', '_')}"
+
+
+def _video_page(part: part_info, kind: str) -> int:
+    """the part of the video itself; in a list `page` is only the position."""
+    return part.video_page or 1 if kind in list_kinds else part.page
+
+
+def _history_page(history: dict[str, Any]) -> int | None:
+    # without a cid the first part is downloaded, whatever was watched last
+    return _int_or_none(history.get("page")) if history.get("cid") else None
+
+
+def _item_key(part: part_info, kind: str) -> str | None:
+    """names an entry whose position can change before the job runs."""
+    if part.audio_id:
+        return f"au{part.audio_id}"
+    if part.ep_id:
+        return f"ep{part.ep_id}"
+    if part.bvid and kind in list_kinds:
+        return f"{part.bvid}/p{part.video_page}" if part.video_page else part.bvid
+    return None
 
 
 def _part_dict(p: part_info) -> dict[str, Any]:
@@ -2710,6 +2814,8 @@ def _part_dict(p: part_info) -> dict[str, Any]:
         "needs_expand": p.needs_expand,
         "kind": p.kind,
         "audio_id": p.audio_id,
+        "video_page": p.video_page,
+        "part_count": p.part_count,
     }
 
 
@@ -2728,6 +2834,8 @@ def _dict_to_part(p: dict[str, Any]) -> part_info:
         needs_expand=bool(p.get("needs_expand")),
         kind=str(p.get("kind") or "video"),
         audio_id=int(p["audio_id"]) if p.get("audio_id") is not None else None,
+        video_page=_int_or_none(p.get("video_page")),
+        part_count=_int_or_none(p.get("part_count")),
     )
 
 

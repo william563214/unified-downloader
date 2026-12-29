@@ -170,7 +170,9 @@ def test_paused_bilibili_download_continues(
         title="V",
         files=[extracted_file(url="u", name="v.mp4", meta={"bvid": "BV1", "cid": 1})],
     )
-    first, path = ("audio.m4s", "/a") if audio_only else ("video_q80.m4s", "/v")
+    first, path = (
+        ("audio_1_30280.m4s", "/a") if audio_only else ("video_1_q80_7.m4s", "/v")
+    )
     part = bili.work_dir(tmp_path / "v.mp4", "j1:0") / f"{first}.part"
 
     cancel = threading.Event()

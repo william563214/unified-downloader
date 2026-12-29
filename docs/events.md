@@ -29,6 +29,15 @@ Bilibili 清單翻頁／巢狀展開進度（在最終 `probe` 之前可能多�
 {"ev":"expand","phase":"space","current":2,"total":5,"message":"UP space page 2/5"}
 ```
 
+### `warning`（`udl get URL --json`）
+
+下載照常進行，但有內容沒拿到（例如清單裡的多分 P 影片只下載第 1 P、彈幕未嵌入）。
+`message` 會累計這個任務先前的提示，顯示最後一筆即可；同樣的文字也存進該檔案的 `metadata.extra.notice`。
+
+```json
+{"ev":"warning","job":"<job-id>","file":"<job-id>:0","message":"「標題」只下載第 1 P，還有 29 個分 P 沒下載"}
+```
+
 ### `probe`（`udl probe URL --json`）
 
 不下載，只取中繼資料（供 GUI 分 P／畫質選擇）。
