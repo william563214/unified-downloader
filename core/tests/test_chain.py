@@ -169,6 +169,39 @@ def test_a_wrong_checksum_after_the_extraction_keeps_the_archive(tmp_path, opts)
     assert [p.name for p in tmp_path.rglob("*.zip")] == ["p.zip"]
 
 
+def test_a_checksum_file_beside_the_archive_is_found_after_the_move_step(tmp_path):
+    make_zip(tmp_path / "p.zip", "1.jpg")
+    (tmp_path / "p.zip.sha256").write_text("0" * 64)
+    res = run(
+        tmp_path,
+        ["p.zip"],
+        extract=unzip_delete,
+        order=["extract", "move", "checksum"],
+        move_template="M/{name}.{ext}",
+    )
+    assert "mismatch" in res.file_failures[0]["message"]
+    assert (tmp_path / "p.zip").exists()
+
+
+@pytest.mark.parametrize("conflict", ["overwrite", "rename", "error"])
+def test_an_archive_to_be_deleted_does_not_replace_an_older_one(tmp_path, conflict):
+    make_zip(tmp_path / "p.zip", "1.jpg")
+    old = tmp_path / "M/p.zip"
+    old.parent.mkdir()
+    old.write_text("older archive")
+    res = run(
+        tmp_path,
+        ["p.zip"],
+        extract=unzip_delete,
+        order=["checksum", "extract", "move"],
+        move_template="M/{name}.{ext}",
+        name_conflict=conflict,
+    )
+    assert res.file_failures == {}
+    assert files_under(tmp_path) == ["M/1.jpg", "M/p.zip"]
+    assert old.read_text() == "older archive"
+
+
 @pytest.mark.parametrize("opts", checks)
 @pytest.mark.parametrize("clean", [True, False])
 def test_archive_is_deleted_once_the_scan_has_passed(tmp_path, opts, clean):

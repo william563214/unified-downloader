@@ -239,6 +239,8 @@ def test_documents_that_happen_to_be_zips_are_left_alone(tmp_path, name):
         "pack.zip.1",
         "x.zip.001",
         "pack.v1.2.3",
+        "tool.v1.2",
+        "My.Album.2023",
     ],
 )
 def test_unnamed_archives_are_recognized_by_content(tmp_path, name):
@@ -292,7 +294,8 @@ samples = [
         "上.mp4 新.txt 2023年.txt 6寸.jpg",
         "cp437 cp850 utf-8": "España.txt mañana.txt El\xa0niño.mp4 Año\xa0nuevo.jpg "
         "Muñoz\xa0-\xa0Señor.mp3 SEÑAL.txt baño.txt otoño.jpg piñata.png señores.txt café.txt "
-        "Receta\xa0de\xa0ñoquis.mp4 ñoquis.mp4 Ñoño.txt Ñengo\xa0Flow.mp3 Ñuñoa.jpg Los\xa0ñus.txt",
+        "Receta\xa0de\xa0ñoquis.mp4 ñoquis.mp4 Ñoño.txt Ñengo\xa0Flow.mp3 Ñuñoa.jpg Los\xa0ñus.txt "
+        "Saúl\xa0Ñíguez.mp4 Compañía\xa0Ñoña.pdf",
         "utf-8": "Привет.txt Новая\xa0папка/Документ.doc Ελλάδα.txt Φωτογραφίες/1.jpg Łódź.txt "
         "İstanbul.txt Việt\xa0Nam.txt München.txt Espan\u0303a.txt 画像.jpg 图片.jpg 圖片.jpg",
     }.items()
@@ -358,3 +361,29 @@ def test_the_first_part_of_a_split_archive_is_left_alone(tmp_path):
     part.write_bytes(whole[: len(whole) // 2])
     assert extract_zip(part, options(delete_zip=True)) is None
     assert part.exists()
+
+
+@pytest.mark.parametrize("cut", range(5, 100, 10))
+def test_a_split_part_with_whole_archives_inside_is_left_alone(tmp_path, cut):
+    inner = make_zip(tmp_path / "inner.cbz", ("1.jpg", os.urandom(2000))).read_bytes()
+    with zipfile.ZipFile(tmp_path / "big.zip", "w") as zf:
+        for n in range(20):
+            zf.writestr(f"{n}.cbz", inner)
+    whole = (tmp_path / "big.zip").read_bytes()
+    part = tmp_path / "big.zip.001"
+    part.write_bytes(whole[: len(whole) * cut // 100])
+    assert extract_zip(part, options(delete_zip=True)) is None
+    assert part.exists()
+
+
+def make_multi_disk_zip(path):
+    data = make_zip(path, ("a.txt", "1")).read_bytes()
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 0, 2)
+    path.write_bytes(data[:-22] + locator + data[-22:])
+    return path
+
+
+@pytest.mark.parametrize("name", ["download", "x.zip.001"])
+def test_a_damaged_archive_is_reported(tmp_path, name):
+    result = extract_zip(make_multi_disk_zip(tmp_path / name), options())
+    assert (result.ok, result.code) == (False, "extract_failed")

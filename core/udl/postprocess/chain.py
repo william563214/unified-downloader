@@ -304,6 +304,7 @@ def run_postprocessor_chain(
                 emit=emit,
                 source_url=result.url,
                 written=written,
+                deletes_archives=delete_after is not None,
             )
         elif step == "exec":
             _run_exec_step(states, opts, job_id=job_id, emit=emit)
@@ -634,9 +635,13 @@ def _run_move_step(
     emit: emitter | None,
     source_url: str | None = None,
     written: set[str],
+    deletes_archives: bool,
 ) -> None:
     for state in states:
         if not state.ok or _archive_is_gone(state):
+            continue
+        if deletes_archives and state.extract is not None and state.extract.extracted_paths:
+            # the archive waits for its checks: they need the checksum file beside it
             continue
         target = _resolve_move_target(
             state,

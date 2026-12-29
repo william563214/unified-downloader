@@ -40,6 +40,10 @@ _kana_word_re = re.compile(
 )
 # endings that say nothing about the content: "v1.2", "pack.zip.1", "download.php"
 _vague_ext_re = re.compile(r"\.(\d+|bin|php|aspx?|jsp|cgi)", re.IGNORECASE)
+# ZIP-based types: "report.docx.2" is a document, "tool.v1.2" may be an archive
+_zip_based_exts = frozenset(
+    ".docx .xlsx .pptx .odt .ods .odp .epub .apk .jar .cbz .ipa".split()
+)
 # WinZip AES marker; zipfile only decrypts the traditional cipher
 _aes_method = 99
 
@@ -208,18 +212,28 @@ def is_zip_candidate(path: str | Path) -> bool:
     if target.suffix.lower() == ".zip":
         return True
     ext = _file_ext_re.search(target.name)
-    if ext and ext.group()[1:].isdigit():
-        # "report.docx.2" is a document, "pack.zip.1" an archive
-        ext = _file_ext_re.search(target.name[: ext.start()]) or ext
-    if ext and ext.group().lower() != ".zip" and not _vague_ext_re.fullmatch(ext.group()):
+    if ext and not _vague_ext_re.fullmatch(ext.group()):
+        return False
+    numbered = ext is not None and ext.group()[1:].isdigit()
+    if numbered and Path(target.stem).suffix.lower() in _zip_based_exts:
         return False
     try:
         with target.open("rb") as fh:
             head = fh.read(4)
     except OSError:
         return False
-    # the first part of a split archive has the magic but no index
-    return head == zip_magic and zipfile.is_zipfile(target)
+    if head != zip_magic:
+        return False
+    # the first part of a split archive has no index, or that of a ZIP inside it
+    try:
+        if not zipfile.is_zipfile(target):
+            return False
+        if numbered:
+            with zipfile.ZipFile(target) as zf:
+                return min((i.header_offset for i in zf.infolist()), default=0) == 0
+    except Exception:  # noqa: BLE001 — damaged: the extraction reports why
+        pass
+    return True
 
 
 def resolve_password_candidates(
@@ -305,11 +319,11 @@ def _in_gb2312(ch: str) -> bool:
 def _is_western(big5_text: str) -> bool:
     """true for "España": cp950 reads ñ and the next letter as one character."""
     hanzi = "[\u3400-\u9fff\uf900-\ufaff]"
-    # "Ñoño": nothing but ñ or Ñ with a vowel; after a digit it is "6寸"
+    # "Ñoño": nothing but ñ or Ñ with a vowel, í or ó; after a digit it is "6寸"
     pairs = [ch.encode("cp950") for ch in big5_text if _is_hanzi(ch)]
     if (
         pairs
-        and all(re.fullmatch(rb"[\xa4\xa5][aeiou]", pair) for pair in pairs)
+        and all(re.fullmatch(rb"[\xa4\xa5][aeiou\xa1\xa2]", pair) for pair in pairs)
         and not re.search(rf"\d{hanzi}", big5_text)
     ):
         return True

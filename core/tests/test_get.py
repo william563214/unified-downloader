@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import struct
 import threading
 import time
 import zipfile
@@ -134,6 +136,25 @@ def test_checksum_after_extraction_and_deletion_still_counts(site, get):
     code, _events, files = get(f"{base}/pack.zip", "--sha256", digest, *args)
     # the kept archive is still there, the second download is not
     assert (code, files) == (0, ["pack (1)/初音.txt", "pack.zip", "pack/初音.txt"])
+
+
+def test_a_damaged_archive_ends_with_a_reason(site, get, tmp_path):
+    root, base = site
+    data = (root / "pack.zip").read_bytes()
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 0, 2)
+    (root / "download").write_bytes(data[:-22] + locator + data[-22:])
+    code, events, files = get(f"{base}/download", "--auto-extract")
+    assert (code, files) == (1, ["download"])
+    assert "error" in {e["ev"] for e in events}
+    conn = sqlite3.connect(tmp_path / "t.sqlite3")
+    assert conn.execute("select status, error_message from queue_jobs").fetchall() == [
+        ("error", "not a valid zip archive")
+    ]
+    assert conn.execute("select status from history_jobs").fetchall() == [("error",)]
+    assert conn.execute("select name, status from history_files").fetchall() == [
+        ("download", "error")
+    ]
+    conn.close()
 
 
 def test_db_option_leaves_the_default_store_alone(site, get, private_store):
