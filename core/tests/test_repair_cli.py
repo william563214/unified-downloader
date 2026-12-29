@@ -78,3 +78,39 @@ def test_a_file_removed_from_the_records_can_be_downloaded_again(monkeypatch, fi
     if "b" in files:
         assert find_duplicate(conn, site="iwara", item_id="b")
     conn.close()
+
+
+@pytest.mark.parametrize("ticked", [["j:1"], ["j:1", "j:1:cover"], ["j:1:cover", "j:1"]])
+def test_a_removed_video_takes_its_nfo_and_cover_records_along(monkeypatch, capsys, ticked):
+    conn = connect()
+    conn.execute(
+        "insert into history_jobs (id, site, item_id, status) values ('j', 'iwara', 'v1', 'done')"
+    )
+    for file in ("j:1", "j:1:cover", "j:1:nfo", "j:10", "j:10:cover"):
+        conn.execute(
+            "insert into history_files (job_id, file_id, site, item_id, status)"
+            " values ('j', ?, 'iwara', ?, 'done')",
+            (file, "v" + file.split(":")[1]),
+        )
+    conn.commit()
+    rows = {r["file_id"]: r["id"] for r in conn.execute("select id, file_id from history_files")}
+    issues = [{"kind": "missing_file", "job_id": "j", "file_row_id": rows[f]} for f in ticked]
+    send(monkeypatch, json.dumps(issues).encode() + b"\n")
+
+    assert main(["repair", "fix", "remove-stale", "--json", "--issues", "-"]) == 0
+
+    result = json.loads(capsys.readouterr().out)
+    assert (len(result["ok"]), result["errors"]) == (len(ticked), [])
+    assert find_duplicate(conn, site="iwara", item_id="v1") is None
+    assert find_duplicate(conn, site="iwara", item_id="v10")
+    left = {r["file_id"] for r in conn.execute("select file_id from history_files")}
+    conn.close()
+    assert left == {"j:10", "j:10:cover"}
+
+
+def test_removing_an_unknown_record_is_still_an_error(monkeypatch, capsys):
+    send(monkeypatch, b'[{"kind": "missing_file", "job_id": "j", "file_row_id": 7}]\n')
+    assert main(["repair", "fix", "remove-stale", "--json", "--issues", "-"]) == 1
+    assert json.loads(capsys.readouterr().out)["errors"] == [
+        {"file_row_id": 7, "error": "not found"}
+    ]

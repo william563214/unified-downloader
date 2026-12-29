@@ -456,11 +456,16 @@ def update_file_path(
 
 def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
     row = conn.execute(
-        "select job_id from history_files where id = ?", (file_row_id,)
+        "select job_id, file_id from history_files where id = ?", (file_row_id,)
     ).fetchone()
     if row is None:
         return False
-    conn.execute("delete from history_files where id = ?", (file_row_id,))
+    # its NFO and cover ("<file id>:nfo") have the item id of the file itself
+    conn.execute(
+        "delete from history_files where id = ?"
+        " or (job_id = ? and substr(file_id, 1, length(?)) = ?)",
+        (file_row_id, row["job_id"], f"{row['file_id']}:", f"{row['file_id']}:"),
+    )
     # a job still marked done would make a new download of this file a duplicate
     conn.execute(
         "update history_jobs set status = 'error', updated_at = datetime('now')"
@@ -710,8 +715,10 @@ def apply_repair_actions(
                 row_ids.append(int(issue["file_row_id"]))
             elif issue.get("job_id") and issue.get("kind") == "stale_record":
                 job_delete.append(str(issue["job_id"]))
+        # a ticked NFO or cover may already be gone together with its video
+        known = {row["id"] for row in conn.execute("select id from history_files")}
         for rid in row_ids:
-            if remove_file_record(conn, rid):
+            if remove_file_record(conn, rid) or rid in known:
                 results["ok"].append({"file_row_id": rid, "removed": True})
             else:
                 results["errors"].append({"file_row_id": rid, "error": "not found"})

@@ -422,6 +422,8 @@ export default function App() {
   const notifiedRef = useRef<Set<string>>(new Set());
   // queues that had unfinished jobs and have not run their after-action yet
   const busyQueuesRef = useRef<Set<string>>(new Set());
+  // queues that ran at least one job since they last finished
+  const ranQueuesRef = useRef<Set<string>>(new Set());
   // limit being written to the default queue, and how many writes have ended
   const wantedLimitRef = useRef<number | null>(null);
   const limitWritesRef = useRef(0);
@@ -1367,10 +1369,17 @@ export default function App() {
       // counts down again once that work has finished
       busyQueuesRef.current.add(pending);
     }
+    for (const job of jobs) {
+      if (job.status === "running") {
+        ranQueuesRef.current.add(job.queueName || "default");
+      }
+    }
     for (const runtime of finishedQueues(busyQueuesRef.current, jobs, queues)) {
       const name = runtime.name;
       beginAfterAction(runtime.after_completion, name);
-      if (runtime.queue.repeat_mode === "once") {
+      // cancelling waiting jobs does not use up the single run
+      const ran = ranQueuesRef.current.delete(name);
+      if (ran && runtime.queue.repeat_mode === "once") {
         void invoke("schedule_complete_once", { name })
           .then(() => refreshScheduler())
           .catch(() => {
@@ -1923,6 +1932,17 @@ export default function App() {
       setError(humanizeError(String(e)));
       return;
     }
+    // a finished run-once queue would never start them again; the mark may be
+    // newer than the status, so it is cleared without looking at it
+    const names = new Set(targets.map((j) => j.queueName || "default"));
+    const once = (schedulerStatus?.queues ?? []).filter(
+      (q) => q.queue.repeat_mode === "once" && names.has(q.name),
+    );
+    try {
+      for (const { name } of once) await invoke("schedule_reset_once", { name });
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
     for (const id of ids) {
       touchedRef.current.set(id, Date.now());
       notifiedRef.current.delete(`${id}:done`);
@@ -1942,6 +1962,7 @@ export default function App() {
           : j,
       ),
     );
+    if (once.length > 0) void refreshSchedulerRef.current();
   }
 
   async function openFolder(path: string) {
