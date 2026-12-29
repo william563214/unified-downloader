@@ -52,6 +52,7 @@ const code_messages: Record<string, string> = {
 };
 
 const text_patterns: Array<[RegExp, string]> = [
+  [/iwara sync already running/i, "另一個 Iwara 同步正在進行，請稍後再試"],
   [/ffmpeg not found/i, code_messages.ffmpeg_missing],
   [/ffmpeg_missing/i, code_messages.ffmpeg_missing],
   [/checksum mismatch/i, "FFmpeg 校驗失敗，檔案可能損壞或被竄改"],

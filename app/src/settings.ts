@@ -1,3 +1,5 @@
+import { autoSyncMinutes } from "./iwara/autoSync.ts";
+
 export type DuplicateMode = "skip" | "overwrite" | "rename";
 export type CoverNaming = "poster" | "folder";
 export type NameConflictMode = "rename" | "overwrite" | "error";
@@ -173,6 +175,8 @@ export type AppSettings = {
   notificationsEnabled: boolean;
   minimizeToTray: boolean;
   themeMode: "system" | "light" | "dark";
+  /** Iwara subscription auto sync: minutes between two syncs, 0 = off */
+  iwaraAutoSyncMinutes: number;
   // MCP stdio server for AI clients (off by default)
   mcpEnabled: boolean;
   // v0.9-D checksum / post-download hook
@@ -307,6 +311,7 @@ export const default_settings: AppSettings = {
   notificationsEnabled: true,
   minimizeToTray: false,
   themeMode: "system",
+  iwaraAutoSyncMinutes: 0,
   mcpEnabled: false,
   checksumAuto: true,
   avHookEnabled: false,
@@ -384,6 +389,7 @@ export function importSettingsJson(
   if (merged.notificationsEnabled == null) merged.notificationsEnabled = true;
   if (merged.minimizeToTray == null) merged.minimizeToTray = false;
   if (!merged.themeMode) merged.themeMode = "system";
+  merged.iwaraAutoSyncMinutes = autoSyncMinutes(merged.iwaraAutoSyncMinutes);
   if (merged.mcpEnabled == null) merged.mcpEnabled = false;
   if (merged.autoExtractZip == null) merged.autoExtractZip = false;
   if (merged.extractTo !== "same_folder") merged.extractTo = "subfolder";

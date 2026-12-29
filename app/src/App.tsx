@@ -75,6 +75,12 @@ import { AccountSection } from "./iwara/AccountSection";
 import { BrowsePage } from "./iwara/BrowsePage";
 import { HomePage } from "./iwara/HomePage";
 import { SubscriptionsPage } from "./iwara/SubscriptionsPage";
+import {
+  auto_sync_labels,
+  autoSyncMinutes,
+  createSyncer,
+  type SyncState,
+} from "./iwara/autoSync";
 import { SchedulerPage } from "./SchedulerPage";
 import {
   type AfterCompletion,
@@ -383,6 +389,24 @@ export default function App() {
   const restoredRef = useRef(false);
   const jobsRef = useRef<JobRow[]>([]);
   const settingsRef = useRef(settings);
+  const [iwaraSyncing, setIwaraSyncing] = useState(false);
+  const [iwaraSyncer] = useState(() =>
+    createSyncer({
+      settings: () => ({
+        minutes: settingsRef.current.iwaraAutoSyncMinutes,
+        output: outputDirFor(settingsRef.current, "iwara"),
+      }),
+      readState: () => invoke<SyncState>("iwara_sync_state"),
+      sync: (auto, output) =>
+        invoke<SyncState>("iwara_sync", {
+          auto,
+          output,
+          cloudflareBypass: Boolean(settingsRef.current.iwaraCloudflareBypass),
+          maxPages: 5,
+        }),
+      onRunning: setIwaraSyncing,
+    }),
+  );
   const notifiedRef = useRef<Set<string>>(new Set());
   const afterFiredRef = useRef<Set<string>>(new Set());
   const powerTimerRef = useRef<number | null>(null);
@@ -555,6 +579,7 @@ export default function App() {
               : Boolean(loaded.notificationsEnabled),
           minimizeToTray: Boolean(loaded.minimizeToTray),
           themeMode: loaded.themeMode || "system",
+          iwaraAutoSyncMinutes: autoSyncMinutes(loaded.iwaraAutoSyncMinutes),
           mcpEnabled: Boolean(loaded.mcpEnabled),
           autoExtractZip: Boolean(loaded.autoExtractZip),
           extractTo:
@@ -1036,6 +1061,16 @@ export default function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [refreshScheduler]);
+
+  // the first check comes 30 seconds after the start, once the app has settled
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void iwaraSyncer.check().catch(() => {
+        /* the next check comes anyway */
+      });
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [iwaraSyncer]);
 
   const cancelPendingPower = useCallback(() => {
     if (powerTimerRef.current != null) {
@@ -2465,6 +2500,9 @@ export default function App() {
       ) : page === "iwara-subs" ? (
         <div className="page-shell">
           <SubscriptionsPage
+            autoSyncMinutes={settings.iwaraAutoSyncMinutes}
+            syncing={iwaraSyncing}
+            onSync={() => iwaraSyncer.run(false)}
             downloadDir={outputDirFor(settings, "iwara")}
             cloudflareBypass={Boolean(settings.iwaraCloudflareBypass)}
             onEnqueueStarted={showSyncedQueue}
@@ -3196,6 +3234,29 @@ export default function App() {
               />
               <span>Cloudflare 繞過（選用，預設關閉；安裝版未內附所需套件）</span>
             </label>
+            <label className="field compact">
+              <span>訂閱自動同步</span>
+              <select
+                value={settingsDraft.iwaraAutoSyncMinutes}
+                onChange={(e) => {
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    iwaraAutoSyncMinutes: Number(e.target.value),
+                  }));
+                  setSettingsDirty(true);
+                }}
+              >
+                {Object.entries(auto_sync_labels).map(([minutes, label]) => (
+                  <option key={minutes} value={minutes}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="hint">
+              開啟後會自動把訂閱的新影片加入下載佇列，只在程式開啟時執行。從未同步過的訂閱，第一次會加入最近
+              5 頁的影片。
+            </p>
             <AccountSection
               cloudflareBypass={Boolean(settingsDraft.iwaraCloudflareBypass)}
             />

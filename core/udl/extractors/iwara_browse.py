@@ -214,6 +214,11 @@ class iwara_browser:
     def extractor(self) -> iwara_extractor:
         return self._ext
 
+    def logged_in(self) -> bool:
+        """whether requests carry a login; raises when it cannot be renewed."""
+        self._ext._ensure_session_token()
+        return bool(self._ext.token)
+
     def close(self) -> None:
         close = getattr(self._ext, "close", None)
         if callable(close):

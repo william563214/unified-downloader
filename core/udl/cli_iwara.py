@@ -23,6 +23,7 @@ from udl.store.iwara_subs import (
     enqueue_videos,
     fetch_home_section,
     import_following_authors,
+    iwara_sync_busy,
     list_home_sections,
     list_new_items,
     list_subscriptions,
@@ -206,7 +207,12 @@ def add_iwara_parser(
         help="output directory for enqueued downloads",
     )
     p_sync.add_argument("--json", action="store_true")
-    p_sync.add_argument("--max-pages", type=int, default=5)
+    p_sync.add_argument(
+        "--max-pages",
+        type=int,
+        default=5,
+        help="pages read for a subscription that was never synced",
+    )
     p_sync.add_argument("--no-enqueue", action="store_true")
     p_sync.add_argument("--quality", default=None)
     p_sync.add_argument("--cloudflare-bypass", action="store_true")
@@ -392,6 +398,9 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                         cloudflare_bypass=bool(args.cloudflare_bypass),
                         quality=args.quality,
                     )
+                except iwara_sync_busy as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
                 finally:
                     browser.close()
                 payload["sync"] = sync_payload
@@ -551,6 +560,9 @@ def cmd_iwara(args: argparse.Namespace) -> int:
                 cloudflare_bypass=bool(args.cloudflare_bypass),
                 quality=args.quality,
             )
+        except iwara_sync_busy as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         finally:
             browser.close()
             conn.close()
