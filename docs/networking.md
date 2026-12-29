@@ -85,7 +85,7 @@ keychain 的密碼只會送給設定頁儲存的那個代理（scheme、主機�
 1. 依連線數把檔案切成初始區段並並行下載
 2. 任一連線完成後，將**最大未完成區段**對半切開，空出的連線接手後半
 3. 區段狀態寫在 `.part.udl-seg.json`（與 `.part` 同目錄），重啟後可續傳
-4. 續傳前以 ETag／Last-Modified（及大小）驗證；遠端變更則刪除 partial 重下
+4. 續傳前以 ETag／Last-Modified（及大小）驗證；遠端變更則刪除 partial 重下。伺服器回錯誤狀態、HTML 或大小不符的內容時會重試，仍失敗則保留 partial
 5. 伺服器不支援 Range → 刪除分段的 `.part`，自動回退單連線
 6. 單連線的來源資訊（大小、ETag、Last-Modified）寫在 `.part.udl-part.json`；續傳時不符、或沒有這個檔案，就從頭下載
 7. `Retry-After` 在 300 秒內會等待並顯示原因（可暫停／取消）；更長則直接失敗並說明需等多久

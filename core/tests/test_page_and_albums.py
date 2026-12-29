@@ -35,7 +35,7 @@ def site():
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            body = links.encode() if self.path == "/files/" else b"x" * 50
+            body = self.server.links.encode() if self.path == "/files/" else b"x" * 50
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -43,7 +43,7 @@ def site():
                 self.wfile.write(body)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    srv.requests = []
+    srv.requests, srv.links = [], links
     srv.base = f"http://127.0.0.1:{srv.server_port}"
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     yield srv
@@ -63,7 +63,8 @@ def scan(site, **filters):
     return {c.url.removeprefix(site.base): (c.kind, c.site) for c in result.candidates}
 
 
-mega = {"https://mega.nz/file/AAAA": ("site", "mega")}
+# the part after "#" is the decryption key
+mega = {"https://mega.nz/file/AAAA#BBBB": ("site", "mega")}
 
 
 def test_page_scan_lists_files_and_site_links_only(site):
@@ -80,6 +81,26 @@ def test_page_filters_apply_to_files(site):
     assert set(scan(site, extensions={"zip"})) == {"/files/b.zip", *mega}
     assert set(scan(site, size_min=100)) == set(mega)
     assert set(scan(site, same_domain=True)) == {"/files/a.mp4", "/files/b.zip"}
+
+
+def test_page_scan_lists_other_file_types(site):
+    names = [
+        "setup.exe", "app.dmg", "app.apk", "pkg.deb", "disc.iso", "x.torrent",
+        "live.m3u8", "clip.m2ts", "photo.jpg", "a.7z", "song.opus",
+    ]  # fmt: skip
+    site.links = "".join(f'<a href="{n}">x</a>' for n in [*names, "app.js", "x.css"])
+    assert set(scan(site)) == {f"/files/{n}" for n in names}
+
+
+def test_page_scan_lists_what_was_asked_for(site):
+    site.links = '<a href="data.xyz">x</a><a href="get?id=1" download>y</a><a href="z.q">z</a>'
+    assert set(scan(site)) == {"/files/get?id=1"}
+    assert set(scan(site, extensions={"xyz"})) == {"/files/data.xyz"}
+
+
+def test_old_mega_links_keep_their_key(site):
+    site.links = '<a href="https://mega.nz/#!AAAA!BBBB">x</a><a href="a.mp4#t=10">y</a>'
+    assert set(scan(site)) == {"https://mega.nz/#!AAAA!BBBB", "/files/a.mp4"}
 
 
 item = 'class="after:absolute after:z-10 after:inset-0"'

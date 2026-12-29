@@ -82,6 +82,21 @@ video_extensions = frozenset(
 audio_extensions = frozenset({"mp3", "m4a", "flac", "aac", "ogg", "opus", "wav", "wma"})
 image_extensions = frozenset({"jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif"})
 archive_extensions = frozenset({"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "iso"})
+# software and link files that are worth listing but have no kind of their own
+other_file_extensions = frozenset(
+    {
+        "apk", "appimage", "deb", "dmg", "exe", "img", "jar", "m2ts", "m3u8", "mpd",
+        "msi", "msix", "odt", "pkg", "ppt", "pptx", "rpm", "rtf", "torrent", "whl", "xapk",
+    }
+)  # fmt: skip
+listed_extensions = (
+    default_file_extensions
+    | video_extensions
+    | audio_extensions
+    | image_extensions
+    | archive_extensions
+    | other_file_extensions
+)
 skip_schemes = frozenset({"javascript", "mailto", "data", "blob", "about", "tel"})
 skip_extensions = frozenset({"html", "htm", "php", "asp", "aspx", "jsp", "css", "js", "map"})
 
@@ -225,8 +240,10 @@ def _clean_url(base: str, raw: str | None) -> str | None:
     parsed = urlparse(absolute)
     if parsed.scheme not in {"http", "https"}:
         return None
-    # drop fragment
-    absolute = urlunparse(parsed._replace(fragment=""))
+    # MEGA keeps the decryption key after the "#"
+    entry = _site_for(absolute) if parsed.fragment else None
+    if entry is None or entry.site != "mega":
+        absolute = urlunparse(parsed._replace(fragment=""))
     return absolute
 
 
@@ -237,15 +254,11 @@ def _host_key(url: str) -> str:
     return host
 
 
-def _looks_like_file(url: str, ext: str | None) -> bool:
-    if ext and ext in skip_extensions:
-        return False
-    if ext and ext in default_file_extensions:
+def _looks_like_file(ext: str | None, wanted: set[str] | None) -> bool:
+    """true for a known file type, or one the user asked for."""
+    if wanted and ext in wanted:
         return True
-    path = urlparse(url).path.lower()
-    if any(path.endswith(f".{e}") for e in default_file_extensions):
-        return True
-    return False
+    return ext in listed_extensions and ext not in skip_extensions
 
 
 def _site_for(url: str) -> site_entry | None:
@@ -260,7 +273,13 @@ def _site_for(url: str) -> site_entry | None:
     return None
 
 
-def _collect_raw(html: str, page_url: str, *, include_images: bool) -> list[page_candidate]:
+def _collect_raw(
+    html: str,
+    page_url: str,
+    *,
+    include_images: bool,
+    extensions: set[str] | None = None,
+) -> list[page_candidate]:
     soup = BeautifulSoup(html, "html.parser")
     seen: set[str] = set()
     out: list[page_candidate] = []
@@ -281,7 +300,7 @@ def _collect_raw(html: str, page_url: str, *, include_images: bool) -> list[page
         ext = _extension_of(url, name)
         if site:
             kind = "site"
-        elif not force and not _looks_like_file(url, ext):
+        elif not force and not _looks_like_file(ext, extensions):
             return
         else:
             kind = _guess_kind(ext, source, None)
@@ -302,7 +321,7 @@ def _collect_raw(html: str, page_url: str, *, include_images: bool) -> list[page
     for tag in soup.find_all("a", href=True):
         href = _clean_url(page_url, tag.get("href"))
         label = tag.get_text(" ", strip=True) or None
-        add(href, source="a", text=label)
+        add(href, source="a", text=label, force=tag.has_attr("download"))
 
     for tag_name in ("video", "audio"):
         for tag in soup.find_all(tag_name):
@@ -482,7 +501,12 @@ def scan_page(
         title_tag = soup.find("title")
         title = title_tag.get_text(strip=True) if title_tag else None
         # relative links count from where a redirect ended
-        candidates = _collect_raw(html, resp.url, include_images=filt.include_images)
+        candidates = _collect_raw(
+            html,
+            resp.url,
+            include_images=filt.include_images,
+            extensions=filt.extensions,
+        )
         if filt.head_sizes:
             _fill_sizes(
                 sess,

@@ -11,6 +11,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
@@ -27,6 +28,7 @@ default_user_agent = (
 proxy_mode_none = "none"
 proxy_mode_system = "system"
 proxy_mode_custom = "custom"
+app_settings_env = "UDL_APP_SETTINGS"
 
 re_speed = re.compile(
     r"^\s*(?P<num>[\d.]+)\s*(?P<unit>[kmgt]i?b?|b)?(?:/?s)?\s*$",
@@ -87,6 +89,9 @@ class network_settings:
 
 _active: network_settings = network_settings()
 _warned_proxy_password = False
+# Kept for the whole run: the user may change the proxy settings meanwhile, and
+# MEGA opens new connections until the end of a job.
+_run_passwords: dict[tuple[Any, ...], str] = {}
 
 
 def active_network() -> network_settings:
@@ -97,6 +102,7 @@ def configure_network(settings: network_settings) -> None:
     """replace the process-wide network settings."""
     global _active
     _active = settings
+    _run_passwords.clear()
     try:
         from udl.network.adaptive import configure_adaptive_from_network
 
@@ -181,8 +187,10 @@ def _proxy_identity(url: str | None, username: str | None) -> tuple[Any, ...] | 
 
 def _saved_proxy_identity() -> tuple[Any, ...] | None:
     """the proxy in the app settings, which the stored password belongs to."""
+    # the app names its file, because it does not follow UDL_DATA_DIR
+    path = Path(os.environ.get(app_settings_env) or app_data_dir() / "settings.json")
     try:
-        raw = json.loads((app_data_dir() / "settings.json").read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
         return _proxy_identity(raw.get("proxyUrl"), raw.get("proxyUsername"))
     except (OSError, ValueError, AttributeError):
         return None
@@ -194,11 +202,14 @@ def resolve_proxy_password(settings: network_settings | None = None) -> str | No
     cfg = settings or _active
     if cfg.proxy_password:
         return cfg.proxy_password
+    current = _proxy_identity(cfg.proxy_url, cfg.proxy_username)
+    if current in _run_passwords:
+        return _run_passwords[current]
     stored = get_secret(proxy_password_key)
     if not stored:
         return None
-    current = _proxy_identity(cfg.proxy_url, cfg.proxy_username)
     if current is not None and current == _saved_proxy_identity():
+        _run_passwords[current] = stored
         return stored
     if not _warned_proxy_password:
         _warned_proxy_password = True
@@ -228,12 +239,14 @@ def build_proxy_url(settings: network_settings | None = None) -> str | None:
     if "://" not in raw:
         raw = f"http://{raw}"
     parsed = urlparse(raw)
-    username = (cfg.proxy_username or "").strip() or (parsed.username or "")
-    password = resolve_proxy_password(cfg) or (parsed.password or "")
+    username = (cfg.proxy_username or "").strip() or unquote(parsed.username or "")
+    password = resolve_proxy_password(cfg) or unquote(parsed.password or "")
     if not username and not password:
         return raw
 
     host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"  # IPv6
     port = f":{parsed.port}" if parsed.port else ""
     user = quote(username, safe="")
     if password:

@@ -33,7 +33,9 @@ class part_info:
     last_modified: str | None = None
 
     def matches(self, other: part_info) -> bool:
-        """true when nothing differs and at least one value proves it is the same."""
+        """true when nothing differs; an equal size is enough without validators."""
+        if (self.etag or self.last_modified) and not (other.etag or other.last_modified):
+            return False
         pairs = [
             (mine, theirs)
             for mine, theirs in zip(

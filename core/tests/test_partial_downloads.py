@@ -42,6 +42,15 @@ class handler(BaseHTTPRequestHandler):
             srv.ranges.append(wanted)
             if srv.on_get:
                 srv.on_get()
+        if srv.answers:
+            status, headers, body = srv.answers.pop(0)
+            self.send_response(status)
+            for name, value in {"Content-Length": len(body), **headers}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+            return
         if send_body and srv.status:
             self.send_response(srv.status)
             for name, value in srv.headers.items():
@@ -91,6 +100,7 @@ def server():
     srv.status, srv.headers, srv.compress = None, {}, None
     srv.supports_range = srv.advertises_range = srv.sends_length = True
     srv.drop_after = srv.on_get = None
+    srv.answers = []  # sent once each, before anything else
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     yield srv
     srv.shutdown()
@@ -144,7 +154,7 @@ def files(folder):
 # --- multi-connection state ---
 
 
-def saved_segments(server, dest, *, done):
+def saved_segments(server, dest, *, done, etag=None):
     """state of a run where the first ``done`` bytes were already fetched."""
     part = dest.with_name(dest.name + ".part")
     part.write_bytes(server.data[:done] + bytes(size - done))
@@ -152,6 +162,7 @@ def saved_segments(server, dest, *, done):
         segmented.state_path_for(part),
         segmented.segment_state(
             total=size,
+            etag=etag,
             segments=[segmented.segment(id=0, start=0, end=size - 1, current=done)],
             next_id=1,
         ),
@@ -308,7 +319,10 @@ def test_dropped_compressed_download_starts_over(server, tmp_path):
 
 @pytest.mark.parametrize(
     ("name", "connections", "has_length"),
-    [("f.mp4", 1, False), ("f.mp4", 1, True), ("f.zip", 4, True), ("v.m4s", 1, False)],
+    [
+        ("f.mp4", 1, False), ("f.mp4", 1, True), ("f.zip", 4, True), ("v.m4s", 1, False),
+        ("f.pdf", 1, True), ("f.iso", 4, True), ("f.m2ts", 1, False),
+    ],  # fmt: skip
 )
 def test_html_page_is_not_saved_as_media(
     server, tmp_path, name, connections, has_length
@@ -336,6 +350,154 @@ def test_html_with_another_size_than_expected_is_refused(server, tmp_path):
     server.headers = {"Content-Type": "text/html"}
     with pytest.raises(RuntimeError, match="HTML"):
         fetch(server, tmp_path / "f.bin", expected_size=5_000_000)
+
+
+@pytest.mark.parametrize("connections", [1, 4])
+def test_file_sent_as_html_attachment_is_accepted(server, tmp_path, connections):
+    server.headers = {
+        "Content-Type": "text/html",
+        "Content-Disposition": 'attachment; filename="f.zip"',
+    }
+    dest = tmp_path / "f.zip"
+    fetch(server, dest, connections=connections)
+    assert dest.read_bytes() == server.data
+
+
+# --- answers that are not the file ---
+
+login = (200, {"Content-Type": "text/html"}, b"<html>please log in</html>")
+json_error = (200, {"Content-Type": "application/json"}, b'{"error":"link expired"}')
+
+
+def progress(dest):
+    return {p.name: p.read_bytes() for p in dest.parent.iterdir()}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [(503, {}, b"busy"), (429, {}, b"slow"), (500, {}, b"x"), (403, {}, b"no"), login, json_error],
+    ids=["503", "429", "500", "403", "html", "json"],
+)
+@pytest.mark.parametrize("etag", [None, '"v1"'])
+def test_saved_segments_survive_a_failing_server(server, tmp_path, answer, etag):
+    dest = tmp_path / "f.mp4"
+    server.etag = etag
+    saved_segments(server, dest, done=1_000_000, etag=etag)
+    before = progress(dest)
+    server.answers = [answer] * 50
+    with pytest.raises(RuntimeError):
+        fetch(server, dest, connections=4)
+    assert progress(dest) == before
+    server.answers = []
+    server.ranges.clear()
+    fetch(server, dest, connections=4)
+    assert dest.read_bytes() == server.data
+    assert server.ranges == [f"bytes=1000000-{size - 1}"]
+    assert files(tmp_path) == ["f.mp4"]
+
+
+def test_saved_segments_continue_once_the_server_recovers(server, tmp_path):
+    dest = tmp_path / "f.mp4"
+    saved_segments(server, dest, done=1_000_000)
+    server.answers = [(503, {}, b"busy")] * 2  # HEAD and GET of one probe
+    fetch(server, dest, connections=4)
+    assert dest.read_bytes() == server.data
+    assert server.ranges[1:] == [f"bytes=1000000-{size - 1}"]
+
+
+@pytest.mark.parametrize("answer", [(429, {}, b"slow down"), json_error], ids=["429", "json"])
+def test_new_download_ignores_a_failing_probe(server, tmp_path, answer):
+    dest = tmp_path / "f.mp4"
+    server.answers = [answer] * 3  # the probe and the first attempt after it
+    fetch(server, dest, connections=4, expected_size=size, accept_ranges=True)
+    assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize("answer", [json_error, (200, {}, b"")], ids=["json", "empty"])
+@pytest.mark.parametrize("again", [False, True])
+def test_part_survives_a_200_that_is_not_the_file(server, tmp_path, answer, again):
+    dest = tmp_path / "f.mp4"
+    drop_midway(server, dest)
+    before = progress(dest)
+    server.answers = [answer] * (1 if again else 20)
+    if not again:
+        with pytest.raises(RuntimeError, match="remove f.mp4.part"):
+            fetch(server, dest)
+        assert progress(dest) == before
+        server.answers = []
+    fetch(server, dest)
+    assert dest.read_bytes() == server.data
+    assert server.ranges[-1] == "bytes=458752-"
+
+
+def test_small_error_text_is_not_a_finished_file(server, tmp_path):
+    server.answers = [json_error] * 20
+    with pytest.raises(RuntimeError, match="instead of"):
+        fetch(server, tmp_path / "f.mp4", expected_size=size)
+    assert files(tmp_path) == []
+
+
+def test_rounded_size_from_the_site_is_accepted(server, tmp_path):
+    dest = tmp_path / "f.mp4"
+    fetch(server, dest, connections=4, expected_size=size + 40_000)
+    assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize("connections", [1, 4])
+def test_part_with_an_etag_needs_one_in_the_answer(server, tmp_path, connections):
+    dest = tmp_path / "f.mp4"
+    server.etag = '"v1"'
+    if connections == 1:
+        drop_midway(server, dest)
+    else:
+        saved_segments(server, dest, done=1_000_000, etag=server.etag)
+    server.data, server.etag = os.urandom(size), None
+    fetch(server, dest, connections=connections)
+    assert dest.read_bytes() == server.data
+
+
+# --- multi-connection answers ---
+
+
+def test_error_text_is_not_written_into_a_segment(server, tmp_path):
+    dest = tmp_path / "f.mp4"
+    armed = [True]
+
+    def first_get():
+        if armed.pop() if armed else False:
+            server.answers.append(json_error)
+
+    server.on_get = first_get
+    fetch(server, dest, connections=4)
+    assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize("changes", [1, 100])
+def test_file_replaced_during_the_download_is_not_mixed(server, tmp_path, changes):
+    dest = tmp_path / "f.mp4"
+    server.etag = '"v0"'
+    lock, seen = threading.Lock(), []
+
+    def replace_at_third():
+        with lock:
+            seen.append(1)
+            if len(seen) % 3 == 0 and len(seen) <= 3 * changes and len(seen) < 12:
+                server.data, server.etag = os.urandom(size), f'"v{len(seen)}"'
+
+    server.on_get = replace_at_third
+    fetch(server, dest, connections=4, retries=6)
+    assert dest.read_bytes() == server.data
+    assert files(tmp_path) == ["f.mp4"]
+
+
+@pytest.mark.parametrize("connections", [1, 4])
+@pytest.mark.parametrize("name", ["f.tar.gz", "f.tgz"])
+def test_gz_file_labelled_as_compressed_is_stored_as_is(server, tmp_path, name, connections):
+    dest = tmp_path / name
+    server.data = gzip.compress(os.urandom(size))
+    server.headers = {"Content-Encoding": "gzip"}
+    fetch(server, dest, connections=connections, expected_size=len(server.data))
+    assert dest.read_bytes() == server.data
 
 
 # --- Retry-After ---
@@ -385,3 +547,16 @@ def test_waiting_is_announced_and_stops_on_cancel(server, tmp_path, connections)
     assert stopped, "still waiting after cancel"
     events = [json.loads(line) for line in out.getvalue().splitlines()]
     assert any("60 seconds" in e.get("message", "") for e in events)
+
+
+def test_repair_finds_and_removes_aria2_leftovers(tmp_path):
+    from udl.repair import scan_repair
+
+    leftovers = ["v.mp4.aria2part", "v.mp4.aria2part.aria2"]
+    for name in leftovers:
+        (tmp_path / name).write_bytes(b"x")
+    found = scan_repair(connect(tmp_path / "db" / "q.sqlite3"), output_dirs=[tmp_path]).issues
+    partial = [i for i in found if i.kind == "partial"]
+    assert [i.path for i in partial] == [str(tmp_path / leftovers[0])]
+    assert cleanup_partial_files([partial[0].path])["errors"] == []
+    assert files(tmp_path) == ["db"]

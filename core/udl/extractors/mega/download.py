@@ -10,6 +10,7 @@ from threading import Event, Lock
 import requests
 from requests import Session
 
+from udl.download.partial import finish_partial
 from udl.download.rate import make_job_limiter, throttle
 from udl.download.segment import (
     plan_mega_transfer_chunks,
@@ -54,6 +55,9 @@ def download_mega_file(
         if emit:
             emit.done(job=job_id, file=file_id, path=str(dest))
         return dest
+    if dest.is_file() and dest.stat().st_size > 0:
+        # finish_partial would refuse it after the whole transfer
+        raise FileExistsError(f"another file already exists: {dest}")
 
     part = dest.with_name(dest.name + ".part")
     state = segment_state.load_or_create(
@@ -250,8 +254,7 @@ def download_mega_file(
                 f"CBC-MAC integrity check failed for {info.name}"
             )
 
-    part.replace(dest)
-    state.clear()
+    finish_partial(part, dest)
     if emit:
         emit.progress(
             job=job_id,

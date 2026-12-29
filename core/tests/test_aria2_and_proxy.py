@@ -42,7 +42,7 @@ class rpc(BaseHTTPRequestHandler):
             srv.out = Path(options["dir"], options["out"])
             srv.control = srv.out.with_name(srv.out.name + ".aria2")
             srv.had.append(srv.out.is_file())
-            srv.out.write_bytes(content[: len(content) if srv.finish else 4000])
+            srv.out.write_bytes(srv.content[: None if srv.finish else 4000])
             srv.control.touch()
             result = "gid"
         elif method == "tellStatus":
@@ -64,6 +64,7 @@ class rpc(BaseHTTPRequestHandler):
 @pytest.fixture
 def aria2():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), rpc)
+    srv.content = content
     srv.options, srv.had, srv.finish, srv.polled = [], [], True, threading.Event()
     srv.url = f"http://127.0.0.1:{srv.server_port}/jsonrpc"
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
@@ -75,8 +76,10 @@ def aria2():
     srv.server_close()
 
 
-def fetch(dest, cancel=None):
-    item = download_item(url="http://127.0.0.1:9/v", dest=dest, file_id="f", name=dest.name)
+def fetch(dest, cancel=None, **kwargs):
+    item = download_item(
+        url="http://127.0.0.1:9/v", dest=dest, file_id="f", name=dest.name, **kwargs
+    )
     opts = download_options(output_dir=dest.parent, cancel=cancel, retries=1)
     return download_file(item, opts, job_id="j")
 
@@ -101,6 +104,27 @@ def test_aria2_file_without_control_file_is_not_continued(aria2, tmp_path):
     (tmp_path / "v.mp4.aria2part").write_bytes(b"unknown")
     fetch(tmp_path / "v.mp4")
     assert aria2.had == [False]
+
+
+@pytest.mark.parametrize(
+    ("name", "answer", "expected"),
+    [
+        ("v.mp4", b"\n<!DOCTYPE html><p>expired", None),
+        ("v.pdf", b"<html>expired</html>", None),
+        ("v.bin", b"link expired", 5_000_000),
+    ],
+)
+def test_aria2_error_page_is_not_saved_as_the_file(aria2, tmp_path, name, answer, expected):
+    aria2.content = answer
+    with pytest.raises(RuntimeError, match="not the file"):
+        fetch(tmp_path / name, expected_size=expected)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_aria2_accepts_pages_and_rounded_sizes(aria2, tmp_path):
+    aria2.content = b"<html>hello</html>"
+    fetch(tmp_path / "about.html", expected_size=20)
+    assert (tmp_path / "about.html").read_bytes() == aria2.content
 
 
 def use_proxy(aria2, url, **kwargs):
@@ -175,3 +199,35 @@ def test_stored_password_needs_a_saved_proxy(saved_proxy, tmp_path):
     (tmp_path / "settings.json").unlink()
     cfg = network_settings(proxy_mode="custom", proxy_url="http://a:b@proxy.test:1")
     assert build_proxy_url(cfg) == "http://a:b@proxy.test:1"
+
+
+def test_app_settings_file_may_be_elsewhere(saved_proxy, tmp_path, monkeypatch):
+    (tmp_path / "settings.json").rename(tmp_path / "app.json")
+    monkeypatch.setenv("UDL_APP_SETTINGS", str(tmp_path / "app.json"))
+    cfg = network_settings(
+        proxy_mode="custom", proxy_url="http://proxy.test:8080", proxy_username="me"
+    )
+    assert build_proxy_url(cfg) == "http://me:stored@proxy.test:8080"
+
+
+def test_password_stays_the_same_during_a_run(saved_proxy, tmp_path):
+    def cfg(host):
+        return network_settings(proxy_mode="custom", proxy_url=host, proxy_username="me")
+
+    before = active_network()
+    configure_network(cfg("http://proxy.test:8080"))
+    try:
+        assert "stored" in build_proxy_url()
+        saved = {"proxyUrl": "http://new.test:1", "proxyUsername": "me"}
+        (tmp_path / "settings.json").write_text(json.dumps(saved))
+        assert "stored" in build_proxy_url()
+        assert "stored" not in build_proxy_url(cfg("http://other.test:1"))
+        configure_network(cfg("http://proxy.test:8080"))  # the next run
+        assert "stored" not in build_proxy_url()
+    finally:
+        configure_network(before)
+
+
+def test_proxy_address_with_ipv6_and_encoded_password():
+    cfg = network_settings(proxy_mode="custom", proxy_url="http://a%40b:p%3Aw@[::1]:8080")
+    assert build_proxy_url(cfg) == "http://a%40b:p%3Aw@[::1]:8080"

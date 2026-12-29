@@ -58,6 +58,8 @@ orphan_known_extensions = {
     ".json",
     ".part",
 }
+# unfinished downloads: built-in engines, aria2 (see udl.download.partial)
+partial_suffixes = (".part", ".aria2part")
 orphan_ignore_names = {
     ".ds_store",
     "thumbs.db",
@@ -82,9 +84,9 @@ def _is_candidate_orphan(
         return False
     if lower.startswith("~$"):
         return False
-    if lower.startswith(".") and not name.endswith(".part"):
+    if lower.startswith(".") and not name.endswith(partial_suffixes):
         return False
-    if name.endswith(".part"):
+    if name.endswith(partial_suffixes):
         return True
     return path.suffix.lower() in allowed_exts
 
@@ -195,8 +197,10 @@ def scan_repair(
             continue
 
         path = Path(path_str)
-        part_path = Path(str(path) + ".part")
-        if part_path.is_file():
+        for suffix in partial_suffixes:
+            part_path = Path(str(path) + suffix)
+            if not part_path.is_file():
+                continue
             result.issues.append(
                 repair_issue(
                     id=_issue_id("partial", job_id, row["id"], part_path),
@@ -209,7 +213,7 @@ def scan_repair(
                     site=row["site"] or job_sites.get(job_id),
                     source_url=job_urls.get(job_id),
                     title=job_titles.get(job_id),
-                    message="leftover .part file",
+                    message=f"leftover {suffix} file",
                     suggested_actions=["cleanup_partials", "requeue"],
                 )
             )
@@ -381,7 +385,7 @@ def scan_repair(
                 ):
                     continue
                 name = found.name
-                if name.endswith(".part"):
+                if name.endswith(partial_suffixes):
                     # partials already handled when matching history still report orphans
                     resolved = str(found.resolve())
                     if resolved not in tracked_paths and str(found) not in tracked_paths:
@@ -391,7 +395,7 @@ def scan_repair(
                                 kind="partial",
                                 path=str(found),
                                 actual_size=found.stat().st_size,
-                                message="orphan .part file not linked to history",
+                                message=f"orphan {found.suffix} file not linked to history",
                                 suggested_actions=["cleanup_partials"],
                             )
                         )
@@ -470,19 +474,19 @@ def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:
     for raw in paths:
         path = Path(raw)
         targets = [path]
-        if not str(path).endswith(".part"):
-            targets.append(Path(str(path) + ".part"))
+        if not str(path).endswith(partial_suffixes):
+            targets += [Path(str(path) + suffix) for suffix in partial_suffixes]
         for target in targets:
             if not target.is_file():
                 if target == path:
                     missing.append(str(target))
                 continue
-            if not target.name.endswith(".part"):
+            if not target.name.endswith(partial_suffixes):
                 continue
             try:
                 target.unlink()
                 # the state files would describe a .part that is gone
-                if name := target.name.removesuffix(".part"):
+                if name := target.name.rpartition(".")[0]:
                     discard_all_partials(target.with_name(name))
                 removed.append(str(target))
             except OSError as exc:

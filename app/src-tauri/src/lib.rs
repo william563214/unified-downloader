@@ -789,6 +789,13 @@ fn spawn_udl(
     let shell = app.shell();
     let settings = load_settings_file(app);
     let mut env_pairs: Vec<(String, String)> = Vec::new();
+    // the core checks which proxy the stored password belongs to
+    if let Ok(path) = settings_path(app) {
+        env_pairs.push((
+            "UDL_APP_SETTINGS".into(),
+            path.to_string_lossy().into_owned(),
+        ));
+    }
     let tool_setting = settings.gallerydl_tool_path.trim();
     if !tool_setting.is_empty() {
         env_pairs.push(("UDL_GALLERY_DL".into(), tool_setting.to_string()));

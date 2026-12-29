@@ -104,6 +104,7 @@ def cdn():
             start, _, end = self.path.rpartition("/")[2].partition("-")
             body = srv.encrypted[int(start) : int(end) + 1 if end else None]
             srv.starts.append(int(start))
+            srv.on_get()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -116,7 +117,7 @@ def cdn():
     srv.data, srv.key = sample()
     k, iv, mac = derive_file_key_parts(srv.key)
     srv.encrypted = make_aes_ctr(k, iv).encrypt(srv.data)
-    srv.starts, srv.drop_once = [], False
+    srv.starts, srv.drop_once, srv.on_get = [], False, lambda: None
     srv.url = f"http://127.0.0.1:{srv.server_port}/dl"
     srv.info = public_file_info(
         handle="h1", name="影片.mp4", size=len(srv.data), key_a32=k, iv_a32=iv,
@@ -175,6 +176,19 @@ def test_corrupt_part_is_fetched_again_on_the_next_try(cdn, tmp_path):
     assert names(tmp_path) == []
     download_mega_file(client, cdn.info, tmp_path / "f.bin")
     assert (tmp_path / "f.bin").read_bytes() == cdn.data
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_another_file_at_the_target_is_kept(cdn, tmp_path, when):
+    dest = tmp_path / "f.bin"
+    if when == "before":
+        dest.write_bytes(b"mine")
+    else:
+        cdn.on_get = lambda: dest.write_bytes(b"mine")
+    with pytest.raises(FileExistsError):
+        download_mega_file(client, cdn.info, dest)
+    assert dest.read_bytes() == b"mine"
+    assert bool(cdn.starts) is (when == "during")
 
 
 # --- cloud drive ---

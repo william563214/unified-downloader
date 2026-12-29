@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +12,7 @@ from threading import Event
 
 import requests
 from requests import Response, Session
+from urllib3.exceptions import HTTPError
 
 from udl.download.partial import (
     discard_partial,
@@ -32,6 +33,10 @@ from udl.download.segmented import (
     default_connections,
     download_file_segmented,
     is_html_instead_of_file,
+    is_much_smaller,
+    load_state,
+    remote_file_changed,
+    retry_after_message,
     state_path_for,
 )
 from udl.events import emitter
@@ -229,11 +234,11 @@ def _is_cancelled(cancel: Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
 
-def _response_info(response: Response) -> part_info:
+def _response_info(response: Response, name: str) -> part_info:
     """total and version of the remote file, from a 206 or a 200 response."""
     headers = response.headers
     total = headers.get("Content-Length")
-    if content_encoding(headers):
+    if content_encoding(headers, name):
         total = None  # counts compressed bytes
     return part_info(
         total=int(total) if total else None,
@@ -242,16 +247,53 @@ def _response_info(response: Response) -> part_info:
     )
 
 
-def _resumed_info(response: Response, part_size: int) -> part_info | None:
+def _resumed_info(response: Response, part_size: int, name: str) -> part_info | None:
     """what a 206 continues at ``part_size``; None when it is something else."""
     match = re.fullmatch(
         r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("Content-Range") or ""
     )
-    if match is None or int(match[1]) != part_size or content_encoding(response.headers):
+    if match is None or int(match[1]) != part_size:
         return None
-    info = _response_info(response)
+    if content_encoding(response.headers, name):
+        return None
+    info = _response_info(response, name)
     info.total = int(match[2]) if match[2] != "*" else None
     return info
+
+
+def _saved_total(tmp: Path) -> int | None:
+    """size of the remote file that ``tmp`` holds a part of."""
+    if not tmp.is_file():
+        return None
+    if state_path_for(tmp).is_file():
+        state = load_state(state_path_for(tmp))
+        return state.total if state else None
+    info = load_part_info(tmp)
+    return info.total if info else None
+
+
+def _is_other_answer(
+    info: part_info, *, saved_total: int | None, expected_size: int | None
+) -> bool:
+    """true when a 200 is not the file but, say, an error text."""
+    if info.etag or info.last_modified:
+        return False  # a new version of the file
+    if saved_total is not None:
+        return info.total != saved_total
+    # sites may give a rounded size, so only a much smaller answer is wrong
+    return is_much_smaller(info.total, expected_size)
+
+
+def _iter_body(response: Response, chunk_size: int, name: str) -> Iterator[bytes]:
+    """the file's bytes: decoded, unless the compressed bytes are the file."""
+    headers = response.headers
+    if not content_encoding(headers) or content_encoding(headers, name):
+        yield from response.iter_content(chunk_size=chunk_size)
+        return
+    try:
+        yield from response.raw.stream(chunk_size, decode_content=False)
+    except HTTPError as exc:
+        raise requests.ConnectionError(exc) from exc
 
 
 def download_file(
@@ -301,54 +343,58 @@ def download_file(
     conns = effective_connections(opts, item.url)
     # saved segments are finished here even when the host limit has dropped to one
     if opts.segmented is True and (conns > 1 or state_path_for(tmp).is_file()):
-        try:
-            with active_download_guard():
-                path = download_file_segmented(
-                    url=item.url,
-                    dest=dest,
-                    file_id=item.file_id,
-                    job_id=job_id,
-                    session=session,
-                    connections=conns,
-                    retries=opts.retries,
-                    timeout=opts.timeout,
-                    chunk_size=opts.chunk_size,
-                    progress_interval=opts.progress_interval,
-                    cancel=cancel,
-                    emit=emit,
-                    headers=item.headers,
-                    expected_size=item.expected_size,
-                    etag=item.etag,
-                    last_modified=item.last_modified,
-                    accept_ranges=item.accept_ranges,
-                    job_limiter=job_limiter,
-                )
-            if own_session:
-                session.close()
-            return path
-        except SegmentedUnsupported:
-            pass
-        except Exception:
-            if own_session:
-                session.close()
-            raise
+        for _ in range(2):
+            try:
+                with active_download_guard():
+                    path = download_file_segmented(
+                        url=item.url,
+                        dest=dest,
+                        file_id=item.file_id,
+                        job_id=job_id,
+                        session=session,
+                        connections=conns,
+                        retries=opts.retries,
+                        timeout=opts.timeout,
+                        chunk_size=opts.chunk_size,
+                        progress_interval=opts.progress_interval,
+                        cancel=cancel,
+                        emit=emit,
+                        headers=item.headers,
+                        expected_size=item.expected_size,
+                        etag=item.etag,
+                        last_modified=item.last_modified,
+                        accept_ranges=item.accept_ranges,
+                        job_limiter=job_limiter,
+                    )
+                if own_session:
+                    session.close()
+                return path
+            except SegmentedUnsupported:
+                break
+            except remote_file_changed:
+                # start over with the new version; if the server keeps mixing
+                # versions, one connection gets a single one
+                discard_partial(tmp)
+            except Exception:
+                if own_session:
+                    session.close()
+                raise
 
     last_error: Exception | None = None
     host = host_key_from_url(item.url)
     tuner = global_tuner()
     try:
         with active_download_guard():
-            # only continue a .part this path started and can check
-            saved = load_part_info(tmp)
-            if saved is None or state_path_for(tmp).is_file():
-                discard_partial(tmp)
-
             attempt = 0
             while attempt < opts.retries:
                 if _is_cancelled(cancel):
                     raise InterruptedError("cancelled")
 
-                part_size = tmp.stat().st_size if tmp.is_file() else 0
+                # Only continue a .part this path started and can check. Any other
+                # one stays until the server really sends the file again.
+                part_size = 0
+                if load_part_info(tmp) and not state_path_for(tmp).is_file():
+                    part_size = tmp.stat().st_size if tmp.is_file() else 0
                 req_headers: dict[str, str] = {}
                 if item.headers:
                     req_headers.update(item.headers)
@@ -396,16 +442,15 @@ def download_file(
                                 bytes=part_size,
                                 total=item.expected_size,
                                 bps=0,
-                                message=f"HTTP {status}: the host asked to wait "
-                                f"{int(ra)} seconds before retrying",
+                                message=retry_after_message(status, ra),
                             )
                         wait_retry(delay, cancel)
                         attempt += 1
                         continue
 
-                    info = _response_info(response)
+                    info = _response_info(response, dest.name)
                     if status == 206 and part_size > 0:
-                        resumed = _resumed_info(response, part_size)
+                        resumed = _resumed_info(response, part_size, dest.name)
                         saved = load_part_info(tmp)
                         if resumed is None or saved is None or not saved.matches(resumed):
                             # another file or version; costs no attempt
@@ -428,21 +473,38 @@ def download_file(
                         attempt += 1
                         continue
 
+                    saved_total = _saved_total(tmp)
+                    if status == 200 and _is_other_answer(
+                        info, saved_total=saved_total, expected_size=item.expected_size
+                    ):
+                        got = "an unknown number of" if info.total is None else info.total
+                        wanted = item.expected_size if saved_total is None else saved_total
+                        problem = f"the server sent {got} bytes instead of {wanted}"
+                        if saved_total is not None:
+                            problem += f"; if the file has changed, remove {tmp.name}"
+                        last_error = RuntimeError(problem)
+                        wait_retry(retry_delay(attempt), cancel)
+                        attempt += 1
+                        continue
+
                     if status == 200 or part_size == 0:
                         # the whole file: a server without Range starts over
                         discard_partial(tmp)
                         part_size = 0
-                        if not content_encoding(response.headers):
+                        if not content_encoding(response.headers, dest.name):
                             save_part_info(tmp, info)
 
                     total = info.total
-                    if total is None and not content_encoding(response.headers):
+                    if total is None and not content_encoding(
+                        response.headers, dest.name
+                    ):
                         total = item.expected_size
 
                     try:
                         _write_stream(
                             response,
                             tmp,
+                            name=dest.name,
                             part_size=part_size,
                             total=total,
                             opts=opts,
@@ -497,6 +559,7 @@ def _write_stream(
     response: Response,
     tmp: Path,
     *,
+    name: str,
     part_size: int,
     total: int | None,
     opts: download_options,
@@ -509,7 +572,7 @@ def _write_stream(
     start = time.perf_counter()
     last_emit = 0.0
     with tmp.open("ab") as fh:
-        for chunk in response.iter_content(chunk_size=opts.chunk_size):
+        for chunk in _iter_body(response, opts.chunk_size, name):
             if _is_cancelled(opts.cancel):
                 raise InterruptedError("cancelled")
             if not chunk:

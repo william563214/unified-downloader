@@ -21,6 +21,7 @@ from udl.download.partial import (
     finish_partial,
 )
 from udl.download.rate import make_job_limiter, throttle
+from udl.download.segmented import is_much_smaller, is_never_html
 from udl.events import emitter
 from udl.network import (
     active_network,
@@ -295,10 +296,26 @@ def download_file_aria2(
     if not tmp.exists():
         # sometimes name differs; inspect files list
         raise aria2_error(f"aria2 finished but file missing: {tmp}")
+    size = tmp.stat().st_size
+    if is_much_smaller(size, item.expected_size) or (
+        is_never_html(dest.name) and _is_html_document(tmp)
+    ):
+        # aria2 does not tell the content type
+        tmp.unlink()
+        raise aria2_error(
+            f"received {size} bytes that are not the file; the link may have expired"
+        )
     finish_partial(tmp, dest)
     if emit:
         emit.done(job=job_id, file=item.file_id, path=str(dest))
     return dest
+
+
+def _is_html_document(path: Path) -> bool:
+    with path.open("rb") as fh:
+        head = fh.read(512)
+    head = head.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    return head.startswith((b"<!doctype html", b"<html"))
 
 
 def pause_gid(client: aria2_client, gid: str) -> None:

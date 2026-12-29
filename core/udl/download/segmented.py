@@ -175,7 +175,7 @@ def validators_match(
     if state.last_modified and last_modified and state.last_modified != last_modified:
         return False
     # if we had validators and remote no longer sends them treat as changed
-    if state.etag and not etag and state.last_modified and not last_modified:
+    if (state.etag or state.last_modified) and not (etag or last_modified):
         return False
     return True
 
@@ -231,10 +231,26 @@ def split_largest(state: segment_state) -> segment | None:
     return new_seg
 
 
-def content_encoding(headers: Any) -> str | None:
-    """the compression of a response body, or None when it is sent as is."""
+def content_encoding(headers: Any, name: str = "") -> str | None:
+    """the compression of a response body, or None when it is sent as is.
+
+    Some servers label a stored ``.tar.gz`` this way; with ``name`` given, that
+    counts as sent as is, because the compressed bytes are the file.
+    """
     value = (headers.get("Content-Encoding") or "").strip().lower()
+    if value in {"gzip", "x-gzip"} and name.lower().endswith(
+        (".gz", ".tgz", ".gzip", ".svgz")
+    ):
+        return None
     return value if value and value != "identity" else None
+
+
+def is_never_html(name: str) -> bool:
+    """true for file names that cannot belong to a web page."""
+    # .m4s: Bilibili stream parts
+    return name.lower().endswith((".m4s", ".m2ts", ".iso", ".pdf")) or detect_media_type(
+        name
+    ) in {"video", "audio", "image", "archive", "program"}
 
 
 def is_html_instead_of_file(
@@ -247,17 +263,23 @@ def is_html_instead_of_file(
     """true when a login / expired-link page came back instead of the file."""
     if "text/html" not in (headers.get("Content-Type") or "").lower():
         return False
-    # Bilibili stream parts have their own suffix
-    if name.lower().endswith(".m4s") or detect_media_type(name) in {
-        "video",
-        "audio",
-        "image",
-        "archive",
-        "program",
-    }:
+    # text/html is also what a download script sends when it sets no type
+    disposition = (headers.get("Content-Disposition") or "").strip().lower()
+    if disposition.startswith("attachment"):
+        return False
+    if is_never_html(name):
         return True
     # other names may really be a page; then the size is the one found earlier
     return expected_size is not None and total != expected_size
+
+
+def is_much_smaller(size: int | None, expected_size: int | None) -> bool:
+    """true for an error text; a site's own size may be rounded, so allow for that."""
+    return size is not None and expected_size is not None and size * 2 < expected_size
+
+
+def retry_after_message(status: int, seconds: float) -> str:
+    return f"HTTP {status}: the host asked to wait {int(seconds)} seconds before retrying"
 
 
 def probe_validators(
@@ -307,6 +329,7 @@ def probe_validators(
         "last_modified": hdrs.get("Last-Modified"),
         "accept_ranges": accept_ranges,
         "content_encoding": content_encoding(hdrs),
+        "headers": hdrs,
         "status": response.status_code,
     }
 
@@ -318,6 +341,45 @@ def _response_total(response: requests.Response) -> int | None:
     else:
         size = response.headers.get("Content-Length") or ""
     return int(size) if size.isdigit() else None
+
+
+def _same_version(state: segment_state, headers: Any) -> bool:
+    """false when the answer names another version than the download started from."""
+    etag, last_modified = headers.get("ETag"), headers.get("Last-Modified")
+    if state.etag and etag:
+        # servers behind one address may differ in the date of the same file
+        return _norm_etag(state.etag) == _norm_etag(etag)
+    return not (
+        state.last_modified and last_modified and state.last_modified != last_modified
+    )
+
+
+def _probe_problem(
+    probe: dict[str, Any],
+    name: str,
+    *,
+    expected_size: int | None,
+    saved: segment_state | None,
+) -> str | None:
+    """why the probe answer does not describe the file, or None when it does."""
+    status, total = probe["status"], probe["total"]
+    if status not in (200, 206):
+        return f"HTTP {status}"
+    if is_html_instead_of_file(
+        probe["headers"], name, total=total, expected_size=expected_size
+    ):
+        return "unexpected HTML response; the link may have expired"
+    if total is None or probe["content_encoding"]:
+        return None
+    if probe["etag"] or probe["last_modified"]:
+        return None
+    # an error text sent as 200 has a size of its own
+    if saved is not None:
+        if total != saved.total and not probe["accept_ranges"]:
+            return f"the answer has {total} bytes instead of {saved.total}"
+    elif is_much_smaller(total, expected_size):
+        return f"the answer has {total} bytes instead of {expected_size}"
+    return None
 
 
 @dataclass
@@ -370,7 +432,37 @@ def download_file_segmented(
             emit.done(job=job_id, file=file_id, path=str(dest))
         return dest
 
-    probe = probe_validators(session, url, headers=headers, timeout=timeout)
+    saved = load_state(meta_path) if tmp.is_file() else None
+    for attempt in range(max(1, retries)):
+        status, ra = None, None
+        try:
+            probe = probe_validators(session, url, headers=headers, timeout=timeout)
+        except requests.RequestException as exc:
+            problem: str | None = str(exc)
+        else:
+            status = probe["status"]
+            problem = _probe_problem(
+                probe, dest.name, expected_size=expected_size, saved=saved
+            )
+        if problem is None:
+            break
+        if saved is None:
+            # nothing to lose: the single connection does its own retries
+            raise SegmentedUnsupported(problem)
+        if status in (403, 404) or attempt + 1 >= retries:
+            raise RuntimeError(f"cannot continue the download: {problem}")
+        if classify_pressure(status=status):
+            ra = parse_retry_after(probe["headers"].get("Retry-After"))
+        delay = retry_delay(attempt, retry_after=ra)
+        if status is not None and ra is not None and emit:
+            emit.progress(
+                job=job_id,
+                file=file_id,
+                bytes=saved.total_downloaded(),
+                total=saved.total,
+                message=retry_after_message(status, ra),
+            )
+        wait_retry(delay, cancel)
     final_url = str(probe.get("url") or url)
     total = probe.get("total")
     if total is None:
@@ -444,6 +536,8 @@ def download_file_segmented(
         host_key=host,
     )
     limiter = job_limiter or make_job_limiter(None)
+    # set when the other connections' work is useless too
+    stop = Event()
     # pool sized to user ceiling so AIMD can ramp up within the same download
     max_workers = max(1, min(ceiling, len([s for s in state.segments if not s.done]) or 1))
 
@@ -511,6 +605,8 @@ def download_file_segmented(
         for attempt in range(retries):
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("cancelled")
+            if stop.is_set():
+                return
             with rt.lock:
                 seg = next((s for s in state.segments if s.id == seg_id), None)
                 if seg is None or seg.done:
@@ -549,8 +645,7 @@ def download_file_segmented(
                     delay = retry_delay(attempt, retry_after=ra)
                     if ra is not None:
                         _emit_progress(
-                            message=f"HTTP {response.status_code}: the host asked to "
-                            f"wait {int(ra)} seconds before retrying"
+                            message=retry_after_message(response.status_code, ra)
                         )
                     wait_retry(delay, cancel)
                     continue
@@ -565,7 +660,17 @@ def download_file_segmented(
                     raise RuntimeError(
                         f"unexpected HTML response for {url}; the link may have expired"
                     )
-                if response.status_code == 200 and start > 0:
+                if not _same_version(state, response.headers):
+                    raise remote_file_changed("the file changed on the server")
+                answer = _response_total(response)
+                if answer != total and not (answer is None and response.status_code == 200):
+                    # an error text sent as 200, or a file of another size
+                    last_error = RuntimeError(
+                        f"the answer is for {answer} bytes instead of {total}"
+                    )
+                    wait_retry(retry_delay(attempt), cancel)
+                    continue
+                if response.status_code == 200 and (start > 0 or answer is None):
                     # server ignored Range — not usable for segmented
                     raise SegmentedUnsupported("server ignored Range header")
 
@@ -576,6 +681,8 @@ def download_file_segmented(
                         for chunk in response.iter_content(chunk_size=chunk_size):
                             if cancel is not None and cancel.is_set():
                                 raise InterruptedError("cancelled")
+                            if stop.is_set():
+                                return
                             if not chunk:
                                 continue
                             # do not write past segment end
@@ -670,7 +777,11 @@ def download_file_segmented(
                 for fut in done_futs:
                     inflight.pop(fut)
                     # _download_one already retries; surface failure to caller
-                    fut.result()
+                    try:
+                        fut.result()
+                    except (SegmentedUnsupported, remote_file_changed):
+                        stop.set()
+                        raise
 
                     # dynamic split: reuse freed connection on the largest remnant
                     with rt.lock:
@@ -716,6 +827,10 @@ def download_file_segmented(
 
 class SegmentedUnsupported(RuntimeError):
     """raised when the remote does not support multi-connection Range downloads."""
+
+
+class remote_file_changed(RuntimeError):
+    """the server started to send another version during the download."""
 
 
 # silence unused asdict lint when helpers grow
