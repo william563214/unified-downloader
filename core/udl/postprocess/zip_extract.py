@@ -208,14 +208,18 @@ def is_zip_candidate(path: str | Path) -> bool:
     if target.suffix.lower() == ".zip":
         return True
     ext = _file_ext_re.search(target.name)
-    if ext and not _vague_ext_re.fullmatch(ext.group()):
+    if ext and ext.group()[1:].isdigit():
+        # "report.docx.2" is a document, "pack.zip.1" an archive
+        ext = _file_ext_re.search(target.name[: ext.start()]) or ext
+    if ext and ext.group().lower() != ".zip" and not _vague_ext_re.fullmatch(ext.group()):
         return False
     try:
         with target.open("rb") as fh:
             head = fh.read(4)
     except OSError:
         return False
-    return head == zip_magic
+    # the first part of a split archive has the magic but no index
+    return head == zip_magic and zipfile.is_zipfile(target)
 
 
 def resolve_password_candidates(
@@ -278,8 +282,8 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
             continue
         score = _cjk_score(text)
         if enc == "gbk":
-            # rare characters: rather another encoding read as GBK
-            score -= 1.6 * sum(1 for ch in text if _is_hanzi(ch) and not _in_gb2312(ch))
+            # rare characters count nothing: rather another encoding read as GBK
+            score -= 2 * sum(1 for ch in text if _is_hanzi(ch) and not _in_gb2312(ch))
         if score > best_score:
             best = text
             best_score = score
@@ -301,6 +305,14 @@ def _in_gb2312(ch: str) -> bool:
 def _is_western(big5_text: str) -> bool:
     """true for "España": cp950 reads ñ and the next letter as one character."""
     hanzi = "[\u3400-\u9fff\uf900-\ufaff]"
+    # "Ñoño": nothing but ñ or Ñ with a vowel; after a digit it is "6寸"
+    pairs = [ch.encode("cp950") for ch in big5_text if _is_hanzi(ch)]
+    if (
+        pairs
+        and all(re.fullmatch(rb"[\xa4\xa5][aeiou]", pair) for pair in pairs)
+        and not re.search(rf"\d{hanzi}", big5_text)
+    ):
+        return True
     return bool(re.search(f"[A-Za-z]{hanzi}", big5_text)) and not re.search(
         f"{hanzi}{{2}}", big5_text
     )

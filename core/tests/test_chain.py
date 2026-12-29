@@ -19,7 +19,7 @@ from udl.store.db import connect
 from udl.store.history import record_file_done, record_job_started
 
 
-def run(out, names, title="T", emit=None, conn=None, skip=None, **opts):
+def run(out, names, title="T", conn=None, skip=None, **opts):
     files = [extracted_file(name=n, url=f"http://127.0.0.1/{n}") for n in names]
     result = extract_result(
         site="direct",
@@ -33,7 +33,6 @@ def run(out, names, title="T", emit=None, conn=None, skip=None, **opts):
         out,
         chain_options(**opts),
         job_id="j",
-        emit=emit,
         conn=conn,
         skip_indexes=skip,
     )
@@ -154,30 +153,29 @@ def test_overwrite_knows_both_encodings_of_an_accent(tmp_path):
     assert len({p.read_text() for p in tmp_path.rglob("*.jpg")}) == 2
 
 
-class events:
-    def __init__(self):
-        self.messages = []
-
-    def postprocess(self, **kwargs):
-        self.messages.append((kwargs["step"], kwargs.get("message")))
-
-    def __getattr__(self, _name):
-        return lambda *_args, **_kwargs: None
+checks = [
+    {"order": ["extract", "checksum", "av"]},
+    {"order": ["av", "extract", "checksum"]},
+    {"order": ["extract", "move", "av", "exec", "checksum"], "move_template": "M/{name}.{ext}"},
+]
 
 
-def test_checks_after_extraction_say_that_the_archive_is_gone(tmp_path):
+@pytest.mark.parametrize("opts", checks)
+def test_a_wrong_checksum_after_the_extraction_keeps_the_archive(tmp_path, opts):
     make_zip(tmp_path / "p.zip", "1.jpg")
-    emit = events()
-    res = run(
-        tmp_path,
-        ["p.zip"],
-        emit=emit,
-        order=["extract", "checksum", "av"],
-        extract=unzip_delete,
-        cli_checksum=expected_checksum(algo="sha256", hex="0" * 64, source="cli"),
-        hook=hook_options(enabled=True, command="no-such-program"),
-    )
-    assert res.file_failures == {}
-    gone = "ZIP already deleted after extraction"
-    assert ("checksum", f"not verified: {gone}") in emit.messages
-    assert ("av", f"not scanned: {gone}") in emit.messages
+    wrong = expected_checksum(algo="sha256", hex="0" * 64, source="cli")
+    res = run(tmp_path, ["p.zip"], extract=unzip_delete, cli_checksum=wrong, **opts)
+    assert "mismatch" in res.file_failures[0]["message"]
+    assert [p.name for p in tmp_path.rglob("*.zip")] == ["p.zip"]
+
+
+@pytest.mark.parametrize("opts", checks)
+@pytest.mark.parametrize("clean", [True, False])
+def test_archive_is_deleted_once_the_scan_has_passed(tmp_path, opts, clean):
+    make_zip(tmp_path / "p.zip", "1.jpg")
+    # fails when the file is not there to be scanned
+    code = f"import sys;open(sys.argv[1]).close();sys.exit({int(not clean)})"
+    scan = hook_options(enabled=True, command=shlex.join([sys.executable, "-c", code]))
+    res = run(tmp_path, ["p.zip"], extract=unzip_delete, hook=scan, **opts)
+    assert bool(res.file_failures) is not clean
+    assert len(list(tmp_path.rglob("*.zip"))) == (0 if clean else 1)

@@ -13,7 +13,7 @@ import re
 import shutil
 import sqlite3
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -234,6 +234,12 @@ def run_postprocessor_chain(
             ok=True,
         )
 
+    # "delete ZIP" waits for the checks that are ordered after the extraction
+    checks = [s for s in order[order.index("extract") :] if s in {"checksum", "av"}]
+    delete_after = checks[-1] if checks and opts.extract.delete_zip else None
+    if delete_after:
+        opts = replace(opts, extract=replace(opts.extract, delete_zip=False))
+
     for step in order:
         if cancel is not None and cancel.is_set():
             break
@@ -301,6 +307,8 @@ def run_postprocessor_chain(
             )
         elif step == "exec":
             _run_exec_step(states, opts, job_id=job_id, emit=emit)
+        if step == delete_after:
+            _delete_extracted_archives(states)
 
     failures: dict[int, dict[str, Any]] = {}
     path_overrides: dict[int, Path] = dict(overrides)
@@ -385,9 +393,6 @@ def _run_checksum_step(
         )
         if expected is None:
             continue
-        if _archive_is_gone(state):
-            _report_gone(state, "checksum", "not verified", job_id=job_id, emit=emit)
-            continue
         checked = verify_file(state.path, expected)
         state.checksum = checked
         results.append(checked)
@@ -441,10 +446,6 @@ def _run_av_step(
 ) -> None:
     for state in states:
         if not state.ok:
-            continue
-        if _archive_is_gone(state):
-            if opts.hook.resolved_command():
-                _report_gone(state, "av", "not scanned", job_id=job_id, emit=emit)
             continue
         hook_res = run_hook(
             state.path,
@@ -612,18 +613,16 @@ def _archive_is_gone(state: chain_file_state) -> bool:
     return state.extract is not None and state.extract.deleted_archive
 
 
-def _report_gone(
-    state: chain_file_state, step: str, what: str, *, job_id: str, emit: emitter | None
-) -> None:
-    if emit is not None:
-        emit.postprocess(
-            job=job_id,
-            step=step,
-            file=state.file_id,
-            path=str(state.path),
-            role=step,
-            message=f"{what}: ZIP already deleted after extraction",
-        )
+def _delete_extracted_archives(states: list[chain_file_state]) -> None:
+    for state in states:
+        if not state.ok or state.extract is None or not state.extract.extracted_paths:
+            continue
+        try:
+            state.path.unlink()
+        except OSError:
+            continue
+        state.extract.deleted_archive = True
+        state.metadata.extra["extract"] = state.extract.to_dict()
 
 
 def _run_move_step(
@@ -785,7 +784,15 @@ def _run_exec_step(
         if not state.ok:
             continue
         if _archive_is_gone(state):
-            _report_gone(state, "exec", "exec skipped", job_id=job_id, emit=emit)
+            if emit is not None:
+                emit.postprocess(
+                    job=job_id,
+                    step="exec",
+                    file=state.file_id,
+                    path=str(state.path),
+                    role="exec",
+                    message="exec skipped: ZIP already deleted after extraction",
+                )
             continue
         if emit is not None:
             emit.postprocess(

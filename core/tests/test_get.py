@@ -124,6 +124,18 @@ def test_zip_deleted_after_extraction_does_not_fail_the_job(site, get):
     assert "error" not in {e["ev"] for e in events}
 
 
+def test_checksum_after_extraction_and_deletion_still_counts(site, get):
+    root, base = site
+    args = ["--auto-extract", "--extract-delete-zip", "--pp-order", "extract,checksum,av"]
+    code, _events, files = get(f"{base}/pack.zip", "--sha256", "0" * 64, *args)
+    assert code != 0
+    assert "pack.zip" in files
+    digest = hashlib.sha256((root / "pack.zip").read_bytes()).hexdigest()
+    code, _events, files = get(f"{base}/pack.zip", "--sha256", digest, *args)
+    # the kept archive is still there, the second download is not
+    assert (code, files) == (0, ["pack (1)/初音.txt", "pack.zip", "pack/初音.txt"])
+
+
 def test_db_option_leaves_the_default_store_alone(site, get, private_store):
     _root, base = site
     assert get(f"{base}/clip.mp4")[0] == 0
