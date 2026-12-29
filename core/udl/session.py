@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import re
 import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
@@ -16,6 +14,7 @@ from udl.extractors.base import extract_result
 from udl.metadata import item_metadata
 from udl.naming import (
     detect_media_type,
+    is_numbered_copy,
     pick_template,
     resolve_output_path,
     sanitize_component,
@@ -81,7 +80,7 @@ class _destination_picker:
         folder = self._folder_keys.get(path.parent)
         if folder is None:
             folder = self._folder_keys[path.parent] = path_key(path.parent)
-        return folder.rstrip(os.sep) + os.sep + normalized(path.name)
+        return f"{folder}/{normalized(path.name)}"
 
     def keep(self, idx: int, path: str | Path) -> None:
         """`path` belongs to file `idx`; -1 for a file that is not in the job now."""
@@ -429,8 +428,7 @@ def _recorded_paths(
         if row is None:
             continue
         path = Path(row["path"])
-        numbered = re.escape(plan.stem) + r"( \(\d+\))?" + re.escape(plan.suffix)
-        if path.parent == plan.parent and re.fullmatch(numbered, path.name):
+        if is_numbered_copy(path, plan):
             out[idx] = path
     return out
 

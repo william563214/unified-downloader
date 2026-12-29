@@ -437,6 +437,12 @@ def unique_path(path: Path) -> Path:
     raise OSError(f"could not find unique name for {path}")
 
 
+def is_numbered_copy(path: Path, base: Path) -> bool:
+    """true for `base` itself and for the names unique_path makes from it."""
+    name = re.escape(base.stem) + r"( \(\d+\))?" + re.escape(base.suffix)
+    return path.parent == base.parent and re.fullmatch(name, path.name) is not None
+
+
 def truncate_path(path: Path, *, root: Path) -> Path:
     """ensure absolute path string stays under max_path_len when possible."""
     try:
