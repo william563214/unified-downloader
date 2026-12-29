@@ -327,9 +327,10 @@ def cmd_queue_schedule(conn, args: argparse.Namespace) -> int:
         )
         payload = status.to_dict()
         if getattr(args, "jobs", False):
+            # finished rows must not push waiting ones out of the limit
             payload["jobs"] = [
                 {k: v for k, v in job.to_dict().items() if k != "metadata"}
-                for job in list_queue(conn, limit=1000)
+                for job in list_queue(conn, unfinished_first=True, limit=1000)
             ]
         _print(payload, as_json)
         return 0

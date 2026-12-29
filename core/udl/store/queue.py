@@ -309,6 +309,7 @@ def list_queue(
     *,
     status: str | None = None,
     unfinished_only: bool = False,
+    unfinished_first: bool = False,
     queue_name: str | None = None,
     limit: int = 200,
     db_path: str | Path | None = None,
@@ -329,11 +330,16 @@ def list_queue(
             clauses.append("queue_name = ?")
             params.append(queue_name)
         where = f"where {' and '.join(clauses)}" if clauses else ""
+        order = "updated_at desc"
+        if unfinished_first:
+            placeholders = ",".join("?" for _ in unfinished_statuses)
+            order = f"status in ({placeholders}) desc, {order}"
+            params.extend(sorted(unfinished_statuses))
         rows = conn.execute(
             f"""
             select * from queue_jobs
             {where}
-            order by updated_at desc
+            order by {order}
             limit ?
             """,
             [*params, max(1, min(limit, 1000))],

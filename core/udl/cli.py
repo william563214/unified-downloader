@@ -1072,7 +1072,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_repair_fix.add_argument(
         "--issues",
         default=None,
-        help="JSON array of issue objects from repair scan",
+        help="JSON array of issue objects from repair scan; - reads one line from stdin",
     )
     p_repair_fix.add_argument(
         "--extract-password",
@@ -1955,8 +1955,7 @@ def _hook_from_args(args: argparse.Namespace, cfg: udl_config) -> hook_options:
     timeout = getattr(args, "post_cmd_timeout", None)
     if timeout is None:
         timeout = cfg.post_cmd_timeout
-    cfg_on = bool(cfg.post_cmd_enabled and (cfg.post_cmd or cfg.post_cmd_preset))
-    enabled = bool(command or preset) or cfg_on
+    enabled = bool(cfg.post_cmd_enabled and (cfg.post_cmd or cfg.post_cmd_preset))
     if getattr(args, "post_cmd", None) is not None or getattr(args, "post_cmd_preset", None):
         enabled = True
     return hook_options(
@@ -2893,8 +2892,11 @@ def cmd_repair(args: argparse.Namespace) -> int:
             issues = None
             if args.issues:
                 try:
-                    issues = json.loads(args.issues)
-                except json.JSONDecodeError as exc:
+                    # stdin, not argv: many issues exceed the Windows command line limit
+                    issues = json.loads(
+                        sys.stdin.buffer.readline() if args.issues == "-" else args.issues
+                    )
+                except ValueError as exc:
                     print(json.dumps({"error": f"invalid --issues JSON: {exc}"}))
                     return 1
                 if not isinstance(issues, list):
