@@ -18,6 +18,7 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
+import { type Selection, choiceFor } from "./biliSelection";
 import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
@@ -118,6 +119,8 @@ type ProbeQuality = {
 };
 
 type ProbeResult = {
+  /** the URL that was asked about; `url` may be normalized */
+  requested?: string;
   site: string | null;
   kind: string | null;
   title: string | null;
@@ -688,7 +691,7 @@ export default function App() {
         qn: Number((q as ProbeQuality).qn),
         label: String((q as ProbeQuality).label ?? `qn${(q as ProbeQuality).qn}`),
       }));
-      setProbeInfo({ ...result, parts, qualities });
+      setProbeInfo({ ...result, parts, qualities, requested: trimmed });
       if (result.kind === "bangumi" || parts.length <= 1) {
         setSelectedPart(String(result.default_part ?? parts[0]?.page ?? 1));
       } else {
@@ -882,6 +885,9 @@ export default function App() {
                   : f,
               ),
             };
+          }
+          if (ev === "warning") {
+            return { ...job, skipped: String(line.message ?? "") };
           }
           if (ev === "duplicate") {
             const fid = line.file ? String(line.file) : null;
@@ -1159,6 +1165,9 @@ export default function App() {
           embedSubtitle: job.embedSubtitle ?? false,
           filterTitle: job.filterTitle ?? null,
           partRange: job.partRange ?? null,
+          checkedPages: job.checkedPages ?? null,
+          checkedItems: job.checkedItems ?? null,
+          listPage: job.listPage ?? null,
           expandAll: job.expandAll ?? false,
           nodeNames: job.nodeNames ?? null,
           megaSelect: job.megaSelect ?? null,
@@ -1509,7 +1518,7 @@ export default function App() {
       site,
       title:
         overrides?.title ??
-        (resolvedInfo ? probeInfo?.title : null) ??
+        (probeInfo?.requested === targetUrl ? probeInfo.title : null) ??
         resolvedInfo?.label ??
         detected?.label ??
         "下載中",
@@ -1517,13 +1526,15 @@ export default function App() {
       quality:
         overrides?.quality ??
         (site === "bilibili"
-          ? selectedQuality || settings.bilibiliQuality || null
+          ? choiceFor(targetUrl, probeInfo, selectedQuality, settings.bilibiliQuality)
           : site === "iwara"
             ? settings.iwaraQuality || "Source"
             : null),
       part:
         overrides?.part ??
-        (site === "bilibili" ? selectedPart || settings.bilibiliPart : null),
+        (site === "bilibili"
+          ? choiceFor(targetUrl, probeInfo, selectedPart, settings.bilibiliPart)
+          : null),
       cloudflareBypass:
         overrides?.cloudflareBypass ??
         (site === "iwara" ? settings.iwaraCloudflareBypass : null),
@@ -1537,6 +1548,9 @@ export default function App() {
       embedSubtitle: overrides?.embedSubtitle ?? false,
       filterTitle: overrides?.filterTitle ?? null,
       partRange: overrides?.partRange ?? null,
+      checkedPages: overrides?.checkedPages ?? null,
+      checkedItems: overrides?.checkedItems ?? null,
+      listPage: overrides?.listPage ?? null,
       expandAll: overrides?.expandAll ?? false,
       nodeNames: overrides?.nodeNames ?? null,
       megaSelect: overrides?.megaSelect ?? null,
@@ -1731,10 +1745,9 @@ export default function App() {
     setPage("download");
   }
 
-  function enqueueFromBilibiliParse(opts: {
+  function enqueueFromBilibiliParse(opts: Selection & {
     url: string;
     quality: string | null;
-    part: string | null;
     codec: string | null;
     audioQuality: string | null;
     container: string;
@@ -1743,22 +1756,14 @@ export default function App() {
     subtitleLang: string | null;
     embedDanmaku: boolean;
     embedSubtitle: boolean;
-    filterTitle: string | null;
-    partRange: string | null;
-    checkedPages: number[];
-    expandAll?: boolean;
     nodeNames?: string | null;
   }) {
-    const part =
-      opts.expandAll || (opts.partRange && opts.checkedPages.length > 1)
-        ? "all"
-        : opts.part;
     enqueueDownload({
       url: opts.url,
       site: "bilibili",
       title: "Bilibili",
       quality: opts.quality,
-      part,
+      part: opts.part,
       codec: opts.codec,
       audioQuality: opts.audioQuality,
       container: opts.container,
@@ -1767,9 +1772,10 @@ export default function App() {
       subtitleLang: opts.subtitleLang,
       embedDanmaku: opts.embedDanmaku,
       embedSubtitle: opts.embedSubtitle,
-      filterTitle: opts.filterTitle,
-      partRange: opts.partRange,
-      expandAll: opts.expandAll ?? false,
+      checkedPages: opts.checkedPages,
+      checkedItems: opts.checkedItems,
+      listPage: opts.listPage,
+      expandAll: opts.expandAll,
       nodeNames: opts.nodeNames ?? null,
     });
     setPage("download");

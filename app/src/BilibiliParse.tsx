@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { type Selection, filterParts, selectParts } from "./biliSelection";
 import type { AppSettings } from "./settings";
 
 export type BiliPart = {
@@ -14,6 +15,8 @@ export type BiliPart = {
   needs_expand?: boolean;
   kind?: string;
   edge_id?: number | null;
+  /** id of a list entry; its position may change before the job runs */
+  item?: string;
 };
 
 export type BiliQuality = { qn: number; label: string; codecs?: number[] };
@@ -43,6 +46,8 @@ export type BiliProbe = {
     total_items?: number;
     current_page?: number;
     expanded?: boolean;
+    /** the filters left something out while expanding */
+    filtered?: boolean;
   } | null;
   naming_template?: string | null;
   error?: string;
@@ -64,10 +69,9 @@ const expandable_kinds = new Set([
 type Props = {
   settings: AppSettings;
   output: string;
-  onEnqueue: (job: {
+  onEnqueue: (job: Selection & {
     url: string;
     quality: string | null;
-    part: string | null;
     codec: string | null;
     audioQuality: string | null;
     container: string;
@@ -76,10 +80,6 @@ type Props = {
     subtitleLang: string | null;
     embedDanmaku: boolean;
     embedSubtitle: boolean;
-    filterTitle: string | null;
-    partRange: string | null;
-    checkedPages: number[];
-    expandAll?: boolean;
     nodeNames?: string | null;
   }) => void;
 };
@@ -137,33 +137,19 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     };
   }, []);
 
-  const visibleParts = useMemo(() => {
-    if (!active?.parts) return [];
-    let parts = active.parts;
-    const kw = filterTitle.trim().toLowerCase();
-    if (kw && !active.pagination?.expanded) {
-      parts = parts.filter((p) => (p.title || "").toLowerCase().includes(kw));
-    }
-    const dmin = filterDurMin ? Number(filterDurMin) : null;
-    const dmax = filterDurMax ? Number(filterDurMax) : null;
-    if (dmin != null && !Number.isNaN(dmin)) {
-      parts = parts.filter((p) => (p.duration ?? 0) >= dmin);
-    }
-    if (dmax != null && !Number.isNaN(dmax)) {
-      parts = parts.filter((p) => (p.duration ?? 0) <= dmax);
-    }
-    if (partRange.trim() && !active.pagination?.expanded) {
-      const m = partRange.trim().match(/^(\d+)\s*-\s*(\d+)$/);
-      if (m) {
-        const a = Number(m[1]);
-        const b = Number(m[2]);
-        const lo = Math.min(a, b);
-        const hi = Math.max(a, b);
-        parts = parts.filter((p) => p.page >= lo && p.page <= hi);
-      }
-    }
-    return parts;
-  }, [active, filterTitle, filterDurMin, filterDurMax, partRange]);
+  const filters = useMemo(
+    () => ({
+      title: filterTitle,
+      durationMin: filterDurMin,
+      durationMax: filterDurMax,
+      range: partRange,
+    }),
+    [filterTitle, filterDurMin, filterDurMax, partRange],
+  );
+  const visibleParts = useMemo(
+    () => filterParts(active?.parts ?? [], filters),
+    [active, filters],
+  );
 
   const applyProbeResult = useCallback(
     (items: BiliProbe[]) => {
@@ -284,16 +270,15 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     return Object.keys(map).length ? JSON.stringify(map) : null;
   }
 
-  function enqueueOpts(item: BiliProbe, pages: number[], expandAll = false) {
+  /** false when nothing of this item is both ticked and shown */
+  function enqueueOpts(item: BiliProbe, ticked: ReadonlySet<number>) {
     const key = item.url || item.title || "item";
-    const partArg =
-      expandAll || pages.length === (item.parts?.length ?? 0)
-        ? "all"
-        : String(pages[0]);
+    const selection = selectParts(item, ticked, filters);
+    if (!selection) return false;
     onEnqueue({
+      ...selection,
       url: item.url,
       quality: quality || null,
-      part: partArg,
       codec: codec || null,
       audioQuality: audioQuality || null,
       container,
@@ -302,14 +287,9 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
       subtitleLang: subtitleLang === "all" ? null : subtitleLang,
       embedDanmaku,
       embedSubtitle,
-      filterTitle: filterTitle.trim() || null,
-      partRange:
-        partRange.trim() ||
-        (pages.length > 1 ? `${pages[0]}-${pages[pages.length - 1]}` : null),
-      checkedPages: pages,
-      expandAll,
       nodeNames: buildNodeNames(item, key),
     });
+    return true;
   }
 
   function enqueueActive() {
@@ -319,12 +299,9 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
       return;
     }
     const key = active.url || active.title || "item";
-    const pages = [...(checked[key] ?? new Set<number>())].sort((a, b) => a - b);
-    if (!pages.length) {
-      setError("請至少勾選一個分 P／項目");
-      return;
+    if (!enqueueOpts(active, checked[key] ?? new Set())) {
+      setError("請至少勾選一個顯示中的分 P／項目");
     }
-    enqueueOpts(active, pages, Boolean(active.pagination?.expanded));
   }
 
   function enqueueAll() {
@@ -335,11 +312,7 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
     for (const item of probes) {
       if (item.error || !item.url) continue;
       const key = item.url || item.title || "item";
-      const pages = [...(checked[key] ?? new Set<number>())].sort(
-        (a, b) => a - b,
-      );
-      if (!pages.length) continue;
-      enqueueOpts(item, pages, Boolean(item.pagination?.expanded));
+      enqueueOpts(item, checked[key] ?? new Set());
     }
   }
 
@@ -383,9 +356,7 @@ export default function BilibiliParse({ settings, output, onEnqueue }: Props) {
       applyProbeResult(items);
       for (const item of items) {
         if (item.error || !item.url) continue;
-        const pages = (item.parts ?? []).map((p) => p.page);
-        if (!pages.length) continue;
-        enqueueOpts(item, pages, true);
+        enqueueOpts(item, new Set((item.parts ?? []).map((p) => p.page)));
       }
     } catch (e) {
       setError(String(e));

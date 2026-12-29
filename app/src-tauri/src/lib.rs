@@ -1999,6 +1999,25 @@ async fn ytdlp_update_check(app: AppHandle) -> Result<YtdlpStatus, String> {
     })
 }
 
+/// the exact parts / list entries ticked on the Bilibili page
+fn append_bilibili_selection(
+    args: &mut Vec<String>,
+    checked_pages: Option<String>,
+    checked_items: Option<String>,
+    list_page: Option<u32>,
+) {
+    for (flag, value) in [
+        ("--pages", checked_pages),
+        ("--items", checked_items),
+        ("--page", list_page.map(|p| p.to_string())),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            args.push(flag.into());
+            args.push(value);
+        }
+    }
+}
+
 #[tauri::command]
 async fn start_download(
     app: AppHandle,
@@ -2022,6 +2041,9 @@ async fn start_download(
     embed_subtitle: Option<bool>,
     filter_title: Option<String>,
     part_range: Option<String>,
+    checked_pages: Option<String>,
+    checked_items: Option<String>,
+    list_page: Option<u32>,
     expand_all: Option<bool>,
     node_names: Option<String>,
     mega_select: Option<String>,
@@ -2136,6 +2158,7 @@ async fn start_download(
             args.push(pr.to_string());
         }
     }
+    append_bilibili_selection(&mut args, checked_pages, checked_items, list_page);
     if expand_all.unwrap_or(false) {
         args.push("--expand-all".into());
     }
@@ -4194,6 +4217,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("udl-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn bilibili_selection_reaches_the_core() {
+        let mut args = Vec::new();
+        append_bilibili_selection(&mut args, None, Some(String::new()), None);
+        assert!(args.is_empty());
+        append_bilibili_selection(&mut args, Some("2,9".into()), Some("BV1".into()), Some(3));
+        assert_eq!(args, ["--pages", "2,9", "--items", "BV1", "--page", "3"]);
     }
 
     #[test]
