@@ -84,6 +84,8 @@ export type JobRow = {
 export function finishedJob(job: JobRow, line: Record<string, unknown>): JobRow {
   const failed = typeof line.failed === "number" ? line.failed : job.failed;
   const missing = Number(failed) > 0;
+  // job.message may come from a later file that went well ("extracted 3 files")
+  const reason = missing && job.files.find((f) => f.status === "error")?.message;
   return {
     ...job,
     status: missing ? "error" : "done",
@@ -92,7 +94,7 @@ export function finishedJob(job: JobRow, line: Record<string, unknown>): JobRow 
     message:
       line.already_downloaded === true
         ? "已下載（略過）"
-        : job.message || (missing ? `${failed} 個檔案下載失敗` : undefined),
+        : reason || job.message || (missing ? `${failed} 個檔案下載失敗` : undefined),
   };
 }
 

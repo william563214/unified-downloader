@@ -824,7 +824,7 @@ export default function App() {
             return {
               ...job,
               files: job.files.map((f) =>
-                fid && (f.id === fid || fid.startsWith(`${f.id}`))
+                fid && (f.id === fid || fid.startsWith(`${f.id}:`))
                   ? {
                       ...f,
                       status: "merging",
@@ -842,7 +842,7 @@ export default function App() {
               ...job,
               message: line.message ? String(line.message) : "解壓 ZIP 中…",
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "extracting",
@@ -868,7 +868,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "done",
@@ -894,7 +894,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "error",

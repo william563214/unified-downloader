@@ -2035,6 +2035,10 @@ async fn start_download(
     let job_id = job_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // a reloaded page starts its jobs again; the events of the first process reach it
+    if job_is_running(&app, &job_id) {
+        return Ok(job_id);
+    }
     let mut args = vec![
         "get".into(),
         url,
@@ -2356,6 +2360,12 @@ async fn start_download(
                     );
                 }
                 CommandEvent::Terminated(payload) => {
+                    // first, so a retry on this event does not find it still running
+                    if let Some(jobs) = app_handle.try_state::<JobState>() {
+                        if let Ok(mut map) = jobs.children.lock() {
+                            map.remove(&jid);
+                        }
+                    }
                     let _ = app_handle.emit(
                         "udl-exit",
                         serde_json::json!({
@@ -2363,11 +2373,6 @@ async fn start_download(
                             "code": payload.code,
                         }),
                     );
-                    if let Some(jobs) = app_handle.try_state::<JobState>() {
-                        if let Ok(mut map) = jobs.children.lock() {
-                            map.remove(&jid);
-                        }
-                    }
                     break;
                 }
                 CommandEvent::Error(err) => {

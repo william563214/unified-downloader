@@ -8,7 +8,7 @@ import sys
 from typing import Any
 
 
-def add_mega_parser(sub: Any) -> None:
+def add_mega_parser(sub: Any) -> Any:
     p_mega = sub.add_parser("mega", help="MEGA account / browse / stream")
     mega_sub = p_mega.add_subparsers(dest="mega_command", required=True)
 
@@ -44,6 +44,7 @@ def add_mega_parser(sub: Any) -> None:
         help="keep process alive until Ctrl+C (prints URL then waits)",
     )
     p_stream.add_argument("--json", action="store_true")
+    return mega_sub
 
 
 def cmd_mega(args: argparse.Namespace) -> int:

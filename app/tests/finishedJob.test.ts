@@ -19,6 +19,20 @@ test("a job with failed files is a failed job", () => {
   ]);
 });
 
+test("the reason of a failed job is the one of its failed file", () => {
+  const files = [
+    { id: "a:0", status: "error", message: "HTTP 404" },
+    { id: "a:1", status: "done", message: "extracted 3 files" },
+  ];
+  const message = (failed: number, rows: unknown[]) =>
+    finishedJob({ id: "a", status: "running", files: rows, message: "extracted 3 files" } as any, {
+      ok: 1,
+      failed,
+    }).message;
+  assert.equal(message(1, files), "HTTP 404");
+  assert.equal(message(0, files.slice(1)), "extracted 3 files");
+});
+
 test("only a job that ends with all its files uses up a run-once queue", () => {
   const completes = (status: string, line: Record<string, unknown>) =>
     completesRun({ id: "a", status, files: [] } as any, { ev: "done", ok: 1, failed: 0, ...line });
