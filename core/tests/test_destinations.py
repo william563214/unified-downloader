@@ -21,6 +21,7 @@ import pytest
 from udl import cli, session
 from udl.config import udl_config
 from udl.download.partial import part_info, save_part_info
+from udl.download.segmented import save_state, segment, segment_state, state_path_for
 from udl.extractors.base import extract_result, extracted_file, extractor
 from udl.metadata import item_metadata
 from udl.naming import sanitize_component
@@ -1158,3 +1159,150 @@ def test_another_deleted_archive_does_not_hide_a_broken_one(fake_site):
     fake_site.result = lambda: result(False)
     fake_site.run(*args, "--on-duplicate", "rename", job=job)
     assert len(broken_archives(fake_site)) == 1
+
+
+# --- direct links with the real download engine ---
+
+
+@pytest.fixture
+def links(tmp_path, monkeypatch, capsys):
+    """`udl get` for links of a local server; "/get/x" leads to "/files/x"."""
+    state = SimpleNamespace(files={}, ranges=[], type="application/octet-stream")
+
+    class handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.reply()
+
+        def do_GET(self):
+            self.reply()
+
+        def reply(self):
+            _, folder, name = self.path.split("/")
+            if folder == "get":
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{srv.server_port}/files/{name}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = state.files[name]
+            total, wanted = len(data), self.headers.get("Range")
+            begin = 0
+            if wanted:
+                first, _, last = wanted.removeprefix("bytes=").partition("-")
+                begin = int(first)
+                if begin >= total:
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = data[begin : int(last or total) + 1]
+            self.send_response(206 if wanted else 200)
+            self.send_header("Content-Type", state.type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"v1"')
+            self.send_header("Content-Length", str(len(data)))
+            if wanted:
+                self.send_header("Content-Range", f"bytes {begin}-{begin + len(data) - 1}/{total}")
+            self.end_headers()
+            if self.command == "GET":
+                if data and wanted != "bytes=0-0":
+                    state.ranges.append(begin)
+                self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("UDL_GALLERY_DL_ENABLED", "0")
+    monkeypatch.setenv("UDL_YTDLP_ENABLED", "0")
+    config = tmp_path / "cfg.json"
+
+    def run(path, *args, job="j", cfg=None):
+        config.write_text(json.dumps(cfg or {}))
+        code = cli.main(
+            ["--db", str(tmp_path / "t.sqlite3"), "get",
+             f"http://127.0.0.1:{srv.server_port}/{path}", "-o", str(tmp_path / "out"),
+             "--config", str(config), "--json", "--job-id", job, "--retries", "2", *args]
+        )  # fmt: skip
+        return code, capsys.readouterr().out
+
+    state.run, state.out, state.port = run, tmp_path / "out", srv.server_port
+    state.db = lambda: connect(tmp_path / "t.sqlite3")
+    yield state
+    srv.shutdown()
+    srv.server_close()
+
+
+def leave_large_part(dest, how, data, *, etag='"other"'):
+    """10,000 bytes of another file, as each engine leaves them."""
+    part = dest.with_name(dest.name + ".part")
+    dest.parent.mkdir(exist_ok=True)
+    half = len(data) // 2
+    if how == "segments":
+        part.write_bytes(data[:half] + b"\0" * (len(data) - half))
+        state = segment_state(
+            total=len(data), labels=[etag], next_id=2,
+            segments=[segment(0, 0, half - 1, half), segment(1, half, len(data) - 1, half)],
+        )  # fmt: skip
+        save_state(state_path_for(part), state)
+        return
+    part.write_bytes(data[:half])
+    save_part_info(part, part_info(len(data) if how == "one connection" else None, [etag]))
+
+
+@pytest.mark.parametrize("how", ["segments", "one connection", "size unknown"])
+@pytest.mark.parametrize("kind", ["application/octet-stream", "text/plain", "text/html"])
+@pytest.mark.parametrize("name", ["a.bin", "a.txt", "a"])
+@pytest.mark.parametrize("size", [5, 15_000])
+def test_a_small_file_is_not_blocked_by_a_large_part(links, how, kind, name, size):
+    if kind == "text/html" and size > 5:
+        pytest.skip("may be a login page; the message says which .part to remove")
+    links.files[name], links.type = b"s" * size, kind
+    leave_large_part(links.out / name, how, b"o" * 20_000)
+    code, printed = links.run(f"files/{name}")
+    assert code == 0, printed
+    assert names_in(links.out) == {name: "s" * size}
+
+
+@pytest.mark.parametrize("how", ["segments", "one connection"])
+def test_a_job_that_goes_on_keeps_its_progress(links, how):
+    data = links.files["a.bin"] = os.urandom(20_000)
+    leave_large_part(links.out / "a.bin", how, data, etag='"v1"')
+    with links.db() as conn:
+        conn.execute("insert into history_jobs(id, site, status) values('j', 'direct', 'error')")
+    assert links.run("files/a.bin")[0] == 0
+    assert (links.out / "a.bin").read_bytes() == data
+    assert min(links.ranges) == 10_000
+
+
+def test_links_that_older_versions_stored_are_known(links):
+    """they had the address after a redirect, also as the place to download from."""
+    links.files["a.bin"] = b"data"
+    host = f"http://localhost:{links.port}/files/a.bin"
+    item = "direct-" + hashlib.sha256(host.encode()).hexdigest()[:16]
+    links.out.mkdir()
+    (links.out / "a.bin").write_bytes(b"data")
+    with links.db() as conn:
+        conn.execute(
+            "insert into history_jobs(id, site, item_id, canonical_url, source_url, status, ok)"
+            " values('old', 'direct', ?, ?, ?, 'done', 1)",
+            (item, host, f"http://127.0.0.1:{links.port}/get/a.bin"),
+        )
+        conn.execute(
+            "insert into history_files(job_id, file_id, site, item_id, canonical_url, name,"
+            " path, size, status) values('old', 'old:0', 'direct', ?, ?, 'a.bin', ?, 4, 'done')",
+            (item, host, str(links.out / "a.bin")),
+        )
+    for mode in ("skip", "rename"):
+        assert links.run("get/a.bin", "--on-duplicate", mode, job=mode)[0] == 0
+        if mode == "skip":
+            assert links.ranges == []
+    assert links.run("files/a.bin", job="k")[0] == 0
+
+
+def test_a_rule_for_the_host_after_a_redirect_still_matches(links):
+    links.files["a.bin"] = b"data"
+    rule = {"host": "localhost", "match_target": "download", "target_folder": "CDN"}
+    assert links.run("get/a.bin", cfg={"site_rules": [rule]})[0] == 0
+    assert tree(links.out) == ["CDN/a.bin"]

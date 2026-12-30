@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { finishedJob, jobNote, unlistedProgress } from "../src/jobTypes.ts";
 import {
   jobToQueueRow,
   mergeQueueRows,
@@ -85,4 +86,16 @@ test("requeues a finished job only from a snapshot taken after it finished", () 
     mergeQueueRows([job("a", "done")], [row("a", "queued")], () => finishedAt >= snapshotAt);
   assert.equal(merge(90)[0].status, "done");
   assert.equal(merge(110)[0].status, "queued");
+});
+
+test("after a reload a job says why it waits, until it goes on", () => {
+  const restored = restoredJob(row("a", "running"), new Set(["a"]));
+  const wait = "HTTP 429: the host asked to wait 60 seconds before retrying";
+  const waiting = unlistedProgress(restored, { ev: "progress", file: "a:0", message: wait });
+  assert.equal(jobNote(waiting), wait);
+  assert.equal(jobNote(unlistedProgress(waiting, { ev: "progress", file: "a:0" })), undefined);
+  // it is not the reason of what comes later
+  assert.equal(jobNote({ ...waiting, status: "paused" }), undefined);
+  assert.equal(finishedJob(waiting, { ok: 1, failed: 0 }).message, undefined);
+  assert.equal(finishedJob(waiting, { ok: 0, failed: 1 }).message, "1 個檔案下載失敗");
 });

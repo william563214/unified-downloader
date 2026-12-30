@@ -33,6 +33,7 @@ import {
   newJobId,
   skippedVideos,
   stoppedFile,
+  unlistedProgress,
 } from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, restoredJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
@@ -814,6 +815,9 @@ export default function App() {
           }
           if (ev === "progress") {
             const fid = String(line.file);
+            if (!job.files.some((f) => f.id === fid || fid.startsWith(`${f.id}:`))) {
+              return unlistedProgress(job, line);
+            }
             const segments = parseSegments(line.segments);
             return {
               ...job,

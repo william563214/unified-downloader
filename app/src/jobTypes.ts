@@ -77,11 +77,24 @@ export type JobRow = {
   failed?: number;
   status: JobStatus;
   message?: string;
+  /** why nothing is moving, for files without a row: the page was loaded again */
+  waiting?: string;
   /** what the core left out, and why */
   skipped?: string;
   /** paused / cancelled here, but its process has not exited yet */
   stopping?: boolean;
 };
+
+/** a "progress" line of a file that is not in the list, which is empty after a reload */
+export function unlistedProgress(job: JobRow, line: Record<string, unknown>): JobRow {
+  const waiting = line.message ? String(line.message) : undefined;
+  return waiting === job.waiting ? job : { ...job, waiting };
+}
+
+/** what is shown beside the state of a job */
+export function jobNote(job: JobRow): string | undefined {
+  return job.message || (job.status === "running" ? job.waiting : undefined);
+}
 
 /** what the core's last "done" line says about the whole job */
 export function finishedJob(job: JobRow, line: Record<string, unknown>): JobRow {

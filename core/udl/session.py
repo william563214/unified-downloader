@@ -146,7 +146,8 @@ def _render_destinations(
         f.relative_dir = sanitize_relative_path(f.relative_dir) if f.relative_dir else ""
         file_meta = f.metadata or meta
         media_type = detect_media_type(f.name)
-        file_url = getattr(f, "url", None) or job_url
+        # rules may name the host that a link leads to
+        file_url = f.meta.get("final_url") or getattr(f, "url", None) or job_url
         decision = apply_rules(
             rules,
             file_meta,
@@ -510,8 +511,9 @@ def _drop_blocking_part(dest: Path, size: int | None) -> None:
     from udl.download.partial import discard_all_partials
     from udl.download.segmented import is_much_smaller
 
-    saved = saved_info(dest.with_name(dest.name + ".part"))
-    if saved is not None and is_much_smaller(size, saved.total):
+    part = dest.with_name(dest.name + ".part")
+    saved = saved_info(part)
+    if saved is not None and is_much_smaller(size, saved.total or part.stat().st_size):
         discard_all_partials(dest)
 
 

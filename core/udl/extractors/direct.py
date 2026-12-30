@@ -248,6 +248,7 @@ class direct_extractor(extractor):
             name=name,
             size=size_int,
             meta={
+                "final_url": final_url,
                 "etag": info.get("etag"),
                 "last_modified": info.get("last_modified"),
                 "accept_ranges": bool(info.get("accept_ranges")),

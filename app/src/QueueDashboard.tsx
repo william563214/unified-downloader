@@ -1,7 +1,7 @@
 import { type ChangeEvent, useRef, useState } from "react";
 import { statusLabel } from "./errors";
 import { formatBytes, formatEta, formatSpeed, jobProgress, siteTone } from "./format";
-import type { JobRow, QueueFilter } from "./jobTypes";
+import { type JobRow, type QueueFilter, jobNote } from "./jobTypes";
 
 type Props = {
   jobs: JobRow[];
@@ -404,7 +404,7 @@ export function QueueDashboard({
                   狀態：{statusLabel(job.status)}
                   {job.ok != null ? ` · 成功 ${job.ok}` : ""}
                   {job.failed != null ? ` · 失敗 ${job.failed}` : ""}
-                  {job.message && job.status !== "error" ? ` · ${job.message}` : ""}
+                  {jobNote(job) && job.status !== "error" ? ` · ${jobNote(job)}` : ""}
                 </p>
                 {job.skipped && <p className="hint">{job.skipped}</p>}
                 {job.status === "error" && (
