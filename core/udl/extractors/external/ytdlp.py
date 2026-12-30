@@ -989,6 +989,8 @@ class ytdlp_extractor(external_extractor):
                                     file_dest_overrides,
                                     skip_indexes,
                                     fetched=obj.get("new") is True,
+                                    job=job,
+                                    emit=emit,
                                 )
                                 again = result.files[idx].meta.get("fetched_again")
                                 if skip_indexes and idx in skip_indexes:

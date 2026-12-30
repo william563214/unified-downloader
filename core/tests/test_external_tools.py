@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import sqlite3
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from udl import cli
 from udl.extractors.base import extract_result, extracted_file
 from udl.extractors.external import gallerydl, ytdlp
 from udl.extractors.external.base import place_file
+from udl.repair import cleanup_partial_files, scan_repair
 from udl.store.db import connect
 from udl.store.history import delete_history
 
@@ -408,6 +411,134 @@ def test_found_files_are_checked_but_not_touched(run, tmp_path):
     assert set(files) == {"site/Clip [v1].mp4", "site/Clip [v1].nfo"}
     delete_history(connect(tmp_path / "t.sqlite3"), ["j", "k"], delete_files=True)
     assert mine.read_text() == "mine"
+
+
+def test_a_file_in_a_linked_folder_is_never_the_jobs_own(run, tmp_path):
+    """the folder of the site is a link to a place outside the download folder."""
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    mine = drive / "Clip [v1].mp4"
+    mine.write_text("mine")
+    (tmp_path / "out").mkdir()
+    try:
+        (tmp_path / "out/site").symlink_to(drive, target_is_directory=True)
+    except OSError:
+        pytest.skip("no right to make links")
+    video = [{"id": "v1", "title": "Clip"}]
+    for _ in range(2):
+        run("ytdlp", video, "--move-template", "S/{title}.{ext}")
+        assert mine.read_text() == "mine"
+    conn = connect(tmp_path / "t.sqlite3")
+    assert not conn.execute("select 1 from history_files where path is not null").fetchall()
+    assert delete_history(conn, ["j"], delete_files=True)["removed_files"] == []
+    assert mine.read_text() == "mine"
+
+
+@pytest.mark.parametrize("how", ["pause", "another file fails"])
+@pytest.mark.parametrize("mode", ["skip", "overwrite"])
+def test_found_files_are_checked_after_an_early_end(run, tmp_path, monkeypatch, how, mode):
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(2)]
+    mine = tmp_path / "out/site/Clip 0 [v0].mp4"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+    ran = tmp_path / "ran.txt"
+    command = f'"{sys.executable}" -c "open({str(ran)!r}, \'a\').write(\'1\')"'
+    args = ["--post-cmd", command, "--write-nfo", "--on-duplicate", mode]
+    with monkeypatch.context() as patch:
+        if how == "pause":
+
+            def verify(*_args, cancel, **_kwargs):
+                cancel.set()
+                return {}, 0
+
+            patch.setattr(cli, "post_download_verify", verify)
+        else:
+            patch.setenv("FAKE_FAIL", "ERROR: private")
+        assert run("ytdlp", videos, *args)[0] != 0
+    assert not ran.exists()
+    with connect(tmp_path / "t.sqlite3") as conn:  # what "resume" does
+        conn.execute("update queue_jobs set status = 'queued'")
+    code, _, files = run("ytdlp", videos, *args)
+    assert code == 0 and ran.read_text() == "11"
+    assert {"site/Clip 0 [v0].nfo", "site/Clip 1 [v1].nfo"} <= set(files)
+    delete_history(connect(tmp_path / "t.sqlite3"), ["j"], delete_files=True)
+    assert mine.read_text() == "mine"
+
+
+def test_killed_copies_do_not_pile_up(run, tmp_path, monkeypatch):
+    mine = tmp_path / "out/site/Clip [v1].mp4"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+    args = ["ytdlp", [{"id": "v1", "title": "Clip"}], "--name-template", "P/{title}.{ext}"]
+    with monkeypatch.context() as patch:
+
+        def killed(source, target):
+            Path(target).write_text("mi")
+            raise OSError("killed")
+
+        patch.setattr(shutil, "copy2", killed)
+        patch.setattr(Path, "unlink", lambda *_args, **_kwargs: None)
+        for _ in range(3):
+            _, _, files = run(*args, "--on-duplicate", "rename")
+    assert files == {"site/Clip [v1].mp4": "mine", "P/Clip.mp4.udl.part": "mi"}
+    conn = connect(tmp_path / "t.sqlite3")
+    issues = scan_repair(conn, output_dirs=[tmp_path / "out"]).issues
+    (left,) = [issue.path for issue in issues if issue.kind == "partial"]
+    assert cleanup_partial_files([left])["removed"] == [left]
+    _, _, files = run(*args, "--on-duplicate", "rename")
+    assert files == {"site/Clip [v1].mp4": "mine", "P/Clip.mp4": "mine"}
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+def test_a_failed_copy_is_reported(run, tmp_path, monkeypatch, mode):
+    mine = tmp_path / "out/site/Clip [v1].mp4"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+
+    def full(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copy2", full)
+    args = ["--name-template", "P/{title}.{ext}", "--on-duplicate", mode]
+    code, events, _ = run("ytdlp", [{"id": "v1", "title": "Clip"}], *args)
+    (message,) = [e["message"] for e in events if "No space" in str(e.get("message"))]
+    assert code == 0
+    assert str(mine) in message and str(tmp_path / "out/P/Clip.mp4") in message
+
+
+def test_a_deleted_job_gets_no_file_rows(run, tmp_path, monkeypatch):
+    real = ytdlp.place_file
+
+    def place(*args, **kwargs):
+        with connect(tmp_path / "t.sqlite3") as conn:
+            conn.execute("delete from history_jobs")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ytdlp, "place_file", place)
+    with suppress(sqlite3.Error):  # the end of the job finds no entry
+        run("ytdlp", [{"id": "v1", "title": "Clip"}])
+    conn = connect(tmp_path / "t.sqlite3")
+    assert conn.execute("select * from history_files").fetchall() == []
+
+
+def test_an_nfo_does_not_stand_for_the_video(run, tmp_path):
+    video = [{"id": "v1", "title": "Clip"}]
+    args = ["ytdlp", video, "--write-nfo", "--name-template", "P/{title}.{ext}"]
+    code, _, files = run(*args, "--exec-cmd", "exit 3")
+    assert code == 1 and set(files) == {"P/Clip.mp4", "P/Clip.nfo"}
+    (tmp_path / "out/P/Clip.mp4").unlink()
+    with connect(tmp_path / "t.sqlite3") as conn:  # what older versions stored then
+        conn.execute(
+            "insert into history_jobs (id, site, item_id, status, created_at, updated_at)"
+            " select 'old', site, item_id, 'done', created_at, updated_at from history_jobs"
+        )
+        conn.execute(
+            "insert into history_files (job_id, file_id, site, item_id, name, path, status,"
+            " updated_at) select 'old', 'old:0', site, item_id, name, path, 'skipped',"
+            " updated_at from history_files where role = 'nfo'"
+        )
+    _, _, files = run(*args, job="k")
+    assert "P/Clip.mp4" in files
 
 
 @pytest.mark.parametrize("tool", ["gallerydl", "ytdlp"])

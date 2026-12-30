@@ -335,7 +335,12 @@ def prepare_download(
             result.files[idx].meta["own_path"] = path  # for place_file
     if replace:
         places = [path for idx, path, own in own_files if own and idx >= 0]
-        aside.plan([*planned.values(), *recorded.values(), *map(Path, places)], own_paths)
+        # a download that passed its checks is as good as a file of the user
+        checked = _checked_paths(conn, job_id)
+        aside.plan(
+            [*planned.values(), *recorded.values(), *map(Path, places)],
+            {key: idx for key, idx in own_paths.items() if key not in checked},
+        )
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
@@ -520,6 +525,15 @@ def _own_paths(files: list[tuple[int, str, bool]]) -> dict[str, int]:
     return {path_key(path): idx for idx, path, own in files if own}
 
 
+def _checked_paths(conn: sqlite3.Connection, job_id: str) -> set[str]:
+    rows = conn.execute(
+        "select path from history_files"
+        " where job_id = ? and status = 'done' and path is not null",
+        (job_id,),
+    )
+    return {path_key(row["path"]) for row in rows}
+
+
 def file_recorder(
     db: Path, job_id: str, result: extract_result, skip_indexes: set[int]
 ) -> Callable[[str, str], None]:
@@ -544,6 +558,8 @@ def file_recorder(
         try:
             # downloads finish in threads of their own
             with lock, closing(sqlite3.connect(db, timeout=30)) as conn:
+                # no row for a job that was deleted meanwhile
+                conn.execute("pragma foreign_keys = on")
                 record_file_done(
                     conn,
                     job_id=job_id,
@@ -671,6 +687,8 @@ def finalize_download(
                 metadata=meta_payload,
                 compute_hash=False,
             )
+        elif found and (cancelled or unprocessed):
+            pass  # "skipped" would make the next run leave out its checks
         elif dest.is_file() and idx not in failed_indexes:
             record_file_done(
                 conn,
@@ -727,6 +745,7 @@ def finalize_download(
                 idx,
                 complete=failure is None and idx not in failed_indexes,
                 failed_check=failure is not None,
+                unchecked=cancelled or unprocessed,
             )
 
     if result.set_aside is not None:

@@ -2,7 +2,7 @@
 
 Every run is a process of its own that fetches an album from a local server. After
 each one, whatever is called finished must be the bytes the server has, and a file
-the user had must still exist until the new one is complete.
+the user had must still exist until the new one is complete and checked.
 """
 
 from __future__ import annotations
@@ -130,6 +130,7 @@ class scenario:
         for name in names:
             data = self.rng.randbytes(self.rng.randint(300_000, 1_800_000))
             self.remote[name] = server.files[f"/{self.number}/{name}"] = data
+        self.done: set[str] = set()  # complete and checked, in any run
         self.mine = {}
         for name in ["x.bin", "x (1).bin", "y.bin", "x.bin.udl-old", "sub/x.bin", "sub/note.txt"]:
             if self.rng.random() < 0.6:
@@ -215,6 +216,7 @@ class scenario:
         conn = sqlite3.connect(self.db)
         rows = conn.execute("select item_id, path, status from history_files").fetchall()
         conn.close()
+        self.done |= {item for item, _, status in rows if status == "done"}
         for item, path, status in rows:
             if status in ("done", "downloaded"):
                 name = Path(path).relative_to(self.out).as_posix()
@@ -223,7 +225,7 @@ class scenario:
         for name, data in self.mine.items():
             if self.mode != "overwrite" or name not in names:
                 assert files.get(name) == data, (name, self.log)
-            elif self.remote[name] not in found(name):
+            elif name not in self.done:  # not even when the new file is there
                 assert data in files.values(), (name, self.log)
         return files
 

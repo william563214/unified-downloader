@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from contextlib import suppress
 from pathlib import Path
 from threading import Lock, Thread
 
+from udl.events import emitter
 from udl.extractors.base import extract_result, extractor
 from udl.naming import unique_path
 
@@ -32,7 +34,9 @@ def is_inside(path: str | Path, folder: Path) -> bool:
 
 def _copy(path: Path, planned: Path) -> Path:
     """copy to `planned`, or a numbered name; the name appears with the whole file."""
-    part = unique_path(planned.with_name(planned.name + ".udl-part"))
+    # always the same name, so that killed copies do not pile up; ".part" is what
+    # the repair center looks for
+    part = planned.with_name(planned.name + ".udl.part")
     try:
         shutil.copy2(path, part)
         target = unique_path(planned)
@@ -63,6 +67,8 @@ def place_file(
     skip_indexes: set[int] | None,
     *,
     fetched: bool | None = True,
+    job: str = "",
+    emit: emitter | None = None,
 ) -> Path:
     """move what the tool wrote for file `idx` to its planned path.
 
@@ -74,9 +80,10 @@ def place_file(
     Two notes for the caller go into the file's `meta`: "fetched_again" for a
     skipped file whose old copy is gone, "found" for a file that is not ours.
     """
-    if not path.is_file() or not is_inside(path, output_dir):
-        return path  # never touch a file the tool cannot have written
     meta = result.files[idx].meta
+    if not path.is_file() or not is_inside(path, output_dir):
+        meta["found"] = True
+        return path  # never touch a file the tool cannot have written
     planned = overrides.get(idx) if overrides is not None else None
     in_place = planned is None or (planned.exists() and os.path.samefile(path, planned))
     if skip_indexes and idx in skip_indexes:
@@ -105,10 +112,16 @@ def place_file(
                 target = _copy(path, planned)
             path = target
             in_place = True
-        except OSError:
+        except OSError as exc:
             in_place = False  # keep the file where the tool put it
-    if fetched is False and (planned is None or placeholder or not in_place):
-        meta["found"] = True
+            message = f"{path} could not be put at {planned}: {exc}"
+            print(f"warning: {message}", file=sys.stderr)
+            if emit is not None:
+                emit.duplicate(
+                    job=job, file=f"{job}:{idx}", action="skip", message=message,
+                    path=str(path), already_downloaded=False,
+                )  # fmt: skip
+    meta["found"] = fetched is False and (planned is None or placeholder or not in_place)
     if overrides is not None:
         overrides[idx] = path
     return path

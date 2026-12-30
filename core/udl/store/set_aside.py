@@ -3,6 +3,8 @@
 The old file is only deleted once the new one is complete. Until then it is called
 `<name>.udl-old`, and the job's options say which file that is and where it came
 from: after a kill, the next run of the same job knows what to put back or delete.
+When a run ends before the new file is checked, the old one gets a numbered name and
+stays on that list, so that the next run can decide.
 A file that is not on that list belongs to somebody else, whatever its name.
 """
 
@@ -13,13 +15,14 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from udl.store.claims import live_claims, normalized, path_key
 
 option_key = "replaced"
+old_suffix = ".udl-old"
 
 
 @dataclass
@@ -73,21 +76,45 @@ class set_aside_files:
         self._conn, self._job_id, self._claims = conn, job_id, claims
         self._planned: dict[str, old_file] = {}
         self._moved: dict[int, list[old_file]] = {}
+        self._undecided: list[old_file] = []
 
     def recover(self, own_paths: dict[str, int]) -> None:
-        """undo what a killed run of this job left.
+        """undo what a killed or stopped run of this job left.
 
         `own_paths`: complete files this job has downloaded (by path_key), with
         their index. The old version of those waits until their checks are done.
         """
-        for entry in _load(self._conn, self._job_id):
-            if not entry.is_waiting:
-                continue
+        entries = [e for e in _load(self._conn, self._job_id) if e.is_waiting]
+        for entry in entries:
             idx = own_paths.get(path_key(entry.path)) if entry.path.is_file() else None
             if idx is not None and idx >= 0:
+                self._hide(entry, entries)
                 self._moved.setdefault(idx, []).append(entry)
             else:
                 self._put_back(entry)
+        if entries:
+            held = [e for e in entries if e.is_waiting and e.old.name.endswith(old_suffix)]
+            _save(self._conn, self._job_id, held)
+
+    def _hide(self, entry: old_file, entries: list[old_file]) -> None:
+        """from the numbered name of a stopped run back to `.udl-old`."""
+        if entry.old.name.endswith(old_suffix):
+            return
+        hidden = replace(entry, old=self._free_name(entry.path, set()))
+        # both names: a kill may come before or after the rename
+        _save(self._conn, self._job_id, [*entries, hidden])
+        with suppress(OSError):  # in use: it can wait under the numbered name
+            entry.old.rename(hidden.old)
+            entry.old = hidden.old
+
+    @staticmethod
+    def _free_name(path: Path, taken: set[str]) -> Path:
+        n = 0
+        while True:
+            old = path.with_name(f"{path.name}{f' ({n})' if n else ''}{old_suffix}")
+            if not old.exists() and path_key(old) not in taken:
+                return old
+            n += 1
 
     def plan(self, paths: Iterable[Path], own_paths: dict[str, int]) -> None:
         """write down, before anything moves, which files may be moved where."""
@@ -97,12 +124,7 @@ class set_aside_files:
             key = path_key(path)
             if key in self._planned or not path.is_file():
                 continue
-            n = 0
-            while True:
-                old = path.with_name(f"{path.name}{f' ({n})' if n else ''}.udl-old")
-                if not old.exists() and path_key(old) not in taken:
-                    break
-                n += 1
+            old = self._free_name(path, taken)
             taken.add(path_key(old))
             self._planned[key] = old_file(path, old, path.stat().st_size, key in own_paths)
             added = True
@@ -121,19 +143,26 @@ class set_aside_files:
     def undo(self) -> None:
         """nothing gets downloaded after all."""
         for entry in [e for entries in self._moved.values() for e in entries]:
-            if not entry.path.exists():
-                self._put_back(entry)
+            if entry.path.exists():  # an earlier run fetched the new file
+                self._undecided.append(entry)
+            self._put_back(entry)
         self._moved = {}
         self.close()
 
-    def settle(self, idx: int, *, complete: bool, failed_check: bool) -> None:
+    def settle(
+        self, idx: int, *, complete: bool, failed_check: bool, unchecked: bool = False
+    ) -> None:
         """file `idx` is over: delete the old file if the new one took its place.
 
         `failed_check`: the new file is there, but a check or command failed.
+        `unchecked`: it is there, but the job ended before its checks.
         """
         for entry in reversed(self._moved.pop(idx, [])):
             new_is_there = entry.path.is_file()
-            if new_is_there and (complete or (failed_check and entry.own)):
+            if new_is_there and complete and unchecked:
+                self._put_back(entry)
+                self._undecided.append(entry)
+            elif new_is_there and (complete or (failed_check and entry.own)):
                 self._try(entry, lambda e: e.old.unlink(missing_ok=True))
             else:
                 self._put_back(entry)
@@ -144,7 +173,9 @@ class set_aside_files:
             self.settle(idx, complete=False, failed_check=False)
         with suppress(sqlite3.Error):  # a full disk; the list is checked when used
             if _load(self._conn, self._job_id):
-                _save(self._conn, self._job_id, self._waiting())
+                stuck = [e for e in self._waiting() if e.old.name.endswith(old_suffix)]
+                more = [e for e in self._undecided if e not in stuck]
+                _save(self._conn, self._job_id, [*stuck, *more])
 
     def _waiting(self) -> list[old_file]:
         return [e for e in _load(self._conn, self._job_id) if e.is_waiting]
@@ -155,20 +186,25 @@ class set_aside_files:
         while True:
             stem, suffix = entry.path.stem, entry.path.suffix
             target = entry.path.with_name(f"{stem} ({n}){suffix}") if n else entry.path
+            if target == entry.old:
+                return  # a stopped run has done it
             # another job may be about to write there
             if not target.exists() and (
                 self._claims is None or self._claims.take(claim_name(target))
             ):
                 break
             n += 1
-        self._try(entry, lambda e: e.old.rename(target))
+        if self._try(entry, lambda e: e.old.rename(target)):
+            entry.old = target
 
     @staticmethod
-    def _try(entry: old_file, action: Callable[[old_file], object]) -> None:
+    def _try(entry: old_file, action: Callable[[old_file], object]) -> bool:
         try:
             action(entry)
+            return True
         except OSError as exc:
             print(
                 f"warning: the previous {entry.path.name} is still at {entry.old}: {exc}",
                 file=sys.stderr,
             )
+            return False

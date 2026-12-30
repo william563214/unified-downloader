@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -632,6 +633,92 @@ def test_retries_after_a_failed_check_add_no_copies(fake_site, options):
         assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
     assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
     assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
+
+
+def old_and_new(fake_site):
+    """an album in overwrite mode; the user has an a.bin, b.bin is new."""
+    fake_site.out.mkdir()
+    (fake_site.out / "a.bin").write_text("mine")
+    fake_site.result = lambda: album("a.bin", "b.bin")
+
+
+def stop_early(fake_site, monkeypatch, how):
+    """a run that ends after a.bin is complete, before it is checked."""
+    args = ["--on-duplicate", "overwrite"]
+    with monkeypatch.context() as patch:
+        if how == "pause":  # noticed when the checks begin
+
+            def verify(*_args, cancel, **_kwargs):
+                cancel.set()
+                return {}, 0
+
+            patch.setattr(cli, "post_download_verify", verify)
+        elif how == "another file fails":
+            fake_site.crash = "boom"
+        else:
+            args += ["--checksum", "sha256:zz"]
+        assert fake_site.run(*args)[0] != 0
+        fake_site.crash = None
+    with fake_site.db() as conn:  # what "resume" does
+        conn.execute("update queue_jobs set status = 'queued'")
+    # nothing is hidden, and nothing is lost
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x", "a (1).bin": "mine"}
+
+
+stops = pytest.mark.parametrize("how", ["pause", "another file fails", "invalid checksum"])
+
+
+@stops
+@pytest.mark.parametrize("times", [1, 2])
+def test_the_old_file_waits_for_the_checks_of_the_next_run(fake_site, monkeypatch, how, times):
+    old_and_new(fake_site)
+    for _ in range(times):
+        stop_early(fake_site, monkeypatch, how)
+    assert fake_site.run("--on-duplicate", "overwrite", "--sha256", "0" * 64)[0] == 1
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x", "a (1).bin": "mine"}
+    # that was the decision: a later success does not take it back
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x", "a (1).bin": "mine"}
+
+
+@stops
+def test_no_copy_stays_when_the_next_run_succeeds(fake_site, monkeypatch, how):
+    old_and_new(fake_site)
+    for _ in range(2):
+        stop_early(fake_site, monkeypatch, how)
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x"}
+    options = fake_site.db().execute("select options_json from queue_jobs").fetchone()[0]
+    assert json.loads(options)["replaced"] == []
+
+
+def test_the_old_file_comes_back_when_the_new_one_is_gone(fake_site, monkeypatch):
+    old_and_new(fake_site)
+    stop_early(fake_site, monkeypatch, "pause")
+    (fake_site.out / "a.bin").unlink()
+    fake_site.fail = {0}
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 1
+    assert names_in(fake_site.out) == {"a.bin": "mine", "b.bin": "x"}
+
+
+def test_a_checked_download_survives_a_worse_one(fake_site):
+    """the server sends something else when the job is tried again."""
+    data = {"data": b"good"}
+
+    def result():
+        files = album("a.bin", "b.bin")
+        files.files[0].meta.update(data)
+        return files
+
+    fake_site.result = result
+    fake_site.fail = {1}
+    args = ["--on-duplicate", "overwrite", "--sha256", hashlib.sha256(b"good").hexdigest()]
+    assert fake_site.run(*args)[0] == 1
+    assert names_in(fake_site.out) == {"a.bin": "good"}
+    data["data"] = b"worse"
+    for _ in range(2):
+        assert fake_site.run(*args)[0] == 1
+        assert names_in(fake_site.out) == {"a.bin": "worse", "a (1).bin": "good"}
 
 
 def test_a_file_the_user_named_udl_old_is_kept(fake_site, tmp_path):

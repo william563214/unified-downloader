@@ -1090,6 +1090,8 @@ class gallerydl_extractor(external_extractor):
                     file_dest_overrides,
                     skip_indexes,
                     fetched=fetched,
+                    job=job,
+                    emit=emit,
                 )
             again = idx is not None and result.files[idx].meta.get("fetched_again")
             if skip_indexes and idx in skip_indexes:
