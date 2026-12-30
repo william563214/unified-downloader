@@ -90,10 +90,12 @@ class handler(BaseHTTPRequestHandler):
             start, end = int(first), min(int(last or end), end)
         if start > end:
             self.send_response(416)
+            self.send_header("Connection", "close")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         self.send_response(206 if asked else 200)
+        self.send_header("Connection", "close")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", f'"{len(data)}"')
         self.send_header("Content-Length", str(end - start + 1))
