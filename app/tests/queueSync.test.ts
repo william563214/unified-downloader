@@ -4,6 +4,7 @@ import {
   jobToQueueRow,
   mergeQueueRows,
   queueRowToJob,
+  restoredJob,
 } from "../src/queueSync.ts";
 
 const row = (id: string, status: string, extra = {}) => ({
@@ -36,6 +37,18 @@ test("options survive a round trip without the password", () => {
   assert.equal(restored.audioOnly, true);
   assert.equal(restored.queueName, "night");
   assert.equal(restored.extractPasswordMode, "list");
+});
+
+test("only jobs that still have a process are restored as running", () => {
+  const running = new Set(["a", "b", "c"]);
+  const rows = [row("a", "running"), row("b", "queued"), row("c", "paused"), row("d", "running")];
+  assert.deepEqual(rows.map((r) => restoredJob(r, running)).map((j) => [j.id, j.status, j.message]), [
+    ["a", "running", undefined],
+    ["b", "running", undefined],
+    ["c", "paused", "可繼續"],
+    // "running" in the database only: left over from a crash
+    ["d", "queued", "應用重啟後自動恢復"],
+  ]);
 });
 
 test("imports queued and paused rows, not running or finished ones", () => {
