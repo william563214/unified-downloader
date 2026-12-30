@@ -1937,7 +1937,10 @@ class bilibili_extractor(extractor):
                         path=str(dest),
                         message="remuxing DASH audio with FFmpeg",
                     )
-                remux_audio(audio_part, dest, ffmpeg=self.ffmpeg)
+                # a broken file must not get the final name
+                merged = work / f"merged{dest.suffix}"
+                remux_audio(audio_part, merged, ffmpeg=self.ffmpeg)
+                merged.replace(dest)
                 self._write_extras(
                     cli,
                     meta,
@@ -2069,7 +2072,9 @@ class bilibili_extractor(extractor):
                     path=str(dest),
                     message="merging video+audio with FFmpeg",
                 )
-            streams = (video_part, audio_part, dest)
+            # a broken file must not get the final name
+            merged = work / f"merged{dest.suffix}"
+            streams = (video_part, audio_part, merged)
             tools = {"ffmpeg": self.ffmpeg, "chapters_path": chapters_path}
             try:
                 merge_dash(*streams, **tools, subtitle_paths=embed_subs or None)
@@ -2079,6 +2084,7 @@ class bilibili_extractor(extractor):
                 merge_dash(*streams, **tools)
                 reason = str(exc).splitlines()[-1][-200:]
                 warn(f"{label}的彈幕／字幕沒有嵌入影片：{reason}")
+            merged.replace(dest)
 
             self._write_extras(
                 cli,

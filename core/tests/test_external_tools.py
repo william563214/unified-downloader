@@ -30,12 +30,13 @@ if "-j" in sys.argv:
     out = []
     for p in pages:
         meta = {"category": "pix", "id": p["id"], "num": p["num"], "title": "work",
-                "filename": p["name"], "extension": "jpg"}
+                "filename": p["name"], "extension": "jpg", "gallery_id": p.get("gallery")}
         out += [[2, {k: meta[k] for k in ("category", "id", "title")}], [3, p["url"], meta]]
     print(json.dumps(out)); sys.exit()
 folder = sys.argv[sys.argv.index("-D") + 1]
 for p in pages:
-    path = os.path.join(folder, re.sub("[\\x00-\\x1f/]", "", p["name"])[:50] + ".jpg")
+    name = re.sub("[\\x00-\\x1f/]", "", p.get("file") or p["name"])[:50]
+    path = os.path.join(folder, name + ".jpg")
     if os.path.exists(path):
         print("# " + path); continue
     old = os.environ.get("FAKE_OLD")  # before 1.32
@@ -54,7 +55,8 @@ for p in pages:
 fake_ytdlp = """
 import json, os, sys
 videos = json.load(open(os.path.join(os.path.dirname(__file__), "pages.json")))
-infos = [{"id": v["id"], "title": v["title"], "ext": "mp4", "extractor": "site"} for v in videos]
+infos = [{"id": v["id"], "title": v["title"], "ext": "mp4", "extractor": v.get("from", "site")}
+         for v in videos]
 if "-J" in sys.argv:
     print(json.dumps({"_type": "playlist", "entries": infos})); sys.exit()
 template = sys.argv[sys.argv.index("-o") + 1]
@@ -90,7 +92,7 @@ def run(tmp_path, monkeypatch, capsys):
     tools = tmp_path / "tools"
     tools.mkdir()
 
-    def go(tool, pages, *args, job="j", cfg=None):
+    def go(tool, pages, *args, job="j", cfg=None, url="http://x.invalid/1"):
         script = tools / f"{tool}.py"
         script.write_text(fake_gallerydl if tool == "gallerydl" else fake_ytdlp)
         (tools / "pages.json").write_text(json.dumps(pages))
@@ -113,7 +115,7 @@ def run(tmp_path, monkeypatch, capsys):
         config.write_text(json.dumps(cfg or {}))
         out = tmp_path / "out"
         code = cli.main(
-            ["--db", str(tmp_path / "t.sqlite3"), "get", "http://x.invalid/1", "-o", str(out),
+            ["--db", str(tmp_path / "t.sqlite3"), "get", url, "-o", str(out),
              "--config", str(config), "--json", "--job-id", job, *args]
         )  # fmt: skip
         events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -146,6 +148,53 @@ def test_all_pages_survive_a_template_that_gives_them_one_name(run):
     assert files == {"work.jpg": "u12345-0", "work (1).jpg": "u12345-1", "work (2).jpg": "u12345-2"}
     ids = [e["file"] for e in events if e["ev"] == "done" and "file" in e]
     assert ids == ["j:0", "j:1", "j:2"]
+
+
+@pytest.mark.parametrize("known", ["gallery id", "link only"])
+def test_the_next_gallery_may_have_the_same_page_names(run, known):
+    """sites without an id per page call them 1, 2, 3 in every gallery."""
+
+    def book(number, count):
+        gallery = number if known == "gallery id" else None
+        return [
+            {**page(n, name=str(n)), "id": None, "gallery": gallery, "file": f"{number}_{n}",
+             "url": f"{number}-{n}"}
+            for n in range(1, count + 1)
+        ]  # fmt: skip
+
+    def add(number, count, job):
+        url = f"http://x.invalid/g/{number}/"
+        return run("gallerydl", book(number, count), job=job, url=url)
+
+    want = {}
+    for number, count in ((101, 3), (202, 5), (303, 3)):
+        code, events, files = add(number, count, f"j{number}")
+        want |= {f"{number}_{n}.jpg": f"{number}-{n}" for n in range(1, count + 1)}
+        assert (code, events[-1]["ok"], events[-1]["failed"]) == (0, count, 0)
+        assert files == want
+    _, events, files = add(202, 5, "again")
+    assert files == want and events[-1].get("already_downloaded")
+
+
+@pytest.mark.parametrize("tool", ["generic", "HTML5MediaEmbed", "html5"])
+def test_two_pages_may_number_their_videos_alike(run, tool):
+    def add(name, job, count=2):
+        videos = [
+            {"id": f"index-{n}", "title": f"{name} {n}", "from": tool} for n in range(1, count + 1)
+        ]
+        return run("ytdlp", videos, job=job, url=f"http://{name}.invalid/index.html")
+
+    add("a", "j")
+    _, events, files = add("b", "k", 3)
+    assert len(files) == 5 and events[-1]["ok"] == 3
+    _, events, files = add("b", "l", 3)
+    assert len(files) == 5 and events[-1].get("already_downloaded")
+
+
+def test_a_single_video_keeps_the_id_older_versions_stored(run, tmp_path):
+    run("ytdlp", [{"id": "index", "title": "V", "from": "generic"}])
+    row = connect(tmp_path / "t.sqlite3").execute("select item_id from history_files").fetchone()
+    assert row[0] == "generic:index"
 
 
 def test_ids_that_start_alike_are_not_mixed_up(run):

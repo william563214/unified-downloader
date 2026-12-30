@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -10,20 +11,24 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from udl import cli
+from udl import cli, session
 from udl.config import udl_config
+from udl.download.partial import part_info, save_part_info
 from udl.extractors.base import extract_result, extracted_file, extractor
 from udl.metadata import item_metadata
 from udl.naming import sanitize_component
+from udl.repair import apply_repair_actions, scan_repair
 from udl.session import finalize_download, plan_file_destinations, prepare_download
 from udl.store.claims import live_claims
 from udl.store.db import connect
+from udl.store.history import delete_history
 from udl.store.queue import load_queue_job
 
 
@@ -397,7 +402,7 @@ def test_a_running_job_is_not_started_twice(tmp_path, slow_server, monkeypatch, 
 @pytest.fixture
 def fake_site(monkeypatch, tmp_path, capsys):
     """`udl get` with an extractor that writes the bytes it is told to."""
-    state = SimpleNamespace(result=None, fail=set(), crash=None, planted={})
+    state = SimpleNamespace(result=None, fail=set(), crash=None, planted={}, stop={}, gets=0)
 
     class fake(extractor):
         site = "gofile"
@@ -416,7 +421,10 @@ def fake_site(monkeypatch, tmp_path, capsys):
                 if i in (skip_indexes or ()):
                     ok += 1
                     continue
+                if i in state.stop:
+                    raise state.stop[i]
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                state.gets += 1
                 if i in state.fail:
                     if i in state.planted:
                         dest.write_bytes(state.planted[i])
@@ -806,3 +814,240 @@ def test_a_full_disk_puts_the_old_files_back(fake_site, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         fake_site.run("--on-duplicate", "overwrite")
     assert names_in(fake_site.out) == {"a.bin": "mine", "b.bin": "mine"}
+
+
+# --- archives of a job that is tried again ---
+
+
+def zipped(text="in"):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as zf:
+        zf.writestr("in.txt", text)
+    return data.getvalue()
+
+
+def archives(*names, data=None):
+    result = album(*names)
+    for f in result.files:
+        f.meta["data"] = zipped(f.name) if data is None else data
+    return result
+
+
+def tree(folder):
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+
+
+def resume(fake_site):
+    with fake_site.db() as conn:
+        conn.execute("update queue_jobs set status = 'queued'")
+
+
+@pytest.mark.parametrize("how", ["command fails", "pause"])
+@pytest.mark.parametrize("extra", [[], ["--extract-to", "same_folder"], ["--extract-delete-zip"]])
+def test_a_retry_does_not_unpack_again(fake_site, monkeypatch, how, extra):
+    fake_site.result = lambda: archives("a.zip", "b.zip")
+    args = ["--auto-extract", *extra, "--pp-order", "extract,av"]
+    verify = cli.post_download_verify
+
+    def stopped(*args, cancel, **kwargs):
+        found = verify(*args, cancel=None, **kwargs)
+        cancel.set()
+        return found
+
+    for _ in range(3):
+        if how == "command fails":
+            assert fake_site.run(*args, "--post-cmd", "exit 3")[0] == 1
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(cli, "post_download_verify", stopped)
+                code = fake_site.run(*args)[0]
+            resume(fake_site)
+            if "--extract-delete-zip" in extra:
+                break  # nothing is left to do
+            assert code == 130
+        assert (fake_site.out / "a.zip").exists()
+    assert fake_site.run(*args)[0] == 0
+    texts = [p for p in tree(fake_site.out) if p.endswith(".txt")]
+    same = "same_folder" in extra
+    assert texts == (["in (1).txt", "in.txt"] if same else ["a/in.txt", "b/in.txt"])
+    zips = [p for p in tree(fake_site.out) if p.endswith(".zip")]
+    assert zips == ([] if "--extract-delete-zip" in extra else ["a.zip", "b.zip"])
+    # known as downloaded, and nothing is missing
+    gets = fake_site.gets
+    assert fake_site.run(*args, job="k")[0] == 0 and fake_site.gets == gets
+    assert scan_repair(fake_site.db(), include_orphans=False).issues == []
+
+
+def test_what_was_unpacked_is_not_used_for_a_new_archive(fake_site):
+    fake_site.result = lambda: archives("a.zip", data=zipped("old!"))
+    args = ["--auto-extract", "--exec-cmd", "exit 3"]
+    assert fake_site.run(*args)[0] == 1
+    (fake_site.out / "a.zip").unlink()
+    fake_site.result = lambda: archives("a.zip", data=zipped("new!"))  # the same size
+    assert fake_site.run(*args)[0] == 1
+    assert (fake_site.out / "a/in.txt").read_text() == "old!"
+    assert (fake_site.out / "a (1)/in.txt").read_text() == "new!"
+
+
+def test_unpacks_again_when_a_file_is_gone(fake_site):
+    fake_site.result = lambda: archives("a.zip")
+    assert fake_site.run("--auto-extract", "--exec-cmd", "exit 3")[0] == 1
+    (fake_site.out / "a/in.txt").unlink()
+    assert fake_site.run("--auto-extract")[0] == 0
+    assert (fake_site.out / "a/in.txt").exists()
+
+
+# --- files that a command takes away ---
+
+
+@pytest.mark.parametrize("extra", [[], ["--move-template", "S/{title}.{ext}"]])
+def test_a_file_moved_by_a_command_is_not_missing(fake_site, tmp_path, extra):
+    fake_site.result = lambda: album("a.bin", "b.bin")
+    code = "import os,sys; os.remove(sys.argv[1])"
+    command = f'"{sys.executable}" -c "{code}" {{path}}'
+    assert fake_site.run("--exec-cmd", command, *extra)[0] == 0
+    assert tree(fake_site.out) == []
+    conn = fake_site.db()
+    assert [tuple(r) for r in conn.execute("select status, path from history_files")] == [
+        ("done", None)
+    ] * 2
+    assert scan_repair(conn, include_orphans=False).issues == []
+    gets = fake_site.gets
+    assert fake_site.run(job="k")[0] == 0 and fake_site.gets == gets
+
+
+def test_a_finished_file_that_is_there_keeps_its_path(fake_site):
+    fake_site.result = lambda: album("a.bin")
+    fake_site.run()
+    conn = fake_site.db()
+    session._forget_removed_file(conn, "j", 0)
+    assert conn.execute("select path from history_files").fetchone()[0]
+
+
+# --- the old file of one item and the planned name of another ---
+
+
+@pytest.mark.parametrize("error", [InterruptedError("cancelled"), RuntimeError("boom")])
+def test_an_old_file_is_not_recorded_as_a_download(fake_site, error):
+    fake_site.out.mkdir()
+    (fake_site.out / "a.bin").write_text("mine")
+    result = album("a.bin", "a.bin")
+    fake_site.result = lambda: result
+    fake_site.stop = {1: error}
+    assert fake_site.run("--on-duplicate", "overwrite")[0] != 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
+    conn = fake_site.db()
+    paths = conn.execute("select path from history_files where status = 'downloaded'")
+    assert [Path(r[0]).name for r in paths] == ["a.bin"]
+    delete_history(conn, ["j"], delete_files=True)
+    assert names_in(fake_site.out) == {"a (1).bin": "mine"}
+
+
+# --- what a stopped job left at the same name ---
+
+
+def leave_part(path, total):
+    part = path.with_name(path.name + ".part")
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"other")
+    save_part_info(part, part_info(total=total))
+    return part
+
+
+@pytest.mark.parametrize(
+    ("total", "job_continues", "kept"),
+    [(1000, False, False), (150, False, True), (1000, True, True)],
+)
+def test_only_a_part_that_blocks_the_download_is_dropped(
+    fake_site, total, job_continues, kept
+):
+    result = album("a.bin")
+    result.files[0].size = 100
+    fake_site.result = lambda: result
+    if job_continues:
+        fake_site.fail = {0}
+        fake_site.run()
+        fake_site.fail = set()
+    part = leave_part(fake_site.out / "a.bin", total)
+    assert fake_site.run()[0] == 0
+    assert part.exists() is kept
+
+
+def test_a_known_file_leaves_the_part_of_another_job(fake_site):
+    result = album("a.bin")
+    result.files[0].size = 100
+    fake_site.result = lambda: result
+    assert fake_site.run()[0] == 0
+    part = leave_part(fake_site.out / "a.bin", 1000)
+    assert fake_site.run(job="k")[0] == 0
+    assert part.exists()
+
+
+# --- unfinished aria2 downloads of older versions ---
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+def test_an_unfinished_aria2_file_is_downloaded_again(fake_site, mode):
+    fake_site.result = lambda: album("a.bin")
+    fake_site.run()
+    file = fake_site.out / "a.bin"
+    control = fake_site.out / "a.bin.aria2"
+    file.write_bytes(b"\0")
+    with fake_site.db() as conn:
+        conn.execute("update history_files set status = 'downloaded'")
+        conn.execute("update history_jobs set status = 'cancelled'")
+        conn.execute("update queue_jobs set status = 'queued'")
+    control.write_text("state")
+    # somebody else's
+    others = [fake_site.out / "z.bin", fake_site.out / "z.bin.aria2"]
+    for path in others:
+        path.write_text("other")
+    assert fake_site.run("--on-duplicate", mode)[0] == 0
+    assert file.read_text() == "x"
+    assert not control.exists() and all(path.exists() for path in others)
+
+
+# --- broken archives ---
+
+
+def repair_archive(fake_site, issue):
+    fixed = apply_repair_actions(fake_site.db(), action="requeue", issues=[issue])
+    return fixed["ok"][0]["queue"]["id"]
+
+
+def broken_archives(fake_site):
+    scan = scan_repair(fake_site.db(), include_orphans=False)
+    return [i.to_dict() for i in scan.issues if i.kind == "extract_failed"]
+
+
+@pytest.mark.parametrize("extra", [[], ["--extract-delete-zip"]])
+def test_a_requeued_archive_is_not_listed_any_more(fake_site, extra):
+    args = ["--auto-extract", *extra]
+    fake_site.result = lambda: archives("a.zip", data=b"PK\x03\x04 broken")
+    assert fake_site.run(*args)[0] == 1
+    (issue,) = broken_archives(fake_site)
+    fake_site.result = lambda: archives("a.zip")
+    assert fake_site.run(*args, job=repair_archive(fake_site, issue))[0] == 0
+    assert broken_archives(fake_site) == []
+
+
+def test_another_deleted_archive_does_not_hide_a_broken_one(fake_site):
+    """files without an id share the URL of their folder."""
+
+    def result(broken):
+        files = archives("a.zip", "b.zip")
+        files.files[0].meta["data"] = b"PK\x03\x04 broken"
+        for f in files.files:
+            f.metadata.item_id = None
+            f.metadata.canonical_url = "http://x/f"
+        files.files = files.files if broken else files.files[1:]
+        return files
+
+    fake_site.result = lambda: result(True)
+    args = ["--auto-extract", "--extract-delete-zip"]
+    assert fake_site.run(*args)[0] == 1
+    (issue,) = broken_archives(fake_site)
+    job = repair_archive(fake_site, issue)
+    fake_site.result = lambda: result(False)
+    fake_site.run(*args, "--on-duplicate", "rename", job=job)
+    assert len(broken_archives(fake_site)) == 1

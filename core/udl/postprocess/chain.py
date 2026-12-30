@@ -9,11 +9,12 @@ then move / exec. ZIP extract and classification hooks stay integrated.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
 import unicodedata
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -259,6 +260,7 @@ def run_postprocessor_chain(
                 output_dir=output_dir,
                 job_id=job_id,
                 emit=emit,
+                conn=conn,
                 written=written,
             )
         elif step == "nfo":
@@ -475,6 +477,34 @@ def _run_av_step(
                 )
 
 
+def _earlier_extraction(
+    conn: sqlite3.Connection, job_id: str, state: chain_file_state
+) -> zip_extract_result | None:
+    """what an earlier run of this job unpacked from the same archive.
+
+    A new download of the archive has replaced this entry.
+    """
+    if state.extracted.metadata is None:
+        return None  # the entry may be about another file of the job
+    row = conn.execute(
+        "select size, metadata_json from history_files where job_id = ? and file_id = ?",
+        (job_id, state.file_id),
+    ).fetchone()
+    if row is None or row["size"] != state.path.stat().st_size:
+        return None
+    try:
+        stored = json.loads(row["metadata_json"] or "{}").get("extra", {}).get("extract") or {}
+        known = {f.name for f in fields(zip_extract_result)}
+        result = zip_extract_result(**{k: v for k, v in stored.items() if k in known})
+    except (AttributeError, TypeError, ValueError):
+        return None
+    paths = result.extracted_paths
+    if not result.ok or not paths or not all(Path(p).exists() for p in paths):
+        return None
+    result.path = str(state.path)
+    return result
+
+
 def _run_extract_step(
     states: list[chain_file_state],
     opts: chain_options,
@@ -483,11 +513,21 @@ def _run_extract_step(
     output_dir: Path,
     job_id: str,
     emit: emitter | None,
+    conn: sqlite3.Connection | None,
     written: set[str],
 ) -> None:
     for state in states:
         if not state.ok:
             continue
+        if conn is not None and opts.extract.resolved_enabled():
+            earlier = _earlier_extraction(conn, job_id, state)
+            if earlier is not None:
+                state.extract = earlier
+                written.update(_path_key(Path(p)) for p in earlier.extracted_paths)
+                state.metadata.extra["extract"] = earlier.to_dict()
+                if opts.extract.delete_zip:
+                    _delete_extracted_archives([state])
+                continue
         meta_dict = state.metadata.to_dict(omit_empty=True)
         extract_res = extract_zip(
             state.path,

@@ -1033,3 +1033,41 @@ def test_real_merge_keeps_audio_next_to_the_danmaku(tmp_path, monkeypatch, conta
     assert [kind for kind in ("Video:", "Audio:", "Subtitle:") if kind in info] == [
         "Video:", "Audio:", "Subtitle:",
     ]  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", ["dash", "single", "audio"])
+@pytest.mark.parametrize("mode", ["skip", "overwrite"])
+def test_a_failed_merge_leaves_no_broken_video(tmp_path, cdn, no_ffmpeg, monkeypatch, kind, mode):
+    out = tmp_path / "out"
+    out.mkdir()
+    api = fake_api(["BV1"], cdn.url)
+    api.single = kind == "single"
+    argv = ["--audio-only"] if kind == "audio" else []
+    name = "P01_tBV1.m4a" if kind == "audio" else "P01_tBV1.mp4"
+    if mode == "overwrite":
+        (out / name).write_text("mine")
+    seen = []
+
+    def broken(source, *rest, **_):
+        target = rest[-1]
+        target.write_bytes(b"stub")
+        seen.append(media(out))
+        raise bili.merge_error("disk full")
+
+    def remux(source, target, **_):
+        target.write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(bili, "remux_audio", remux)
+    conn = connect(tmp_path / "t.sqlite3")
+    with monkeypatch.context() as patch:
+        patch.setattr(bili, "merge_dash", broken)
+        patch.setattr(bili, "remux_audio", broken)
+        run(conn, api, out, "j", *argv, on_duplicate=mode)
+    assert name not in seen[0]  # nor would it be there after a kill
+    assert {p.name: p.read_text() for p in out.iterdir()} == (
+        {name: "mine"} if mode == "overwrite" else {}
+    )
+    run(conn, api, out, "j", *argv, on_duplicate=mode)
+    assert [p.name for p in out.iterdir()] == [name]
+    assert (out / name).stat().st_size > 1000
+    conn.close()

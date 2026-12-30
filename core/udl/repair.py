@@ -334,7 +334,7 @@ def scan_repair(
                 )
             )
         extract = extra.get("extract") if isinstance(extra, dict) else None
-        if isinstance(extract, dict) and extract.get("ok") is False:
+        if isinstance(extract, dict) and extract.get("ok") is False and not replaced:
             code = str(extract.get("code") or "extract_failed")
             kind = "needs_password" if code == "needs_password" else "extract_failed"
             archive_path = str(extract.get("path") or path_str or "")
@@ -476,7 +476,7 @@ def update_file_path(
 
 def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
     row = conn.execute(
-        "select job_id, file_id from history_files where id = ?", (file_row_id,)
+        "select job_id, file_id, role from history_files where id = ?", (file_row_id,)
     ).fetchone()
     if row is None:
         return False
@@ -486,12 +486,13 @@ def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
         " or (job_id = ? and substr(file_id, 1, length(?)) = ?)",
         (file_row_id, row["job_id"], f"{row['file_id']}:", f"{row['file_id']}:"),
     )
-    # a job still marked done would make a new download of this file a duplicate
-    conn.execute(
-        "update history_jobs set status = 'error', updated_at = datetime('now')"
-        " where id = ? and status in ('done', 'skipped')",
-        (row["job_id"],),
-    )
+    if row["role"] is None:
+        # a job still marked done would make a new download of this file a duplicate
+        conn.execute(
+            "update history_jobs set status = 'error', updated_at = datetime('now')"
+            " where id = ? and status in ('done', 'skipped')",
+            (row["job_id"],),
+        )
     conn.execute(
         "delete from history_jobs where id = ?"
         " and id not in (select job_id from history_files)",
@@ -625,6 +626,17 @@ def _forget_damaged_files(
     return copies
 
 
+def _is_deleted_archive(row: sqlite3.Row, other: sqlite3.Row) -> bool:
+    """`other` is a good copy of `row` that was deleted after extraction."""
+    return (
+        other["status"] == "done"
+        and not other["path"]
+        and not other["role"]
+        # files without an id share the URL of their folder
+        and (row["item_id"] is not None or other["name"] == row["name"])
+    )
+
+
 def _is_replaced(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
     """an entry that failed or was re-queued, with an intact copy by now."""
     if row["status"] != "error" or row["role"] or not row["path"]:
@@ -638,6 +650,7 @@ def _is_replaced(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
             and (
                 (other["path"] == row["path"] and not _is_damaged(other))
                 or _is_copy({**dict(row), "size": None}, other, set())
+                or _is_deleted_archive(row, other)
             )
         )
         for other in _same_file_rows(conn, row)

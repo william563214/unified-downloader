@@ -108,6 +108,24 @@ def test_a_removed_video_takes_its_nfo_and_cover_records_along(monkeypatch, caps
     assert left == {"j:10", "j:10:cover"}
 
 
+def test_removing_the_record_of_an_nfo_keeps_the_job_done(monkeypatch):
+    conn = connect()
+    conn.execute("insert into history_jobs (id, site, status) values ('j', 'iwara', 'done')")
+    conn.executemany(
+        "insert into history_files (job_id, file_id, site, status, role)"
+        " values ('j', ?, 'iwara', 'done', ?)",
+        [("j:0", None), ("j:0:nfo", "nfo")],
+    )
+    conn.commit()
+    row = conn.execute("select id from history_files where role = 'nfo'").fetchone()["id"]
+    issue = {"kind": "missing_file", "job_id": "j", "file_row_id": row}
+    send(monkeypatch, json.dumps([issue]).encode() + b"\n")
+    assert main(["repair", "fix", "remove-stale", "--json", "--issues", "-"]) == 0
+    assert [r["file_id"] for r in conn.execute("select file_id from history_files")] == ["j:0"]
+    assert conn.execute("select status from history_jobs").fetchone()["status"] == "done"
+    conn.close()
+
+
 def test_removing_an_unknown_record_is_still_an_error(monkeypatch, capsys):
     send(monkeypatch, b'[{"kind": "missing_file", "job_id": "j", "file_row_id": 7}]\n')
     assert main(["repair", "fix", "remove-stale", "--json", "--issues", "-"]) == 1

@@ -86,15 +86,18 @@ def find_duplicate(
     # a file skipped by a rule was never downloaded: "skipped" without a path
     # nor was one with a download folder as path (written by older versions)
     # an NFO or cover (role) is not the item, nor is a skipped file that names one
-    not_media = """(select output_dir from history_jobs where output_dir is not null
-        union all select path from history_files where role is not null and path is not null)"""
+    def not_media(row: str) -> str:
+        return f"""(exists (select 1 from history_jobs o where o.output_dir = {row}.path)
+            or exists (select 1 from history_files r
+                where r.role is not null and r.path = {row}.path))"""
+
     downloaded = f"""role is null and (status = 'done'
-        or (status = 'skipped' and path is not null and path not in {not_media}))"""
+        or (status = 'skipped' and path is not null and not {not_media("history_files")}))"""
     whole_job = f"""status in ('done', 'skipped') and not exists (
         select 1 from history_files f
         where f.job_id = history_jobs.id and f.role is null
           and (f.status = 'error' or (f.status = 'skipped' and (f.path is null
-            or f.path in {not_media})))
+            or {not_media("f")})))
     )"""
     if site and item_id:
         row = None

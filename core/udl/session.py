@@ -324,6 +324,7 @@ def prepare_download(
     picker = _destination_picker(
         _conflict_mode(cfg, on_duplicate), claims, planned.values(), replace=replace
     )
+    _drop_old_aria2_files(conn, job_id)
     aside = result.set_aside = set_aside_files(conn, job_id, claims)
     aside.recover(_own_paths(_earlier_paths(conn, job_id, result)))
     recorded = _recorded_paths(conn, result, planned) if replace else {}
@@ -432,6 +433,8 @@ def prepare_download(
         if idx in explicit or dest != output_dir / f.relative_dir / f.name:
             overrides[idx] = dest
         skipped = action.action == "skip" and action.already_downloaded
+        if not skipped and not continues:
+            _drop_blocking_part(dest, f.size)
         hit = action.hit
         existing_path = hit.path if skipped and hit else None
         if existing_path and Path(existing_path).is_file():
@@ -478,6 +481,34 @@ def prepare_download(
 
     all_skipped = bool(result.files) and len(skip_indexes) == len(result.files)
     return skip_indexes, overrides, all_skipped, fetched
+
+
+def _drop_old_aria2_files(conn: sqlite3.Connection, job_id: str) -> None:
+    """older versions let aria2 write to the final name, at full size from the start."""
+    rows = conn.execute(
+        "select path from history_files where job_id = ? and role is null"
+        " and status in ('downloaded', 'done', 'error') and path is not null",
+        (job_id,),
+    ).fetchall()
+    for row in rows:
+        path = Path(row["path"])
+        control = path.with_name(path.name + ".aria2")
+        if control.is_file():  # aria2 deletes it when the download is complete
+            path.unlink(missing_ok=True)
+            control.unlink(missing_ok=True)
+
+
+def _drop_blocking_part(dest: Path, size: int | None) -> None:
+    """a stopped job left the .part of a much larger file here, which the download
+    engine would take for ours, and our file for an error page."""
+    # udl.download imports the store package
+    from udl.download.http import saved_info
+    from udl.download.partial import discard_all_partials
+    from udl.download.segmented import is_much_smaller
+
+    saved = saved_info(dest.with_name(dest.name + ".part"))
+    if saved is not None and is_much_smaller(size, saved.total):
+        discard_all_partials(dest)
 
 
 def _is_unchanged(path: Path, size: int | None) -> bool:
@@ -637,6 +668,22 @@ def _archive_was_deleted(meta: item_metadata | None, dest: Path) -> bool:
     )
 
 
+def _forget_removed_file(conn: sqlite3.Connection, job_id: str, idx: int) -> None:
+    """a command of the user moved or deleted a finished file: that is not a loss."""
+    row = conn.execute(
+        "select id, path from history_files where job_id = ? and file_id = ?"
+        " and path is not null and size is not null",
+        (job_id, f"{job_id}:{idx}"),
+    ).fetchone()
+    if row is not None and not Path(row["path"]).exists():
+        conn.execute(
+            "update history_files set status = 'done', path = null,"
+            " updated_at = datetime('now') where id = ?",
+            (row["id"],),
+        )
+        conn.commit()
+
+
 @_on_error("close")
 def finalize_download(
     conn: sqlite3.Connection,
@@ -765,15 +812,18 @@ def finalize_download(
                 compute_hash=False,
             )
 
-        if result.set_aside is not None:
-            result.set_aside.settle(
-                idx,
-                complete=failure is None and idx not in failed_indexes,
-                failed_check=failure is not None,
-                unchecked=cancelled or unprocessed,
-            )
+        elif not (cancelled or unprocessed) and idx not in failed_indexes:
+            _forget_removed_file(conn, job_id, idx)
 
     if result.set_aside is not None:
+        # after all rows: an old file may go to the planned name of another file
+        for idx in (i for i in range(len(result.files)) if i not in skip_indexes):
+            result.set_aside.settle(
+                idx,
+                complete=idx not in file_failures and idx not in failed_indexes,
+                failed_check=idx in file_failures,
+                unchecked=cancelled or unprocessed,
+            )
         result.set_aside.close()
     if cancelled:
         status = "cancelled"

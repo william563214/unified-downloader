@@ -151,10 +151,7 @@ class scenario:
             "-o", str(self.out), "--json", "--job-id", self.job, "--retries", "2",
             "--on-duplicate", self.mode, "--workers", str(rng.randint(1, 2)),
         ]  # fmt: skip
-        if self.segmented:
-            # otherwise one engine may have to go on with the .part of the other
-            args.append("--no-adaptive-concurrency")
-        else:
+        if not self.segmented:
             args.append("--no-segmented")
         if stop == "failed check":
             args += ["--exec-cmd", f'"{sys.executable}" -c "import sys; sys.exit(3)"']
@@ -247,10 +244,7 @@ class scenario:
             if finished:
                 break  # stopped after the end
         else:
-            code = self.run(None)
-            if code and any("HTTP 416" in str(line) for line in self.log[-20:]):
-                return  # stopped with a complete .part; PR #86 teaches the engine that
-            assert code == 0, self.log
+            assert self.run(None) == 0, self.log
         files = self.check()
         # each file arrived, once, and nothing else is left over
         want = dict(self.mine)

@@ -715,6 +715,13 @@ class ytdlp_extractor(external_extractor):
             seen.add(str(dedupe_key))
             files.append(f)
 
+        if len(files) > 1:
+            for f in files:
+                # "index-1" is the first video of every page called "index"
+                weak = f.meta["extractor"].lower() in {"generic", "html5", "html5mediaembed"}
+                if weak and f.metadata and f.metadata.item_id:
+                    f.metadata.item_id += f":{url}"
+
         if not files:
             meta = item_metadata(
                 site=self.site,

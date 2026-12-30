@@ -135,7 +135,8 @@ class set_aside_files:
         """file `idx` takes the place of the one at `path`."""
         if not path.is_file():
             return
-        self.plan([path], {})  # if it appeared just now
+        if path_key(path) not in self._planned:  # it appeared just now
+            self.plan([path], {})
         entry = self._planned.pop(path_key(path))
         path.rename(entry.old)
         self._moved.setdefault(idx, []).append(entry)

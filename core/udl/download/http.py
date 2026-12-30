@@ -265,7 +265,7 @@ def _resumed_info(
     return info
 
 
-def _saved_info(tmp: Path) -> part_info | None:
+def saved_info(tmp: Path) -> part_info | None:
     """the remote file that ``tmp`` holds a part of."""
     if state_path_for(tmp).is_file():
         state = saved_segments(tmp)
@@ -361,7 +361,7 @@ def download_file(
     # and a .part of the single connection is finished by a single connection
     has_segments = state_path_for(tmp).is_file()
     if opts.segmented is True and (
-        has_segments or (conns > 1 and _saved_info(tmp) is None)
+        has_segments or (conns > 1 and saved_info(tmp) is None)
     ):
         for start_over in (True, False):
             try:
@@ -434,7 +434,7 @@ def download_file(
                 if _is_cancelled(cancel):
                     raise InterruptedError("cancelled")
 
-                saved = _saved_info(tmp)
+                saved = saved_info(tmp)
                 if saved is not None and saved == known:
                     saved = known  # it also has the labels of the last answer
                 known = saved

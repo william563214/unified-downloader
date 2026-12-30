@@ -526,7 +526,11 @@ def _safe_name(name: str) -> str:
 
 def _meta_from_gdl(data: dict[str, Any], *, canonical_url: str) -> item_metadata:
     category = str(data.get("category") or data.get("basecategory") or "gallerydl")
-    item_id_raw = data.get("id") or data.get("token") or data.get("filename")
+    item_id_raw = data.get("id") or data.get("token")
+    if not item_id_raw and data.get("filename") is not None:
+        # names like "1" are the same in every gallery
+        place = data.get("gallery_id") or data.get("chapter_id") or canonical_url
+        item_id_raw = f"{place}:{data['filename']}"
     item_id = f"{category}:{item_id_raw}" if item_id_raw is not None else None
     title = (
         data.get("title")
