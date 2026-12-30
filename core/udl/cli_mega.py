@@ -153,9 +153,10 @@ def cmd_mega(args: argparse.Namespace) -> int:
                 "handle": started["handle"],
             }
             if args.json:
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                # the app reads one line and must get it while we keep running
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
             else:
-                print(started["url"])
+                print(started["url"], flush=True)
             if args.wait:
                 server = started["server"]
                 try:

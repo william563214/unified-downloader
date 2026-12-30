@@ -6,6 +6,7 @@ UA / proxy via udl.network; CDN host preference via udl.extractors.bilibili.cdn.
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlencode
@@ -65,6 +66,14 @@ class bilibili_api_error(RuntimeError):
     def __init__(self, message: str, *, code: int | None = None) -> None:
         super().__init__(message)
         self.code = code
+
+
+class danmaku_incomplete(bilibili_api_error):
+    """Bilibili refused part of the danmaku; `entries` is what it did hand out."""
+
+    def __init__(self, cause: str, entries: list[dict[str, Any]]) -> None:
+        super().__init__(cause)
+        self.entries = entries
 
 
 class bilibili_client:
@@ -581,10 +590,12 @@ class bilibili_client:
         chunks: list[list[dict[str, Any]]] = []
         total_segs = segment_count(duration)
         empty_streak = 0
+        refused = ""
         for idx in range(1, total_segs + 1):
             try:
                 raw = self.danmaku_seg(cid, segment_index=idx, aid=aid)
-            except bilibili_api_error:
+            except bilibili_api_error as exc:
+                refused = str(exc) or "refused"
                 break
             if not raw:
                 empty_streak += 1
@@ -606,14 +617,25 @@ class bilibili_client:
             if duration is None and idx >= 3 and len(entries) < 10:
                 break
         merged = merge_entries(chunks)
-        if merged:
+        if merged and not refused:
             return merged
         # XML fallback (historical / truncated pool)
         try:
             xml_text = self.danmaku_xml(cid)
         except bilibili_api_error:
+            if merged:
+                raise danmaku_incomplete(refused, merged) from None
+            if refused:
+                raise
             return []
-        return parse_xml_danmaku(xml_text)
+        classic = parse_xml_danmaku(xml_text)
+        entries = merge_entries([merged, classic]) if merged else classic
+        # a full pool has dropped comments, maybe those of the refused segments
+        limit = re.search(r"<maxlimit>(\d+)</maxlimit>", xml_text)
+        full = limit is not None and len(classic) >= int(limit[1])
+        if refused and entries and (full or not classic):
+            raise danmaku_incomplete(refused, entries)
+        return entries
 
     def audio_info(self, sid: int) -> dict[str, Any]:
         self.bootstrap()

@@ -6,14 +6,18 @@ by the shared HTTP engine extractors and external tool wrappers.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from requests import Session
 
+from udl.paths import app_data_dir
 from udl.secrets import aria2_secret_key, get_secret, proxy_password_key
 
 # lowercase constants per project convention
@@ -24,6 +28,7 @@ default_user_agent = (
 proxy_mode_none = "none"
 proxy_mode_system = "system"
 proxy_mode_custom = "custom"
+app_settings_env = "UDL_APP_SETTINGS"
 
 re_speed = re.compile(
     r"^\s*(?P<num>[\d.]+)\s*(?P<unit>[kmgt]i?b?|b)?(?:/?s)?\s*$",
@@ -83,6 +88,10 @@ class network_settings:
 
 
 _active: network_settings = network_settings()
+_warned_proxy_password = False
+# Kept for the whole run: the user may change the proxy settings meanwhile, and
+# MEGA opens new connections until the end of a job.
+_run_passwords: dict[tuple[Any, ...], str] = {}
 
 
 def active_network() -> network_settings:
@@ -93,6 +102,7 @@ def configure_network(settings: network_settings) -> None:
     """replace the process-wide network settings."""
     global _active
     _active = settings
+    _run_passwords.clear()
     try:
         from udl.network.adaptive import configure_adaptive_from_network
 
@@ -160,11 +170,55 @@ def format_speed_kib(bps: int | None) -> int | None:
     return max(1, int(round(bps / 1024.0)))
 
 
+def _proxy_identity(url: str | None, username: str | None) -> tuple[Any, ...] | None:
+    """scheme, host, port and user of a proxy; None when there is no proxy."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        scheme = parsed.scheme.lower()
+        port = parsed.port or {"http": 80, "https": 443}.get(scheme, 1080)
+    except ValueError:
+        return None
+    user = (username or "").strip() or unquote(parsed.username or "")
+    return scheme, parsed.hostname, port, user
+
+
+def _saved_proxy_identity() -> tuple[Any, ...] | None:
+    """the proxy in the app settings, which the stored password belongs to."""
+    # the app names its file, because it does not follow UDL_DATA_DIR
+    path = Path(os.environ.get(app_settings_env) or app_data_dir() / "settings.json")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return _proxy_identity(raw.get("proxyUrl"), raw.get("proxyUsername"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def resolve_proxy_password(settings: network_settings | None = None) -> str | None:
+    """password given for this run, else the stored one if it is for this proxy."""
+    global _warned_proxy_password
     cfg = settings or _active
     if cfg.proxy_password:
         return cfg.proxy_password
-    return get_secret(proxy_password_key)
+    current = _proxy_identity(cfg.proxy_url, cfg.proxy_username)
+    if current in _run_passwords:
+        return _run_passwords[current]
+    stored = get_secret(proxy_password_key)
+    if not stored:
+        return None
+    if current is not None and current == _saved_proxy_identity():
+        _run_passwords[current] = stored
+        return stored
+    if not _warned_proxy_password:
+        _warned_proxy_password = True
+        print(
+            "udl: the stored proxy password is not used because this proxy differs "
+            "from the one saved in the app settings; use --proxy-password",
+            file=sys.stderr,
+        )
+    return None
 
 
 def resolve_aria2_secret(settings: network_settings | None = None) -> str | None:
@@ -185,12 +239,14 @@ def build_proxy_url(settings: network_settings | None = None) -> str | None:
     if "://" not in raw:
         raw = f"http://{raw}"
     parsed = urlparse(raw)
-    username = (cfg.proxy_username or "").strip() or (parsed.username or "")
-    password = resolve_proxy_password(cfg) or (parsed.password or "")
+    username = (cfg.proxy_username or "").strip() or unquote(parsed.username or "")
+    password = resolve_proxy_password(cfg) or unquote(parsed.password or "")
     if not username and not password:
         return raw
 
     host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"  # IPv6
     port = f":{parsed.port}" if parsed.port else ""
     user = quote(username, safe="")
     if password:
@@ -199,6 +255,18 @@ def build_proxy_url(settings: network_settings | None = None) -> str | None:
         auth = f"{user}@"
     netloc = f"{auth}{host}{port}"
     return urlunparse(parsed._replace(netloc=netloc))
+
+
+aria2_proxy_message = "aria2 only supports HTTP proxies; using the built-in downloader"
+
+
+def aria2_supports_proxy(settings: network_settings | None = None) -> bool:
+    """false when aria2 would ignore the custom proxy and connect directly."""
+    cfg = settings or _active
+    if cfg.proxy_mode != proxy_mode_custom:
+        return True
+    identity = _proxy_identity(cfg.proxy_url, None)
+    return identity is None or identity[0] == "http"
 
 
 def proxies_for_requests(settings: network_settings | None = None) -> dict[str, str | None] | None:

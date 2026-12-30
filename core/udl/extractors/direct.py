@@ -96,6 +96,7 @@ def probe_direct(
                 {
                     "User-Agent": net.user_agent or "",
                     "Accept": "*/*",
+                    "Accept-Encoding": "identity",
                 }
             )
             apply_to_session(session)
@@ -143,7 +144,7 @@ def probe_direct(
 
         hdrs = {k: v for k, v in response.headers.items()}
         final_url = str(response.url or url)
-        size = _size_from_headers(hdrs, response.status_code)
+        size = _size_from_headers(response.headers, response.status_code)
         accept_ranges = _truthy_ranges(hdrs.get("Accept-Ranges"))
         if response.status_code == 206:
             accept_ranges = True
@@ -170,7 +171,11 @@ def probe_direct(
             session.close()
 
 
-def _size_from_headers(headers: dict[str, str], status: int) -> int | None:
+def _size_from_headers(headers: Any, status: int) -> int | None:
+    from udl.download.segmented import content_encoding
+
+    if content_encoding(headers):
+        return None  # counts compressed bytes
     cr = headers.get("Content-Range")
     if cr and "/" in cr:
         total = cr.split("/")[-1].strip()
@@ -207,6 +212,7 @@ class direct_extractor(extractor):
             {
                 "User-Agent": net.user_agent or "",
                 "Accept": "*/*",
+                "Accept-Encoding": "identity",
             }
         )
         apply_to_session(self._session)

@@ -450,6 +450,11 @@ def qr_generate(*, with_image: bool = True) -> qr_challenge:
     return qr_challenge(url=url, qrcode_key=key, image_png_base64=image_b64)
 
 
+def _qr_code(data: dict[str, Any]) -> int:
+    raw = data.get("code")  # 0 means success, so no `or` here
+    return int(raw) if raw is not None else -1
+
+
 def qr_poll(qrcode_key: str, *, save_on_success: bool = True) -> qr_poll_result:
     if not qrcode_key:
         raise login_error("qrcode_key required")
@@ -463,7 +468,7 @@ def qr_poll(qrcode_key: str, *, save_on_success: bool = True) -> qr_poll_result:
         set_cookies = _extract_set_cookies(resp)
         # follow cross-domain ticket URL when cookies not yet set
         data = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(data, dict) and int(data.get("code") or -1) == qr_code_success:
+        if isinstance(data, dict) and _qr_code(data) == qr_code_success:
             if not set_cookies.get("SESSDATA"):
                 ticket_url = str(data.get("url") or "")
                 if ticket_url.startswith("http"):
@@ -483,7 +488,7 @@ def qr_poll(qrcode_key: str, *, save_on_success: bool = True) -> qr_poll_result:
     data = payload.get("data") or {}
     if not isinstance(data, dict):
         raise login_error("QR poll missing data")
-    code = int(data.get("code") or -1)
+    code = _qr_code(data)
     message = str(data.get("message") or _qr_status_label(code))
     refresh_token = str(data.get("refresh_token") or "")
     if code != qr_code_success:

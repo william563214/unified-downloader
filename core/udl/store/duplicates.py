@@ -150,7 +150,9 @@ def find_duplicate(
             return _hit("site_item_id", row)
 
     if canonical_url:
-        # files of one folder share its URL, so a different item id wins
+        # files of one folder share its URL, so a different item id wins;
+        # an episode URL names one video, whose id was built differently before
+        url_item_id = None if "/bangumi/play/ep" in canonical_url else item_id
         row = conn.execute(
             f"""
             select job_id, file_id, path, site, item_id, status, size, sha256
@@ -160,7 +162,7 @@ def find_duplicate(
             order by updated_at desc
             limit 1
             """,
-            (canonical_url, item_id, item_id, job_id, file_id),
+            (canonical_url, url_item_id, url_item_id, job_id, file_id),
         ).fetchone()
         # a job says nothing about one file of a folder: the folder may have grown
         if row is None and not item_id:
@@ -298,11 +300,12 @@ def resolve_duplicate(
             message="already downloaded",
         )
     if mode == "overwrite":
+        # udl.download imports the store package
+        from udl.download.partial import discard_all_partials
+
         if dest.exists():
             dest.unlink(missing_ok=True)
-        part = dest.with_name(dest.name + ".part")
-        if part.exists():
-            part.unlink(missing_ok=True)
+        discard_all_partials(dest)
         return duplicate_action(
             action="overwrite",
             hit=hit,

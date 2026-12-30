@@ -149,17 +149,6 @@ def merge_dash(
         raise merge_error(f"failed to run FFmpeg: {exc}") from exc
 
     if proc.returncode != 0:
-        # retry without subtitle embedding if soft-sub failed
-        if subtitle_paths:
-            return merge_dash(
-                video_path,
-                audio_path,
-                output_path,
-                ffmpeg=ffmpeg,
-                overwrite=overwrite,
-                chapters_path=chapters_path,
-                subtitle_paths=None,
-            )
         detail = (proc.stderr or proc.stdout or "").strip()
         if len(detail) > 800:
             detail = detail[-800:]

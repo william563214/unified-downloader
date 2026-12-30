@@ -525,6 +525,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="bilibili auto-select: page range e.g. 1-5",
     )
     p_get.add_argument(
+        "--pages",
+        default=None,
+        help="bilibili: exact part numbers e.g. 1,3,7",
+    )
+    p_get.add_argument(
+        "--items",
+        default=None,
+        help=(
+            "bilibili: exact list entries e.g. BV1xx,ep12,au34 "
+            '(the "item" of each part in `udl probe`)'
+        ),
+    )
+    p_get.add_argument(
+        "--page",
+        type=int,
+        default=1,
+        help="bilibili list page number (ignored with --expand-all)",
+    )
+    p_get.add_argument(
         "--expand-all",
         action="store_true",
         help=(
@@ -1468,6 +1487,10 @@ def _cmd_probe_batch(urls: list[str], args: argparse.Namespace) -> int:
     return 0
 
 
+def _split_list(value: str | None) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
 def _bilibili_from_args(args: argparse.Namespace):
     from udl.extractors.bilibili import bili_options, bilibili_extractor, select_filter
     from udl.extractors.bilibili.filter import parse_part_range
@@ -1494,8 +1517,12 @@ def _bilibili_from_args(args: argparse.Namespace):
         page_from=page_from,
         page_to=page_to,
     )
-    langs_raw = getattr(args, "subtitle_lang", None) or ""
-    langs = [x.strip() for x in langs_raw.split(",") if x.strip()]
+    pages = _split_list(getattr(args, "pages", None))
+    items = _split_list(getattr(args, "items", None))
+    if not all(p.isdecimal() and int(p) > 0 for p in pages):
+        raise ValueError(f"invalid --pages value: {args.pages}")
+    select.checked_only = bool(pages)
+    langs = _split_list(getattr(args, "subtitle_lang", None))
     cookies = None
     sessdata = getattr(args, "sessdata", None)
     if sessdata:
@@ -1513,7 +1540,10 @@ def _bilibili_from_args(args: argparse.Namespace):
         quality=quality,
         codecid=codecid,
         audio_quality=audio_quality,
-        part=args.part,
+        part=args.part or ("all" if pages or items else None),
+        checked_pages=[int(p) for p in pages] or None,
+        checked_items=items or None,
+        page_num=int(getattr(args, "page", 1) or 1),
         container=getattr(args, "container", None) or "mp4",
         audio_only=bool(getattr(args, "audio_only", False)),
         danmaku_format=danmaku,
@@ -1723,7 +1753,6 @@ def _run_get(
             conn.close()
         return 1
 
-    meta_dict = metadata_payload(result)
     already_all = False
     name_tpl = getattr(args, "name_template", None)
     if conn is not None:
@@ -1759,6 +1788,7 @@ def _run_get(
             claims=claims,
         )
 
+    meta_dict = metadata_payload(result)  # prepare_download can correct its notice
     emit.job(
         id=job_id,
         site=result.site,
@@ -1819,6 +1849,9 @@ def _run_get(
 
     try:
         if already_all:
+            if announce := getattr(ext, "announce_notices", None):
+                every = set(range(len(result.files)))
+                announce(result, every, emit=emit if args.json else None, job_id=job_id)
             ok = len(result.files)
             for idx, f in enumerate(result.files):
                 dest_dir = out / f.relative_dir if f.relative_dir else out

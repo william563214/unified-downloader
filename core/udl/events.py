@@ -29,6 +29,7 @@ ev_resolve = "resolve"
 ev_probe = "probe"
 ev_duplicate = "duplicate"
 ev_expand = "expand"
+ev_warning = "warning"
 
 
 @dataclass
@@ -143,6 +144,7 @@ class emitter:
         connections: int | None = None,
         fragment_index: int | None = None,
         fragment_count: int | None = None,
+        message: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {"job": job, "file": file, "bytes": bytes}
         if total is not None:
@@ -157,6 +159,8 @@ class emitter:
             payload["fragment_index"] = fragment_index
         if fragment_count is not None:
             payload["fragment_count"] = fragment_count
+        if message is not None:
+            payload["message"] = message
         self.emit(ev_progress, **payload)
 
     def merging(
@@ -422,6 +426,11 @@ class emitter:
             payload["code"] = code
         self.emit(ev_error, **payload)
 
+    def warning(self, *, job: str, message: str, file: str | None = None) -> None:
+        """the download goes on, but the user gets less than they asked for."""
+        payload = {"file": file} if file is not None else {}
+        self.emit(ev_warning, job=job, **payload, message=message)
+
     def cancel(self, *, job: str, status: str | None = None) -> None:
         payload = {"status": status} if status else {}
         self.emit(ev_cancel, job=job, **payload)
@@ -490,6 +499,7 @@ def dump_schema() -> dict[str, Any]:
                 "connections": "int?",
                 "fragment_index": "int? (HLS/DASH fragment progress)",
                 "fragment_count": "int?",
+                "message": "str?",
             },
             ev_merging: {
                 "job": "str",

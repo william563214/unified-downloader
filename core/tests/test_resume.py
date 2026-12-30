@@ -107,6 +107,8 @@ def test_interrupted_job_keeps_a_known_failure(tmp_path):
 
 
 stream = os.urandom(2_000_000)
+# how the stream server differs from a plain one: "etag", "no size"
+quirks = {}
 
 
 @pytest.fixture
@@ -120,8 +122,11 @@ def stream_server():
                 start = int(rng.removeprefix("bytes=").split("-")[0])
             ranges.append((self.path, start))
             self.send_response(206 if rng else 200)
-            self.send_header("Content-Length", str(len(stream) - start))
-            if rng:
+            if "etag" in quirks:
+                self.send_header("ETag", quirks["etag"])
+            if "no size" not in quirks:
+                self.send_header("Content-Length", str(len(stream) - start))
+            if rng and "no size" not in quirks:
                 end = len(stream) - 1
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(stream)}")
             self.end_headers()
@@ -141,13 +146,23 @@ def stream_server():
     srv.shutdown()
 
 
-@pytest.mark.parametrize("audio_only", [False, True])
+@pytest.mark.parametrize(
+    ("audio_only", "first_run", "second_run", "continues"),
+    [
+        (False, {}, {}, True),  # only the size is known
+        (True, {}, {}, True),
+        (False, {"etag": '"a"'}, {"etag": '"a"'}, True),
+        (False, {"etag": '"a"'}, {"etag": '"b"'}, False),  # another version
+        (False, {"no size": True}, {"no size": True}, False),  # nothing to compare
+    ],
+)
 def test_paused_bilibili_download_continues(
-    tmp_path, monkeypatch, stream_server, audio_only
+    tmp_path, monkeypatch, stream_server, audio_only, first_run, second_run, continues
 ):
     from udl.extractors.bilibili import extractor as bili
 
     base, ranges = stream_server
+    monkeypatch.setitem(globals(), "quirks", first_run)
     dash = {
         "video": [{"id": 80, "codecid": 7, "baseUrl": f"{base}/v"}],
         "audio": [{"id": 30280, "baseUrl": f"{base}/a"}],
@@ -170,7 +185,9 @@ def test_paused_bilibili_download_continues(
         title="V",
         files=[extracted_file(url="u", name="v.mp4", meta={"bvid": "BV1", "cid": 1})],
     )
-    first, path = ("audio.m4s", "/a") if audio_only else ("video_q80.m4s", "/v")
+    first, path = (
+        ("audio_1_30280.m4s", "/a") if audio_only else ("video_1_q80_7.m4s", "/v")
+    )
     part = bili.work_dir(tmp_path / "v.mp4", "j1:0") / f"{first}.part"
 
     cancel = threading.Event()
@@ -186,8 +203,11 @@ def test_paused_bilibili_download_continues(
     kept = part.stat().st_size
     assert 200_000 < kept < len(stream)
 
+    monkeypatch.setitem(globals(), "quirks", second_run)
+    ranges.clear()
     assert ext.download(result, tmp_path, job_id="j1") == (1, 0)
-    assert (path, kept) in ranges
+    last = [start for requested, start in ranges if requested == path][-1]
+    assert last == (kept if continues else 0)
     done = tmp_path / ("v.m4a" if audio_only else "v.mp4")
     assert done.read_bytes() == stream
     assert not part.parent.exists()

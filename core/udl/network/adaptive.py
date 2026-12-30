@@ -12,6 +12,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Any
 from urllib.parse import urlparse
 
@@ -26,6 +27,8 @@ success_streak_for_increase = 3
 # exponential backoff
 default_backoff_base = 1.0
 default_backoff_cap = 60.0
+# a host asking for a longer Retry-After fails the download instead
+max_retry_after = 300.0
 
 pressure_http_statuses = frozenset({429, 503})
 pressure_reasons = frozenset(
@@ -91,12 +94,31 @@ def retry_delay(
     base: float = default_backoff_base,
     cap: float = default_backoff_cap,
 ) -> float:
-    """exponential backoff with jitter; Retry-After wins when present."""
+    """exponential backoff with jitter; Retry-After wins when present.
+
+    Raises ``retry_after_too_long`` instead of holding a download slot for hours.
+    """
     if retry_after is not None and retry_after >= 0:
+        if retry_after > max_retry_after:
+            raise retry_after_too_long(
+                f"the host asked to wait {int(retry_after)} seconds before retrying"
+            )
         return float(retry_after) + random.uniform(0.0, 0.5)
     exp = min(cap, base * (2 ** max(0, attempt)))
     jitter = random.uniform(0.0, exp * 0.25)
     return min(cap, exp + jitter)
+
+
+class retry_after_too_long(RuntimeError):
+    """the host asked for a longer pause than one job may take."""
+
+
+def wait_retry(delay: float, cancel: Event | None = None) -> None:
+    """sleep before a retry; pause / cancel ends the wait at once."""
+    if cancel is None:
+        time.sleep(delay)
+    elif cancel.wait(delay):
+        raise InterruptedError("cancelled")
 
 
 def classify_pressure(

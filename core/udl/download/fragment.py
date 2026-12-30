@@ -30,12 +30,15 @@ from udl.download.http import (
     download_options,
     options_from_network,
 )
+from udl.download.partial import fragment_state_suffix
 from udl.download.rate import make_job_limiter, rate_limiter, throttle
 from udl.events import emitter
 from udl.network import (
     active_download_guard,
     active_network,
     apply_to_session,
+    aria2_proxy_message,
+    aria2_supports_proxy,
     classify_pressure,
     default_user_agent,
     global_tuner,
@@ -43,7 +46,6 @@ from udl.network import (
 )
 
 # lowercase constants
-fragment_state_suffix = ".udl.frag.json"
 fragment_state_version = 1
 default_fragment_retries = 5
 default_concurrent_fragments = 1
@@ -354,6 +356,10 @@ def download_fragments(
 
     options = opts or fragment_options()
     backend = (options.backend or "native").strip().lower()
+    if backend == "aria2c" and not aria2_supports_proxy():
+        backend = "native"
+        if emit:
+            emit.progress(job=job_id, file=file_id, bytes=0, message=aria2_proxy_message)
     if backend in {"aria2c", "ffmpeg"}:
         from udl.download.external import download_fragments_external
 
@@ -393,7 +399,7 @@ def download_fragments(
             {
                 "User-Agent": http_opts.user_agent or default_user_agent,
                 "Accept": "*/*",
-                "Accept-Encoding": "gzip, deflate",
+                "Accept-Encoding": "identity",
                 "Connection": "keep-alive",
             }
         )
