@@ -9,6 +9,7 @@ then move / exec. ZIP extract and classification hooks stay integrated.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -477,8 +478,18 @@ def _run_av_step(
                 )
 
 
+def _placement(opts: chain_options) -> str:
+    """a short hash of the settings that choose where unpacked files go."""
+    rules = [r.to_dict() for r in opts.rules]
+    for rule in rules:
+        # a rule without an id gets a new one in every run
+        del rule["id"], rule["name"]
+    chosen = [opts.extract.destination, opts.move_template, rules]
+    return hashlib.sha256(json.dumps(chosen, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def _earlier_extraction(
-    conn: sqlite3.Connection, job_id: str, state: chain_file_state
+    conn: sqlite3.Connection, job_id: str, state: chain_file_state, placement: str
 ) -> zip_extract_result | None:
     """what an earlier run of this job unpacked from the same archive.
 
@@ -498,6 +509,8 @@ def _earlier_extraction(
         result = zip_extract_result(**{k: v for k, v in stored.items() if k in known})
     except (AttributeError, TypeError, ValueError):
         return None
+    if result.placement != placement:
+        return None  # the user wants the files in another place now
     paths = result.extracted_paths
     if not result.ok or not paths or not all(Path(p).exists() for p in paths):
         return None
@@ -516,11 +529,12 @@ def _run_extract_step(
     conn: sqlite3.Connection | None,
     written: set[str],
 ) -> None:
+    placement = _placement(opts)
     for state in states:
         if not state.ok:
             continue
         if conn is not None and opts.extract.resolved_enabled():
-            earlier = _earlier_extraction(conn, job_id, state)
+            earlier = _earlier_extraction(conn, job_id, state, placement)
             if earlier is not None:
                 state.extract = earlier
                 written.update(_path_key(Path(p)) for p in earlier.extracted_paths)
@@ -547,6 +561,7 @@ def _run_extract_step(
         state.extract = extract_res
         if extract_res is None:
             continue
+        extract_res.placement = placement
         if not extract_res.ok:
             _mark_failure(
                 state,

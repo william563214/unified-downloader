@@ -348,7 +348,9 @@ def prepare_download(
         )
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
-    earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
+    earlier = _unfinished_files(
+        conn, job_id, failed_too=on_duplicate == "skip", unpacked_too=replace
+    )
     kept_paths = {
         str(old["path"]).casefold()
         for idx, f in enumerate(result.files)
@@ -486,14 +488,16 @@ def prepare_download(
 def _drop_old_aria2_files(conn: sqlite3.Connection, job_id: str) -> None:
     """older versions let aria2 write to the final name, at full size from the start."""
     rows = conn.execute(
-        "select path from history_files where job_id = ? and role is null"
+        "select path, size from history_files where job_id = ? and role is null"
         " and status in ('downloaded', 'done', 'error') and path is not null",
         (job_id,),
     ).fetchall()
     for row in rows:
         path = Path(row["path"])
         control = path.with_name(path.name + ".aria2")
-        if control.is_file():  # aria2 deletes it when the download is complete
+        # aria2 deletes the control file when the download is complete; another
+        # size, or none: somebody else is downloading to this name
+        if control.is_file() and _is_unchanged(path, row["size"]):
             path.unlink(missing_ok=True)
             control.unlink(missing_ok=True)
 
@@ -636,18 +640,27 @@ def file_recorder(
 
 
 def _unfinished_files(
-    conn: sqlite3.Connection, job_id: str, *, failed_too: bool
+    conn: sqlite3.Connection, job_id: str, *, failed_too: bool, unpacked_too: bool
 ) -> dict[str, sqlite3.Row]:
-    """files on disk whose post-processing was interrupted (or failed)."""
+    """files on disk whose post-processing was interrupted (or failed).
+
+    `unpacked_too`: also a good archive that was unpacked before a later step failed.
+    """
     rows = conn.execute(
-        "select file_id, item_id, path, size, status from history_files where job_id = ?",
+        "select file_id, item_id, path, size, status,"
+        " json_extract(metadata_json, '$.extra.extract.ok')"
+        " and json_extract(metadata_json, '$.extra.checksum.ok') is not 0 as unpacked"
+        " from history_files where job_id = ?",
         (job_id,),
     ).fetchall()
     wanted = {"downloaded", "error"} if failed_too else {"downloaded"}
     return {
         row["file_id"]: row
         for row in rows
-        if row["status"] in wanted
+        if (
+            row["status"] in wanted
+            or (unpacked_too and row["status"] == "error" and row["unpacked"])
+        )
         and row["path"]
         # no size: the download itself failed, so the file there is not ours
         and row["size"] is not None
@@ -668,20 +681,25 @@ def _archive_was_deleted(meta: item_metadata | None, dest: Path) -> bool:
     )
 
 
-def _forget_removed_file(conn: sqlite3.Connection, job_id: str, idx: int) -> None:
-    """a command of the user moved or deleted a finished file: that is not a loss."""
+def _forget_removed_file(conn: sqlite3.Connection, job_id: str, idx: int) -> bool:
+    """a command of the user moved or deleted a finished file: that is not a loss.
+
+    returns whether that is what happened.
+    """
     row = conn.execute(
         "select id, path from history_files where job_id = ? and file_id = ?"
         " and path is not null and size is not null",
         (job_id, f"{job_id}:{idx}"),
     ).fetchone()
-    if row is not None and not Path(row["path"]).exists():
-        conn.execute(
-            "update history_files set status = 'done', path = null,"
-            " updated_at = datetime('now') where id = ?",
-            (row["id"],),
-        )
-        conn.commit()
+    if row is None or Path(row["path"]).exists():
+        return False
+    conn.execute(
+        "update history_files set status = 'done', path = null,"
+        " updated_at = datetime('now') where id = ?",
+        (row["id"],),
+    )
+    conn.commit()
+    return True
 
 
 @_on_error("close")
@@ -796,6 +814,14 @@ def finalize_download(
                 compute_hash=False,
                 clear_path=True,
             )
+        elif (
+            not (cancelled or unprocessed)
+            and idx not in failed_indexes
+            # otherwise a file failed without a name, and it may be this one
+            and failed <= len(failed_indexes) + len(file_failures)
+            and _forget_removed_file(conn, job_id, idx)
+        ):
+            pass
         elif failed > 0:
             record_file_done(
                 conn,
@@ -811,9 +837,6 @@ def finalize_download(
                 metadata=file_meta,
                 compute_hash=False,
             )
-
-        elif not (cancelled or unprocessed) and idx not in failed_indexes:
-            _forget_removed_file(conn, job_id, idx)
 
     if result.set_aside is not None:
         # after all rows: an old file may go to the planned name of another file

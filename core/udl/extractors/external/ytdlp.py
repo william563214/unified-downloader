@@ -312,6 +312,7 @@ def matches(url: str) -> bool:
     except ytdlp_tool_missing_error:
         _match_cache[cache_key] = False
         return False
+    cookies = _cookies_arg()
     try:
         proc = subprocess.run(
             [
@@ -319,6 +320,7 @@ def matches(url: str) -> bool:
                 "--skip-download",
                 "--no-playlist",
                 "--no-warnings",
+                *(["--cookies", cookies] if cookies else []),
                 "--print",
                 "%(extractor)s %(direct)s",
                 text,

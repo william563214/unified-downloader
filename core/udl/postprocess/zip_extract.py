@@ -185,6 +185,7 @@ class extract_result:
     extracted_paths: list[str] = field(default_factory=list)
     password_index: int | None = None
     password_count: int | None = None
+    placement: str | None = None  # the settings that chose the place, see chain.py
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +199,7 @@ class extract_result:
             "extracted_paths": list(self.extracted_paths),
             "password_index": self.password_index,
             "password_count": self.password_count,
+            "placement": self.placement,
         }
 
 
@@ -609,11 +611,13 @@ def extract_zip(
                 written=written,
             )
             if isinstance(moved, list) and moved:
-                result.extracted_paths = [
-                    str(item.get("to") or item.get("from") or "")
-                    for item in moved
-                    if item.get("to") or item.get("from")
-                ]
+                # a rule and then the template may both move a file
+                places = list(result.extracted_paths)
+                for item in moved:
+                    old, new = str(item.get("from") or ""), str(item.get("to") or "")
+                    if new:
+                        places = [new if place == old else place for place in places]
+                result.extracted_paths = places
         except TypeError:
             # custom classify_hook with older signature
             try:

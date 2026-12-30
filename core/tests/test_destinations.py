@@ -402,7 +402,8 @@ def test_a_running_job_is_not_started_twice(tmp_path, slow_server, monkeypatch, 
 @pytest.fixture
 def fake_site(monkeypatch, tmp_path, capsys):
     """`udl get` with an extractor that writes the bytes it is told to."""
-    state = SimpleNamespace(result=None, fail=set(), crash=None, planted={}, stop={}, gets=0)
+    state = SimpleNamespace(result=None, fail=set(), crash=None, planted={}, stop={}, gets=0,
+                            unnamed=0)  # fmt: skip
 
     class fake(extractor):
         site = "gofile"
@@ -436,7 +437,7 @@ def fake_site(monkeypatch, tmp_path, capsys):
                 emit.done(job=job_id, file=f"{job_id}:{i}", path=str(dest))
             if state.crash:
                 raise RuntimeError(state.crash)
-            return ok, failed
+            return ok, failed + state.unnamed
 
     monkeypatch.setattr(cli, "get_extractor", lambda _url: fake())
     monkeypatch.setattr(
@@ -842,11 +843,14 @@ def resume(fake_site):
         conn.execute("update queue_jobs set status = 'queued'")
 
 
+@pytest.mark.parametrize("mode", ["skip", "overwrite"])
 @pytest.mark.parametrize("how", ["command fails", "pause"])
 @pytest.mark.parametrize("extra", [[], ["--extract-to", "same_folder"], ["--extract-delete-zip"]])
-def test_a_retry_does_not_unpack_again(fake_site, monkeypatch, how, extra):
+def test_a_retry_does_not_unpack_again(fake_site, monkeypatch, how, extra, mode):
+    if mode == "overwrite" and how == "pause" and "--extract-delete-zip" in extra:
+        pytest.skip("overwrite mode downloads finished files again")
     fake_site.result = lambda: archives("a.zip", "b.zip")
-    args = ["--auto-extract", *extra, "--pp-order", "extract,av"]
+    args = ["--auto-extract", *extra, "--pp-order", "extract,av", "--on-duplicate", mode]
     verify = cli.post_download_verify
 
     def stopped(*args, cancel, **kwargs):
@@ -873,9 +877,65 @@ def test_a_retry_does_not_unpack_again(fake_site, monkeypatch, how, extra):
     zips = [p for p in tree(fake_site.out) if p.endswith(".zip")]
     assert zips == ([] if "--extract-delete-zip" in extra else ["a.zip", "b.zip"])
     # known as downloaded, and nothing is missing
-    gets = fake_site.gets
-    assert fake_site.run(*args, job="k")[0] == 0 and fake_site.gets == gets
+    assert fake_site.gets == 2
+    if mode == "skip":
+        assert fake_site.run(*args, job="k")[0] == 0 and fake_site.gets == 2
     assert scan_repair(fake_site.db(), include_orphans=False).issues == []
+
+
+@pytest.mark.parametrize("mode", ["skip", "overwrite"])
+@pytest.mark.parametrize("extension", ["txt", "jpg"])
+def test_a_retry_with_a_rule_and_a_template_adds_no_copies(fake_site, extension, mode):
+    fake_site.result = lambda: archives("a.zip")
+    # without an id, like rules that were written by hand
+    cfg = {"rules": [{"extension": extension, "target_folder": "Pics"}]}
+    args = ["--auto-extract", "--move-template", "S/{title}.{ext}", "--on-duplicate", mode]
+    for _ in range(3):
+        assert fake_site.run(*args, "--exec-cmd", "exit 3", cfg=cfg)[0] == 1
+    assert len([p for p in tree(fake_site.out) if p.endswith(".txt")]) == 1
+    assert fake_site.gets == 1
+
+
+def moved_to(folder):
+    return {"extension_rules": [{"extension": "txt", "target_folder": folder}]}
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+@pytest.mark.parametrize(
+    ("first", "then", "place"),
+    [
+        (([], None), (["--extract-to", "same_folder"], None), "in.txt"),
+        (([], None), (["--move-template", "S/{title}.{ext}"], None), "S/"),
+        (([], moved_to("A")), ([], moved_to("B")), "B/in.txt"),
+    ],
+)
+@pytest.mark.parametrize("extra", [[], ["--extract-delete-zip"]])
+def test_new_settings_unpack_to_the_new_place(
+    fake_site, monkeypatch, mode, first, then, place, extra
+):
+    fake_site.result = lambda: archives("a.zip")
+    args = ["--auto-extract", "--on-duplicate", mode]
+    verify = cli.post_download_verify
+
+    def stopped(*args, cancel, **kwargs):
+        found = verify(*args, cancel=None, **kwargs)
+        cancel.set()
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "post_download_verify", stopped)
+        assert fake_site.run(*args, *first[0], cfg=first[1])[0] == 130
+    resume(fake_site)
+    assert fake_site.run(*args, *extra, *then[0], cfg=then[1])[0] == 0
+    assert any(p.startswith(place) and p.endswith(".txt") for p in tree(fake_site.out))
+
+
+def test_an_archive_with_a_wrong_checksum_is_downloaded_again(fake_site):
+    fake_site.result = lambda: archives("a.zip")
+    args = ["--auto-extract", "--on-duplicate", "overwrite", "--pp-order", "extract,checksum"]
+    for times in (1, 2):
+        assert fake_site.run(*args, "--checksum", "sha256:" + "0" * 64)[0] == 1
+        assert fake_site.gets == times
 
 
 def test_what_was_unpacked_is_not_used_for_a_new_archive(fake_site):
@@ -914,6 +974,30 @@ def test_a_file_moved_by_a_command_is_not_missing(fake_site, tmp_path, extra):
     assert scan_repair(conn, include_orphans=False).issues == []
     gets = fake_site.gets
     assert fake_site.run(job="k")[0] == 0 and fake_site.gets == gets
+
+
+@pytest.mark.parametrize("bad", ["download", "command"])
+def test_a_failed_file_does_not_repeat_those_a_command_took(fake_site, bad):
+    fake_site.result = lambda: album("a.bin", "b.bin", "c.bin")
+    code = "import os,sys; p=sys.argv[1]; sys.exit(3) if 'c.' in p else os.remove(p)"
+    command = f'"{sys.executable}" -c "{code}" {{path}}'
+    fake_site.fail = {2} if bad == "download" else set()
+    for times in (1, 2, 3):
+        assert fake_site.run("--exec-cmd", command)[0] == 1
+        # skip mode keeps the file whose command failed
+        assert fake_site.gets == (2 + times if bad == "download" else 3)
+    issues = scan_repair(fake_site.db(), include_orphans=False).issues
+    assert not {"a.bin", "b.bin"} & {Path(i.path).name for i in issues if i.path}
+
+
+def test_a_failure_without_a_name_marks_nothing_as_done(fake_site):
+    fake_site.result = lambda: album("a.bin", "b.bin")
+    command = f'"{sys.executable}" -c "import os,sys; os.remove(sys.argv[1])" {{path}}'
+    fake_site.unnamed = 1
+    assert fake_site.run("--exec-cmd", command)[0] == 1
+    fake_site.unnamed = 0
+    assert fake_site.run()[0] == 0
+    assert fake_site.gets == 4
 
 
 def test_a_finished_file_that_is_there_keeps_its_path(fake_site):
@@ -987,14 +1071,15 @@ def test_a_known_file_leaves_the_part_of_another_job(fake_site):
 
 
 @pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
-def test_an_unfinished_aria2_file_is_downloaded_again(fake_site, mode):
+@pytest.mark.parametrize("status", ["downloaded", "error"])
+def test_an_unfinished_aria2_file_is_downloaded_again(fake_site, mode, status):
     fake_site.result = lambda: album("a.bin")
     fake_site.run()
     file = fake_site.out / "a.bin"
     control = fake_site.out / "a.bin.aria2"
     file.write_bytes(b"\0")
     with fake_site.db() as conn:
-        conn.execute("update history_files set status = 'downloaded'")
+        conn.execute("update history_files set status = ?", (status,))
         conn.execute("update history_jobs set status = 'cancelled'")
         conn.execute("update queue_jobs set status = 'queued'")
     control.write_text("state")
@@ -1005,6 +1090,28 @@ def test_an_unfinished_aria2_file_is_downloaded_again(fake_site, mode):
     assert fake_site.run("--on-duplicate", mode)[0] == 0
     assert file.read_text() == "x"
     assert not control.exists() and all(path.exists() for path in others)
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+@pytest.mark.parametrize("bad", ["download", "size"])
+def test_a_file_somebody_else_downloads_with_aria2_is_kept(fake_site, mode, bad):
+    fake_site.result = lambda: album("a.bin")
+    if bad == "download":  # no size is known then
+        fake_site.fail = {0}
+    fake_site.run()
+    with fake_site.db() as conn:
+        conn.execute("update history_files set status = 'error'")
+        assert (conn.execute("select size from history_files").fetchone()[0] is None) == (
+            bad == "download"
+        )
+    file, control = fake_site.out / "a.bin", fake_site.out / "a.bin.aria2"
+    fake_site.out.mkdir(exist_ok=True)
+    file.write_text("somebody else's")
+    control.write_text("state")
+    resume(fake_site)
+    fake_site.fail = {0}
+    fake_site.run("--on-duplicate", mode)
+    assert "somebody else's" in names_in(fake_site.out).values() and control.exists()
 
 
 # --- broken archives ---

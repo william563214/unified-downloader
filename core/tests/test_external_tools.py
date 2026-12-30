@@ -679,3 +679,25 @@ def test_ytdlp_reports_progress_for_the_right_video(run):
     progress = [e["file"] for e in events if e["ev"] == "progress"]
     assert progress[:1] == ["j:0"]
     assert {e["id"] for e in events if e["ev"] == "file"} == {"j:0", "j:1"}
+
+
+def test_a_link_that_needs_a_login_is_matched_with_the_cookies(tmp_path, monkeypatch):
+    script = tmp_path / "tool.py"
+    script.write_text(
+        "import sys\n"
+        "if '--cookies' not in sys.argv: sys.exit('Private video. Sign in')\n"
+        "assert open(sys.argv[sys.argv.index('--cookies') + 1]).read() == 'jar'\n"
+        "print('site False')\n"
+    )
+    jar = tmp_path / "cookies.txt"
+    jar.write_text("jar")
+    tool = ytdlp.ytdlp_tool(kind="binary", path=script, prefix=(sys.executable, str(script)))
+    monkeypatch.setattr(ytdlp, "find_ytdlp_tool", lambda *_: tool)
+    monkeypatch.setattr(ytdlp, "is_enabled", lambda: True)
+    monkeypatch.setattr(ytdlp, "_match_cache", {})
+    monkeypatch.delenv(ytdlp.ytdlp_cookies_env, raising=False)
+    monkeypatch.setattr(ytdlp, "_cookies_path", None)
+    assert ytdlp.matches("http://x.invalid/private") is False
+    ytdlp._match_cache.clear()
+    monkeypatch.setattr(ytdlp, "_cookies_path", str(jar))
+    assert ytdlp.matches("http://x.invalid/private") is True
