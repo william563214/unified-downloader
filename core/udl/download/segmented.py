@@ -535,6 +535,7 @@ def download_file_segmented(
                                     chunk = chunk[:remain]
                             throttle(len(chunk), limiter)
                             fh.write(chunk)
+                            fh.flush()  # the state must not claim what a kill would lose
                             offset += len(chunk)
                             with rt.lock:
                                 seg = next(

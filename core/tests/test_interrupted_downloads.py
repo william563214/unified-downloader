@@ -19,7 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import requests
 
+from udl.download import segmented as segmented_engine
 from udl.store.db import connect
 
 names = ["x.bin", "y.bin", "sub/x.bin"]
@@ -320,6 +322,31 @@ def test_overwrite_does_not_go_on_with_the_part_of_another_job(server, tmp_path,
     files = {name: (state.out / name).read_bytes() == state.remote[name] for name in names}
     assert files == dict.fromkeys(names, True)
     assert not list(state.out.rglob("*.json"))
+
+
+def test_saved_progress_is_on_disk(server, tmp_path, monkeypatch):
+    """a kill loses what is still in memory, so the state file must not count it."""
+    data = server.files["/0/x.bin"] = random.Random(0).randbytes(600_000)
+    server.pace["0"] = 0.001
+    save, wrong = segmented_engine.save_state, []
+
+    def checked_save(path, state):
+        on_disk = (tmp_path / "x.bin.part").read_bytes()
+        wrong.extend(
+            (s.start, s.current)
+            for s in state.segments
+            if on_disk[s.start : s.current] != data[s.start : s.current]
+        )
+        save(path, state)
+
+    monkeypatch.setattr(segmented_engine, "save_state", checked_save)
+    segmented_engine.download_file_segmented(
+        url=f"http://127.0.0.1:{server.server_port}/0/x.bin", dest=tmp_path / "x.bin",
+        file_id="f", job_id="j", session=requests.Session(), connections=2,
+        chunk_size=1000, state_save_interval=0.0,
+    )  # fmt: skip
+    assert (tmp_path / "x.bin").read_bytes() == data
+    assert not wrong
 
 
 rounds = int(os.environ.get("UDL_TEST_ROUNDS", "3"))
