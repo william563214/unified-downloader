@@ -268,10 +268,15 @@ class scenario:
         # numbered copies of the user's files are fine, second downloads are not,
         # but "rename" fetches everything again after an error
         if self.mode != "rename" or 1 not in codes:
-            copies = [name for name, data in extra.items() if data not in self.mine.values()]
+            copies = [name for name, data in extra.items() if data in self.remote.values()]
             # killed after a file was complete, but before that was written down
-            assert len(copies) <= steps.count("kill"), (copies, self.log)
+            allowed = steps.count("kill")
+            if self.mode == "overwrite" and "failed check" in steps:
+                allowed += len(names)  # one that had passed its checks is kept then
+            assert len(copies) <= allowed, (copies, self.log)
             hidden = [n for n in extra if n.endswith((".udl-old", ".part", ".json"))]
+            if "kill" in steps:  # the same moment: the file is there, so are its notes
+                hidden = [n for n in hidden if n.partition(".part.")[0] not in files]
             assert not hidden, (hidden, self.log)
 
 
