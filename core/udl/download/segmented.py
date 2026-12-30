@@ -14,8 +14,6 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from email.utils import parsedate_to_datetime
-from itertools import combinations
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any
@@ -26,7 +24,9 @@ from requests import Session
 from udl.download.partial import (
     discard_partial,
     finish_partial,
+    labels_of,
     part_info,
+    saved_labels,
     segment_state_suffix,
 )
 from udl.download.rate import make_job_limiter, rate_limiter, throttle
@@ -45,6 +45,10 @@ from udl.network.adaptive import (
 default_connections = 8
 default_per_host_cap = 8
 min_segment_bytes = 256 * 1024
+# for is_replaced
+answers_needed = 16
+refusals_allowed = 8  # in a row
+clock_step = 1.1  # labels made from the time count seconds
 segment_state_version = 1
 
 
@@ -98,8 +102,7 @@ class segment_state:
     version: int = segment_state_version
     url: str = ""
     total: int = 0
-    etag: str | None = None
-    last_modified: str | None = None
+    labels: list[str] = field(default_factory=list)
     segments: list[segment] = field(default_factory=list)
     next_id: int = 0
 
@@ -108,8 +111,7 @@ class segment_state:
             "version": self.version,
             "url": self.url,
             "total": self.total,
-            "etag": self.etag,
-            "last_modified": self.last_modified,
+            "labels": self.labels,
             "segments": [s.to_dict() for s in self.segments],
             "next_id": self.next_id,
         }
@@ -124,8 +126,7 @@ class segment_state:
             version=int(data.get("version") or segment_state_version),
             url=str(data.get("url") or ""),
             total=int(data.get("total") or 0),
-            etag=data.get("etag"),
-            last_modified=data.get("last_modified"),
+            labels=saved_labels(data),
             segments=segs,
             next_id=next_id,
         )
@@ -136,7 +137,8 @@ class segment_state:
         return sid
 
     def info(self) -> part_info:
-        return part_info(self.total, self.etag, self.last_modified)
+        """shares the list of labels with this state."""
+        return part_info(self.total, self.labels)
 
     def total_downloaded(self) -> int:
         return sum(s.downloaded for s in self.segments)
@@ -269,7 +271,8 @@ def is_page_instead_of_file(
         return True
     # other names may really be a page; then it is the one found earlier
     if saved is not None:
-        return not saved.matches(info)
+        same_size = info.total is not None and info.total == saved.total
+        return not (same_size or saved.matches(info))
     return None not in (info.total, expected_size) and info.total != expected_size
 
 
@@ -286,19 +289,6 @@ def is_much_smaller(size: int | None, expected_size: int | None) -> bool:
 
 def retry_after_message(status: int, seconds: float) -> str:
     return f"HTTP {status}: the host asked to wait {int(seconds)} seconds before retrying"
-
-
-def stated_last_modified(headers: Any) -> str | None:
-    """Last-Modified, unless it is only the time of the answer.
-
-    Download scripts often send the current time to keep caches away.
-    """
-    value = headers.get("Last-Modified")
-    try:
-        age = parsedate_to_datetime(headers["Date"]) - parsedate_to_datetime(value)
-        return None if abs(age.total_seconds()) <= 5 else value
-    except (KeyError, TypeError, ValueError):
-        return value
 
 
 def probe_validators(
@@ -347,7 +337,7 @@ def probe_validators(
         "url": str(response.url or url),
         "total": total,
         "etag": hdrs.get("ETag") or hdrs.get("Etag"),
-        "last_modified": stated_last_modified(hdrs),
+        "last_modified": hdrs.get("Last-Modified"),
         "accept_ranges": accept_ranges,
         "content_encoding": content_encoding(hdrs),
         "headers": hdrs,
@@ -366,8 +356,7 @@ def response_info(response: requests.Response, name: str) -> part_info:
         size = headers.get("Content-Length") or ""
     return part_info(
         total=int(size) if size.isdigit() else None,
-        etag=headers.get("ETag"),
-        last_modified=stated_last_modified(headers),
+        labels=labels_of(headers.get("ETag"), headers.get("Last-Modified")),
     )
 
 
@@ -379,115 +368,101 @@ def _starts_at(response: requests.Response, start: int, end: int) -> bool:
     return response.headers.get("Content-Length") in (None, str(end - start + 1))
 
 
-class version_check:
-    """tells a replaced file from servers that label the same file differently.
+class cannot_tell(RuntimeError):
+    """no usable answer to the question whether the file was replaced."""
 
-    Behind a load balancer every node may send its own ETag or date. Saved bytes
-    are given up only when the version they belong to is not served any more.
+
+class says_nothing(cannot_tell):
+    """the answers are fine but give neither a size nor a version."""
+
+
+def ask_remote(
+    session: Session,
+    url: str,
+    name: str,
+    saved: part_info,
+    *,
+    headers: dict[str, str] | None,
+    timeout: float,
+) -> tuple[part_info | None, int | None, float | None]:
+    """size and labels of the file now, or None; the status; the wait asked for."""
+    try:
+        # closed unread, so that the next request makes a new connection
+        with session.get(
+            url, headers={**(headers or {}), "Range": "bytes=0-0"}, timeout=timeout, stream=True
+        ) as response:
+            info = response_info(response, name)
+    except requests.RequestException:
+        return None, None, None
+    if (
+        response.status_code in (200, 206)
+        and not is_much_smaller(info.total, saved.total)
+        and not is_page_instead_of_file(
+            response.headers, name, info, expected_size=None, saved=saved
+        )
+    ):
+        return info, response.status_code, None
+    wait = None
+    if classify_pressure(status=response.status_code):
+        wait = parse_retry_after(response.headers.get("Retry-After"))
+    return None, response.status_code, wait
+
+
+def is_replaced(
+    ask: Callable[[part_info], tuple[part_info | None, int | None, float | None]],
+    saved: part_info,
+    stated: part_info,
+    *,
+    cancel: Event | None,
+    on_wait: Callable[[str], None],
+) -> bool:
+    """whether another version took the place of ``saved``; only for a resume.
+
+    ``stated`` is the answer that raised the question.
+
+    Behind a load balancer every node may have its own label, so a new one says
+    little: the file is replaced when the saved labels are gone and a new one is
+    still there a second later. Labels that never come back follow the clock or
+    change every time; they are dropped from ``saved``.
     """
 
-    answers_needed = 16
-    refusals_allowed = 8
-
-    def __init__(
-        self,
-        session: Session,
-        url: str,
-        name: str,
-        saved: part_info,
-        *,
-        headers: dict[str, str] | None,
-        timeout: float,
-        cancel: Event | None,
-        on_wait: Callable[[str], None],
-    ) -> None:
-        self._session, self.url, self._name = session, url, name
-        self.saved = saved  # without a version once labels turn out to mean nothing
-        self._headers = {**(headers or {}), "Range": "bytes=0-0"}
-        self._timeout, self._cancel, self._on_wait = timeout, cancel, on_wait
-        self._others: list[part_info] = []  # answers since the saved version was seen
-        self._seen = self._free_tries = self._refusals = 0
-        # the answers are fine but give neither a size nor a version
-        self.says_nothing = False
-        self.denied: int | None = None  # 403 or 404: asking again is no use
-
-    def saw_saved_version(self) -> None:
-        self._others = []
-        self._seen = self._refusals = 0
-        self._free_tries = self.answers_needed
-
-    def is_replaced(self) -> bool | None:
-        """after an answer that does not match: whether the file was replaced.
-
-        False means that the same request may reach the right node next time, None
-        that the server gives no usable answer now. What was learned is kept for the
-        next call.
-        """
-        if self._free_tries:
-            self._free_tries -= 1
-            return False
-        self.denied = None
-        while len(self._others) < self.answers_needed:
-            if self._cancel is not None and self._cancel.is_set():
+    def _answer() -> part_info:
+        for attempt in range(refusals_allowed):
+            if cancel is not None and cancel.is_set():
                 raise InterruptedError("cancelled")
-            info = self._ask()
-            if info is None:
-                if self.denied or self._refusals > self.refusals_allowed:
-                    return None
-                continue
-            if info.total is None and not info.has_version:
-                self.says_nothing = True
-                return None
-            if self.saved.matches(info):
-                seen = self._seen + 1
-                self.saw_saved_version()
-                self._seen = seen  # only a real answer to the download resets it
-                return False if seen <= 5 else None
-            self._others.append(info)
-        others = self._others
-        total = next((i.total for i in (self.saved, *others) if i.total), None)
-        if any(o.total not in (None, total) for o in others) or any(
-            a.matches(b) for a, b in combinations(others, 2)
-        ):
-            return True
-        # every answer has a new label: only the size says something
-        self.saved = part_info(total)
-        self.saw_saved_version()
-        return False
-
-    def _ask(self) -> part_info | None:
-        """one answer; None, after a pause, when it is not about the file."""
-        status, retry_after = None, None
-        try:
-            # closed unread, so that the next request makes a new connection
-            with self._session.get(
-                self.url, headers=self._headers, timeout=self._timeout, stream=True
-            ) as response:
-                status = response.status_code
-                info = response_info(response, self._name)
-        except requests.RequestException:
-            pass
-        else:
-            if (
-                status in (200, 206)
-                and not is_much_smaller(info.total, self.saved.total)
-                and not is_page_instead_of_file(
-                    response.headers, self._name, info, expected_size=None, saved=self.saved
-                )
-            ):
+            info, status, wait = ask(saved)
+            if info is not None:
+                if info.total is None and not info.labels:
+                    raise says_nothing("the server gives neither a size nor a version")
                 return info
-            if classify_pressure(status=status):
-                retry_after = parse_retry_after(response.headers.get("Retry-After"))
-        if status in (403, 404):
-            self.denied = status
-            return None
-        self._refusals += 1
-        if self._refusals <= self.refusals_allowed:
-            delay = retry_delay(self._refusals - 1, retry_after=retry_after)
-            if status is not None and retry_after is not None:
-                self._on_wait(retry_after_message(status, retry_after))
-            wait_retry(delay, self._cancel)
-        return None
+            if status in (403, 404):
+                break
+            if status is not None and wait is not None:
+                on_wait(retry_after_message(status, wait))
+            wait_retry(retry_delay(attempt, retry_after=wait), cancel)
+        raise cannot_tell(f"HTTP {status}" if status else "no connection")
+
+    earlier: list[part_info] = []
+    for later in (False, True):
+        if later:
+            wait_retry(clock_step, cancel)
+        found: list[part_info] = []
+        while len(found) < answers_needed:
+            info = _answer()
+            if saved.matches(info):
+                for seen in (*earlier, *found, info):
+                    saved.remember(seen)
+                return False
+            if any(e.matches(info) for e in earlier):
+                return True
+            found.append(info)
+        if any(saved.differs_in_size(f) for f in found):
+            return True
+        earlier = found
+    if saved.differs_in_size(stated) and not any(f.total for f in earlier):
+        raise says_nothing("only HEAD gives a size")
+    saved.labels.clear()
+    return False
 
 
 def _probe_problem(
@@ -500,7 +475,7 @@ def _probe_problem(
     """why the probe answer does not describe the file, or None when it does."""
     if probe["status"] not in (200, 206):
         return f"HTTP {probe['status']}"
-    info = part_info(probe["total"], probe["etag"], probe["last_modified"])
+    info = part_info(probe["total"], labels_of(probe["etag"], probe["last_modified"]))
     if is_page_instead_of_file(
         probe["headers"], name, info, expected_size=expected_size, saved=saved
     ):
@@ -524,7 +499,7 @@ class _runtime:
     last_emit: float = 0.0
     started: float = field(default_factory=time.perf_counter)
     bytes_at_start: int = 0
-    # false until the first answer to a new download says which version it is
+    # false until the first answer to a new download confirms the size
     version_known: bool = False
     # live AIMD worker cap (may drop below initial connections)
     worker_limit: int = default_connections
@@ -567,30 +542,21 @@ def download_file_segmented(
             emit.done(job=job_id, file=file_id, path=str(dest))
         return dest
 
-    def _version_check(url: str, state: segment_state) -> version_check:
-        def _announce(message: str) -> None:
-            if emit:
-                emit.progress(
-                    job=job_id,
-                    file=file_id,
-                    bytes=state.total_downloaded(),
-                    total=state.total,
-                    message=message,
-                )
+    def _announce(message: str) -> None:
+        if emit and saved is not None:
+            emit.progress(
+                job=job_id,
+                file=file_id,
+                bytes=saved.total_downloaded(),
+                total=saved.total,
+                message=message,
+            )
 
-        return version_check(
-            session,
-            url,
-            dest.name,
-            state.info(),
-            headers=headers,
-            timeout=timeout,
-            cancel=cancel,
-            on_wait=_announce,
-        )
+    def _ask(saved: part_info) -> tuple[part_info | None, int | None, float | None]:
+        # the address given first: a redirect may lead to every node
+        return ask_remote(session, url, dest.name, saved, headers=headers, timeout=timeout)
 
     saved = saved_segments(tmp)
-    check: version_check | None = None
     use_head = True
     for attempt in range(max(1, retries)):
         status, ra = None, None
@@ -621,24 +587,26 @@ def download_file_segmented(
                 expected_size=expected_size,
                 saved=saved.info() if saved else None,
             )
-            info = part_info(probe["total"], probe["etag"], probe["last_modified"])
+            info = part_info(probe["total"], labels_of(probe["etag"], probe["last_modified"]))
             if (
                 problem is None
                 and saved is not None
-                and (info.total is not None or info.has_version)
-                and not saved.info().matches(info)
+                and (info.total is not None or info.labels)
             ):
+                known = saved.info()
                 # HEAD may be wrong or come from another node: ask for the file
-                check = check or _version_check(probe["url"], saved)
-                check.url = probe["url"]
-                replaced = check.is_replaced()
-                if check.says_nothing and info.total == expected_size:
-                    replaced = True  # two answers to HEAD agree on the new size
-                if replaced:
-                    saved = None
-                elif replaced is None:
-                    status = check.denied or status
-                    problem = "cannot tell whether the file has changed"
+                try:
+                    if not known.matches(info) and is_replaced(
+                        _ask, known, info, cancel=cancel, on_wait=_announce
+                    ):
+                        saved = None
+                except cannot_tell as exc:
+                    if not (isinstance(exc, says_nothing) and info.total == expected_size):
+                        raise RuntimeError(
+                            "cannot continue the download: cannot tell whether the file "
+                            f"has changed ({exc}); if it has changed, remove {tmp.name}"
+                        ) from exc
+                    saved = None  # two answers to HEAD agree on the new size
         if problem is None:
             break
         if saved is None:
@@ -652,21 +620,13 @@ def download_file_segmented(
         if classify_pressure(status=status):
             ra = parse_retry_after(probe["headers"].get("Retry-After"))
         delay = retry_delay(attempt, retry_after=ra)
-        if status is not None and ra is not None and emit:
-            emit.progress(
-                job=job_id,
-                file=file_id,
-                bytes=saved.total_downloaded(),
-                total=saved.total,
-                message=retry_after_message(status, ra),
-            )
+        if status is not None and ra is not None:
+            _announce(retry_after_message(status, ra))
         wait_retry(delay, cancel)
     final_url = str(probe.get("url") or url)
     total = probe.get("total")
     if total is None:
         total = expected_size
-    remote_etag = probe.get("etag") or etag
-    remote_lm = probe.get("last_modified") or last_modified
     can_range = bool(probe.get("accept_ranges"))
     if accept_ranges is False:
         can_range = False
@@ -697,8 +657,9 @@ def download_file_segmented(
         state = segment_state(
             url=final_url,
             total=total,
-            etag=remote_etag,
-            last_modified=remote_lm,
+            labels=labels_of(
+                probe.get("etag") or etag, probe.get("last_modified") or last_modified
+            ),
             segments=segs,
             next_id=len(segs),
         )
@@ -711,8 +672,6 @@ def download_file_segmented(
     else:
         state = saved
         state.url = final_url
-        if check is not None and not check.saved.has_version:
-            state.etag = state.last_modified = None
 
     rt = _runtime(
         state=state,
@@ -725,9 +684,7 @@ def download_file_segmented(
     limiter = job_limiter or make_job_limiter(None)
     # set when the other connections' work is useless too
     stop = Event()
-    # one for all connections: what one of them learns helps the others
-    check = _version_check(final_url, state)
-    check_lock = Lock()
+    remote = state.info()
     # pool sized to user ceiling so AIMD can ramp up within the same download
     max_workers = max(1, min(ceiling, len([s for s in state.segments if not s.done]) or 1))
 
@@ -790,39 +747,22 @@ def download_file_segmented(
         with rt.lock:
             rt.worker_limit = max(1, min(new_limit, ceiling))
 
-    def _is_other_version(info: part_info) -> bool:
-        """whether an answer differs from the version in the .part file."""
+    def _remember(info: part_info) -> None:
+        """note the labels; during a download they decide nothing."""
         with rt.lock:
             if not rt.version_known:
-                if info.total not in (None, total):
+                if remote.differs_in_size(info):
                     # the size found first was wrong; one connection needs none
                     raise SegmentedUnsupported("the size of the file is not certain")
-                if info.has_version:
-                    state.etag, state.last_modified = info.etag, info.last_modified
+                remote.labels.extend(v for v in info.labels if v not in remote.labels)
                 rt.version_known = True
-                check.saved = state.info()
-                return False
-            saved = state.info()
-        if info.total in (None, total) and not info.has_version:
-            return False
-        if saved.matches(info):
-            check.saw_saved_version()
-            return False
-        return True
+            remote.remember(info)
 
-    def _is_replaced() -> bool | None:
-        """see version_check; ends this download when the file was replaced."""
-        with check_lock:
-            if stop.is_set():
-                return False
-            replaced = check.is_replaced()
-            if replaced:
-                stop.set()
-                raise remote_file_changed("the file changed on the server")
-            if not check.saved.has_version:
-                with rt.lock:
-                    state.etag = state.last_modified = None
-            return replaced
+    def _stop_if_resized() -> None:
+        info = _ask(remote)[0]
+        if info is not None and remote.differs_in_size(info):
+            stop.set()
+            raise remote_file_changed("the size of the file on the server has changed")
 
     def _download_one(seg_id: int) -> None:
         last_error: Exception | None = None
@@ -864,7 +804,7 @@ def download_file_segmented(
                     if response.status_code == 416:
                         if not rt.version_known:
                             raise SegmentedUnsupported("server refuses the ranges")
-                        _is_replaced()
+                        _stop_if_resized()
                     if response.status_code in (403, 404):
                         break
                     reason = classify_pressure(status=response.status_code)
@@ -886,7 +826,7 @@ def download_file_segmented(
                     dest.name,
                     info,
                     expected_size=expected_size,
-                    saved=state.info(),
+                    saved=remote,
                 ):
                     wrong = unexpected_page
                 elif is_much_smaller(info.total, total) and (
@@ -905,16 +845,13 @@ def download_file_segmented(
                 if response.status_code == 200 and (start > 0 or info.total is None):
                     # server ignored Range — not usable for segmented
                     raise SegmentedUnsupported("server ignored Range header")
-                if _is_other_version(info):
-                    last_error = RuntimeError("the server sends different versions")
+                if rt.version_known and remote.differs_in_size(info):
+                    last_error = RuntimeError("the server sends files of different sizes")
                     response.close()
-                    if _is_replaced() is None:
-                        if check.denied:
-                            break
-                        wait_retry(retry_delay(attempt), cancel)
-                    else:
-                        attempt -= 1  # another node may answer next time
+                    _stop_if_resized()
+                    wait_retry(retry_delay(attempt), cancel)
                     continue
+                _remember(info)
 
                 offset = start
                 try:
@@ -1075,7 +1012,7 @@ class SegmentedUnsupported(RuntimeError):
 
 
 class remote_file_changed(RuntimeError):
-    """the server started to send another version during the download."""
+    """the size of the file changed during the download."""
 
 
 # silence unused asdict lint when helpers grow

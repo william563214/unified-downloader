@@ -142,8 +142,6 @@ def probe_direct(
         if response.status_code == 404:
             raise RuntimeError(f"HTTP 404 for {url}")
 
-        from udl.download.segmented import stated_last_modified
-
         hdrs = {k: v for k, v in response.headers.items()}
         final_url = str(response.url or url)
         size = _size_from_headers(response.headers, response.status_code)
@@ -152,7 +150,7 @@ def probe_direct(
             accept_ranges = True
         content_type = (hdrs.get("Content-Type") or "").split(";")[0].strip() or None
         etag = hdrs.get("ETag") or hdrs.get("Etag")
-        last_modified = stated_last_modified(response.headers)
+        last_modified = hdrs.get("Last-Modified")
         name = filename_from_content_disposition(hdrs.get("Content-Disposition"))
         if not name:
             name = filename_from_url(final_url)

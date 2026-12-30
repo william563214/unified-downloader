@@ -52,14 +52,35 @@ servers = {
     "date differs by node": {"version": "L", "node": "L"},
     "W/ on HEAD only": {"version": "E", "weak_head": True},
     "no version": {"version": ""},
-    "new date every time": {"version": "L", "node": "now"},
+    "date of now": {"version": "L", "node": "now"},
+    "date of now, no Date": {"version": "L", "node": "now", "date": None},
+    "date of now, wrong time zone": {"version": "L", "node": "now + 8 h"},
+    "ETag of now": {"version": "E", "node": "second"},
     "new ETag every time": {"version": "E", "node": "random"},
+    "206 without total, new ETag": {"content_range": "star", "version": "E", "node": "random"},
+    "206 without Content-Range, new ETag": {
+        "content_range": None, "version": "E", "node": "random",
+    },
+    "short 206 without total, new ETag": {
+        "content_range": "star", "version": "E", "node": "random", "at_most": 3,
+    },
+    "just uploaded": {"version": "L", "node": "uploaded"},
+    "just uploaded, old Date": {"version": "L", "node": "uploaded", "date": "uploaded"},
     "limit with 503": {"limit": "503"},
     "limit with 429": {"limit": "429"},
     "limit, two nodes": {"limit": "503", "version": "E", "node": "E"},
+    "limit, four nodes": {"limit": "503", "version": "E", "node": "E", "nodes": 4},
 }
 # neither the size nor the version of the file can be seen while it is downloaded
 tells_nothing = "206 without total, no version"
+# other servers with the same answers to an error are enough
+few_answers = ("416", "503", "JSON with ETag")
+only_other_labels = {
+    "date of now", "date of now, no Date", "date of now, wrong time zone", "ETag of now",
+    "206 without total, new ETag", "206 without Content-Range, new ETag",
+    "short 206 without total, new ETag", "just uploaded", "just uploaded, old Date",
+    "limit, four nodes",
+}  # fmt: skip
 cannot_resume = {"no Range", "no length, no Range", "gzip"}
 
 # --- what goes wrong ---
@@ -80,9 +101,11 @@ answers = {
     "text with ETag": (200, {"Content-Type": "text/plain", "ETag": '"18-abc"'}, b"link expired"),
     "no type, with ETag": (200, {"ETag": '"18-abc"'}, b"link expired"),
     "disconnect": None,
-    "wrong part": None,  # a Range request gets bytes from another place
+    "earlier part": None,  # a Range request gets bytes from another place
+    "later part": None,
 }
-troubles = ["none", *answers, "pause", "new version", "drops"]
+other_parts = ("earlier part", "later part")
+troubles = ["none", *answers, "pause", "new version", "new version, pause", "drops"]
 pages = ("HTML", "JSON", "JSON with ETag", "text with ETag", "no type, with ETag")
 gives_up_at_once = {"403", "404"}
 
@@ -92,7 +115,14 @@ gives_up_at_once = {"403", "404"}
 moments = ["start", "midway", "resume", "blip"]
 
 
-def makes_sense(trouble, moment):
+def makes_sense(server, trouble, moment):
+    if server in only_other_labels and trouble in answers and trouble not in few_answers:
+        return False
+    if trouble == "new version, pause":
+        # only a server with one lasting label shows it afterwards
+        quirks = servers[server]
+        lasting = quirks.get("version") != "" and quirks.get("node", "uploaded") == "uploaded"
+        return moment == "midway" and lasting and server not in cannot_resume
     if trouble == "none":
         return moment in ("start", "resume")
     if trouble == "pause":
@@ -104,15 +134,36 @@ def makes_sense(trouble, moment):
     return True
 
 
+class fake_clock:
+    """the time of both sides; waiting only moves it on."""
+
+    def __init__(self):
+        self.ahead, self.lock = 0.0, threading.Lock()
+
+    def time(self):
+        return time.time() + self.ahead
+
+    def wait(self, seconds, cancel=None):
+        with self.lock:
+            self.ahead += seconds
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("cancelled")
+
+
+clock = fake_clock()
+
+
 class remote:
     """one file on one server."""
 
     def __init__(self, data, *, ranges=True, head=True, head_size=None, length=True, gzip=False,
                  content_range="full", version="EL", node="", weak_head=False,
-                 limit=None):  # fmt: skip
+                 limit=None, nodes=2, date="now", at_most=None):  # fmt: skip
         self.data, self.ranges, self.head, self.head_size = data, ranges, head, head_size
         self.length, self.gzip, self.content_range = length, gzip, content_range
         self.version, self.node, self.weak_head = version, node, weak_head
+        # at_most: a third of the file, for example, in one answer
+        self.nodes, self.date, self.at_most, self.born = nodes, date, at_most, clock.time()
         self.release, self.requests, self.saved = 1, 0, 0
         # after five answers one is refused; the wait after it gives two more
         self.limit, self.left = limit, 5
@@ -120,21 +171,26 @@ class remote:
         self.lock = threading.Lock()
         self.trouble, self.trouble_left = None, 0
         # until the client has half of the file, no answer is sent completely
-        self.at_half, self.cut = None, threading.Event()
+        self.at_half, self.cut, self.half = None, threading.Event(), len(data) // 2
 
     def labels(self, *, head):
-        node = self.requests % 2
+        node = self.requests % self.nodes
         found = {}
         if "E" in self.version:
             tag = f'"v{self.release}{node if self.node == "E" else ""}"'
             if self.node == "random":
                 tag = f'"{os.urandom(8).hex()}"'
+            elif self.node == "second":
+                tag = f'"{int(clock.time())}"'
             found["ETag"] = f"W/{tag}" if head and self.weak_head else tag
         if "L" in self.version:
             second = self.release * 2 + (node if self.node == "L" else 0)
             found["Last-Modified"] = f"Mon, 01 Jan 2024 00:00:{second:02} GMT"
-            if self.node == "now":
-                found["Last-Modified"] = formatdate(time.time() - self.requests % 4, usegmt=True)
+            if self.node.startswith("now"):
+                zone = 8 * 3600 if self.node == "now + 8 h" else 0
+                found["Last-Modified"] = formatdate(clock.time() + zone, usegmt=True)
+            elif self.node == "uploaded":
+                found["Last-Modified"] = formatdate(self.born + self.release, usegmt=True)
         return found
 
     def stated_size(self):
@@ -160,9 +216,9 @@ class remote:
         """called for every piece that the client is about to write."""
         with self.lock:
             self.saved += count
-            if self.at_half and self.saved >= len(self.data) // 2:
-                self.at_half()
-                self.at_half = None
+            if self.at_half and self.saved >= self.half:
+                call, self.at_half = self.at_half, None
+                call()
                 self.cut.set()
 
 
@@ -185,7 +241,7 @@ class handler(BaseHTTPRequestHandler):
         trouble = cell.take_trouble()
         if trouble == "disconnect":
             return
-        if trouble == "wrong part":
+        if trouble in other_parts:
             if self.headers.get("Range") in (None, "bytes=0-0"):
                 trouble = None
         elif trouble is not None:
@@ -208,11 +264,14 @@ class handler(BaseHTTPRequestHandler):
         wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
         if wanted and cell.ranges:
             begin, end = int(wanted[1]), min(int(wanted[2] or total), total - 1)
+            if cell.at_most:
+                end = min(end, begin + total // cell.at_most)
             if begin >= total:
                 self.start(416, {"Content-Length": 0})
                 return
-            if trouble == "wrong part":
-                begin = begin - 100 if begin >= 100 else begin + 100
+            if trouble in other_parts:
+                earlier = trouble == "earlier part" and begin >= 100
+                begin = begin - 100 if earlier else min(begin + 100, end)
             data, status = data[begin : end + 1], 206
             if cell.content_range:
                 shown = total if cell.content_range == "full" else "*"
@@ -223,7 +282,7 @@ class handler(BaseHTTPRequestHandler):
         chunked = status == 200 and not cell.length
         headers |= {"Transfer-Encoding": "chunked"} if chunked else {"Content-Length": len(data)}
         self.start(status, headers)
-        step, armed = max(64, total // 32), cell.at_half is not None
+        step, armed = max(64, total // 32), cell.at_half is not None and not cell.cut.is_set()
         for at in range(0, len(data), step):
             piece = data[at : at + step]
             if cell.drop_after and at >= cell.drop_after:
@@ -236,7 +295,11 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
 
     def start(self, status, headers):
-        self.send_response(status)
+        cell = self.server.cells.get(self.path.split("/")[1])
+        self.send_response_only(status)
+        if cell and cell.date:
+            sent = clock.time() if cell.date == "now" else cell.born
+            self.send_header("Date", formatdate(sent, usegmt=True))
         for name, value in {**headers, "Connection": "close"}.items():
             self.send_header(name, str(value))
         self.end_headers()
@@ -325,9 +388,15 @@ def play(base, cells, folder, key):
             cell.cancel.set()
         elif trouble == "new version":
             # without useful version info only another size can show it
-            labelled = cell.version and cell.node not in ("now", "random")
-            longer = 0 if labelled else size // 10
+            labelled = cell.version and cell.node in ("", "E", "L", "uploaded")
+            # and during a download the labels are not looked at
+            longer = 0 if labelled and moment == "resume" else size // 10
             cell.data, cell.release = os.urandom(size + longer), 2
+        elif trouble == "new version, pause":
+            # the first half stays; the run stops after more of the new version
+            cell.data, cell.release = os.urandom(size), 2
+            cell.saved = 0
+            cell.at_half, cell.half = cell.cancel.set, size // 5
         elif trouble == "drops":
             cell.drop_after = size // (3 * parts)
         elif trouble != "none":
@@ -367,17 +436,20 @@ def play(base, cells, folder, key):
         begin_trouble()
     cell.saved = 0
 
-    replaced = trouble == "new version"
+    replaced = trouble.startswith("new version")
     # an error page is saved when nothing is known about the file and its name says
-    # nothing either; a replaced file is mixed when the server gives no hint at all
+    # nothing either; a replaced file is mixed when the answers do not give the size
+    texts = pages if server == "no length" else ("text with ETag", "no type, with ETag")
     cannot_tell = (
-        moment == "start" and trouble in pages and server in ("HEAD size 0", "no length")
-    ) or (server == tells_nothing and replaced and moment == "midway" and connections == 8)
+        moment == "start" and trouble in texts and server in ("HEAD size 0", "no length")
+    ) or (replaced and moment == "midway" and (cell.content_range != "full" or not cell.length))
     # one connection may start over when it gets bytes from another place
-    starts_over = trouble == "wrong part" and parts == 1
+    starts_over = trouble in other_parts and parts == 1
     must_finish = trouble == "none" or (moment == "blip" and trouble not in gives_up_at_once)
     if trouble == "drops":
         must_finish = resumes
+    if trouble == "new version" and moment == "resume":
+        must_finish = bool(cell.version)
     failure = checked_run(
         "troubled run",
         must_finish=must_finish and not cell.limit,
@@ -400,9 +472,23 @@ def play(base, cells, folder, key):
         if last and "remove f.bin.part" not in last:
             wrong.append(f"next run: no advice in {last!r}")
     del cells[folder.name]
+    if failure and must_finish and cell.limit:
+        return "needs another run", wrong
     if failure is None:
         return "cannot tell" if cannot_tell else "done", wrong
     return "failed, kept" if resumes else "failed", wrong
+
+
+def play_fairly(base, cells, folder, key):
+    """a limit may hit the same segment too often, but not in most of the runs."""
+    outcome, wrong = play(base, cells, folder, key)
+    if outcome == "needs another run":
+        again = [play(base, cells, folder.with_name(f"{folder.name}-{i}"), key) for i in range(4)]
+        failed = 1 + sum(o == outcome for o, _ in again)
+        wrong += [problem for _, found in again for problem in found]
+        if failed > 2:
+            wrong.append(f"troubled run: {failed} of 5 did not finish")
+    return outcome, wrong
 
 
 # --- the table ---
@@ -416,13 +502,12 @@ def patch():
         record_pressure=lambda *_a: 8,
         record_success=lambda *_a: 8,
     )
-    clock = SimpleNamespace(
-        sleep=lambda _s: time.sleep(0.002), perf_counter=time.perf_counter, time=time.time
-    )
+    quick = SimpleNamespace(sleep=lambda _s: time.sleep(0.002), perf_counter=time.perf_counter)
     for module in (http, segmented):
         module.retry_delay = lambda *_a, **_k: 0
         module.global_tuner = lambda: tuner
-        module.time = clock
+        module.time = quick
+        module.wait_retry = clock.wait
     segmented.min_segment_bytes = 256
 
 
@@ -438,12 +523,12 @@ def play_all(server):
         for trouble, moment, connections, size in product(
             troubles, moments, (1, 8), (1_000, 16_000)
         )
-        if makes_sense(trouble, moment)
+        if makes_sense(server, trouble, moment)
     ]
     with TemporaryDirectory() as folder, ThreadPoolExecutor(8) as pool:
         results = list(
             pool.map(
-                lambda job: play(base, srv.cells, Path(folder, str(job[0])), job[1]),
+                lambda job: play_fairly(base, srv.cells, Path(folder, str(job[0])), job[1]),
                 enumerate(keys),
             )
         )

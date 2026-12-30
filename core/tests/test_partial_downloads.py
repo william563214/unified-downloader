@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -17,7 +18,7 @@ import requests
 
 from udl.download import http, segmented
 from udl.download.http import download_file, download_item, download_options
-from udl.download.partial import part_info
+from udl.download.partial import labels_of, part_info
 from udl.events import emitter
 from udl.extractors.direct import direct_extractor
 from udl.network import reset_global_tuner, retry_delay
@@ -73,7 +74,7 @@ class handler(BaseHTTPRequestHandler):
         partial = match is not None and srv.supports_range
         if partial:
             start, end = int(match[1]), int(match[2] or end)
-        if start > end:
+        if start > min(end, len(data) - 1):
             self.send_response(416)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -124,6 +125,7 @@ def no_backoff(monkeypatch):
 
     for module in (http, segmented):
         monkeypatch.setattr(module, "retry_delay", delay)
+    monkeypatch.setattr(segmented, "clock_step", 0)
 
 
 def fetch(server, dest, *, connections=1, retries=3, emit=None, **item):
@@ -165,7 +167,7 @@ def saved_segments(server, dest, *, done, etag=None):
         segmented.state_path_for(part),
         segmented.segment_state(
             total=size,
-            etag=etag,
+            labels=labels_of(etag, None),
             segments=[segmented.segment(id=0, start=0, end=size - 1, current=done)],
             next_id=1,
         ),
@@ -475,7 +477,54 @@ def test_part_with_an_etag_needs_one_in_the_answer(server, tmp_path, connections
     ],
 )
 def test_same_version_rule(saved, answer, same):
-    assert part_info(*saved).matches(part_info(*answer)) is same
+    first, second = (part_info(total, labels_of(*labels)) for total, *labels in (saved, answer))
+    assert first.matches(second) is same
+
+
+@pytest.mark.parametrize(
+    ("answers", "kept"),
+    [
+        ("AAA", "A"),
+        ("ABA", "AB"),  # two nodes
+        ("ABBB", "A"),  # replaced on the way: the next run must find out
+        ("ABCABC", "ABC"),
+        ("A" + "".join(map(chr, range(200, 300))), None),
+    ],
+)
+def test_which_labels_are_written_down(answers, kept):
+    info = part_info(9, ["A"])
+    for label in answers:
+        info.remember(part_info(9, [label]))
+    if kept is None:
+        assert len(info.labels) == 32
+    else:
+        assert "".join(info.labels) == kept
+
+
+def test_labels_without_use_stay_dropped():
+    info = part_info(9, [])
+    for label in "ABAB":
+        info.remember(part_info(9, [label]))
+    assert info.labels == []
+
+
+@pytest.mark.parametrize("connections", [1, 4])
+def test_state_files_of_older_versions_are_read(server, tmp_path, connections):
+    dest = tmp_path / "f.bin"
+    server.etag = 'W/"a"'
+    old = {"total": size, "etag": '"a"', "last_modified": None}
+    if connections == 1:
+        drop_midway(server, dest)
+        state = tmp_path / "f.bin.part.udl-part.json"
+    else:
+        saved_segments(server, dest, done=1_000_000)
+        state = tmp_path / "f.bin.part.udl-seg.json"
+        old = {**json.loads(state.read_text()), **old}
+        del old["labels"]
+    state.write_text(json.dumps(old))
+    fetch(server, dest, connections=connections)
+    assert dest.read_bytes() == server.data
+    assert len(server.ranges) == 1 and server.ranges[0].startswith(("bytes=458752-", "bytes=1000"))
 
 
 @pytest.mark.parametrize("connections", [1, 4])
@@ -503,37 +552,50 @@ def test_head_with_a_type_of_its_own_does_not_stop_a_resume(server, tmp_path):
     assert server.ranges == ["bytes=0-0", f"bytes=1000000-{size - 1}"]
 
 
-@pytest.mark.parametrize(
-    ("age", "date", "stated"),
-    [(0, True, False), (4, True, False), (60, True, True), (0, False, True)],
-)
-def test_the_time_of_the_answer_is_not_a_version(age, date, stated):
-    now = time.time()
-    headers = {"Last-Modified": formatdate(now - age, usegmt=True)}
-    if date:
-        headers["Date"] = formatdate(now, usegmt=True)
-    assert bool(segmented.stated_last_modified(headers)) is stated
+@pytest.mark.parametrize("connections", [1, 4])
+@pytest.mark.parametrize("cached", [False, True])
+def test_file_replaced_right_after_the_upload_is_not_mixed(server, tmp_path, connections, cached):
+    # started within seconds of the upload, or a cache repeats the Date of then
+    dest = tmp_path / "f.bin"
+    now = time.time() - (3 * 86400 if cached else 0)
+    server.headers = {"Last-Modified": formatdate(now - 2, usegmt=True)}
+    if cached:
+        server.headers["Date"] = formatdate(now, usegmt=True)
+    cancel = threading.Event()
+    if connections == 1:
+        drop_midway(server, dest)
+    else:
+        server.drop_after = 100_000
+        with pytest.raises(RuntimeError):
+            fetch(server, dest, connections=4, retries=1, cancel=cancel)
+        server.drop_after = None
+    assert progress(dest)
+    server.data = os.urandom(size)
+    server.headers["Last-Modified"] = formatdate(now + 1, usegmt=True)
+    fetch(server, dest, connections=connections)
+    assert dest.read_bytes() == server.data
 
 
-def test_resolving_ignores_the_time_of_the_answer(server):
-    server.headers = {"Last-Modified": formatdate(usegmt=True)}
-    result = direct_extractor().resolve(f"http://127.0.0.1:{server.server_port}/f.csv")
-    assert result.files[0].meta["last_modified"] is None
+@pytest.mark.parametrize("nodes", [2, 8, 20])
+def test_file_replaced_behind_many_nodes_is_noticed(server, check, nodes):
+    server.on_get = lambda: setattr(server, "etag", f'"new{random.randrange(nodes)}"')
+    assert check()[0] is True
 
 
 @pytest.fixture
 def check(server):
     """asks the server about a file that was saved with the ETag "old"."""
-    notes = []
 
     def make(total=size):
-        found = segmented.version_check(
-            requests.Session(), f"http://127.0.0.1:{server.server_port}/f.bin", "f.bin",
-            part_info(total, '"old"'), headers=None, timeout=5, cancel=None,
-            on_wait=notes.append,
-        )  # fmt: skip
-        found.notes = notes
-        return found
+        saved, notes = part_info(total, ['"old"']), []
+        session = requests.Session()
+        url = f"http://127.0.0.1:{server.server_port}/f.bin"
+
+        def ask(known):
+            return segmented.ask_remote(session, url, "f.bin", known, headers=None, timeout=5)
+
+        answer = segmented.is_replaced(ask, saved, part_info(), cancel=None, on_wait=notes.append)
+        return answer, saved, notes
 
     return make
 
@@ -541,7 +603,7 @@ def check(server):
 busy_answer = (429, {"Retry-After": "0"}, b"slow down")
 
 
-def test_version_check_goes_on_after_refusals(server, check):
+def test_question_about_the_version_goes_on_after_refusals(server, check):
     server.etag = '"new"'
 
     def refuse_every_third():
@@ -549,48 +611,71 @@ def test_version_check_goes_on_after_refusals(server, check):
             server.answers.append(busy_answer)
 
     server.on_get = refuse_every_third
-    asked = check()
-    assert asked.is_replaced() is True
-    assert len(server.ranges) == 16 + 7
-    assert asked.notes == ["HTTP 429: the host asked to wait 0 seconds before retrying"] * 7
+    replaced, _, notes = check()
+    assert replaced is True
+    assert len(server.ranges) == 17 + 8
+    assert notes == ["HTTP 429: the host asked to wait 0 seconds before retrying"] * 8
 
 
-def test_version_check_keeps_its_count_when_it_gives_up(server, check):
-    server.etag = '"new"'
-    server.on_get = lambda: len(server.ranges) == 10 and server.answers.extend([busy_answer] * 9)
-    asked = check()
-    assert asked.is_replaced() is None
-    server.ranges.clear()
-    server.on_get = None
-    assert asked.is_replaced() is True
-    assert len(server.ranges) == 16 - 9
+def test_question_ends_when_the_saved_label_comes_back(server, check):
+    server.on_get = lambda: setattr(server, "etag", '"new"' if len(server.ranges) < 5 else '"old"')
+    replaced, saved, _ = check()
+    assert replaced is False
+    assert len(server.ranges) == 5
+    assert saved.labels == ['"old"', '"new"']
 
 
-@pytest.mark.parametrize("status", [403, 404])
-def test_version_check_stops_when_denied(server, check, status):
-    server.answers = [(status, {}, b"no")] * 5
-    asked = check()
-    assert asked.is_replaced() is None
-    assert (asked.denied, len(server.answers)) == (status, 4)
+@pytest.mark.parametrize(("status", "requests_sent"), [(403, 1), (404, 1), (503, 8)])
+def test_question_without_an_answer_fails(server, check, status, requests_sent):
+    server.status = status
+    with pytest.raises(segmented.cannot_tell, match=str(status)):
+        check()
+    assert len(server.ranges) == requests_sent
 
 
-def test_version_check_does_not_count_error_texts(server, check):
+def test_error_texts_do_not_answer_the_question(server, check):
     text = {"Content-Type": "text/plain", "ETag": '"e"'}
     server.answers = [(200, text, b"link expired")] * 50
-    assert check().is_replaced() is None
+    with pytest.raises(segmented.cannot_tell):
+        check()
 
 
 @pytest.mark.parametrize("longer", [0, 1000])
 def test_labels_that_never_repeat_mean_nothing(server, check, longer):
     server.data += bytes(longer)
+    server.on_get = lambda: setattr(server, "etag", f'"{len(server.ranges)}"')
+    replaced, saved, _ = check()
+    assert replaced is bool(longer)
+    assert saved.labels == (['"old"'] if longer else [])
+    assert len(server.ranges) == (16 if longer else 32)
 
-    def new_etag():
-        server.etag = f'"{len(server.ranges)}"'
 
-    server.on_get = new_etag
-    asked = check()
-    assert asked.is_replaced() is bool(longer)
-    assert asked.saved.has_version is bool(longer)
+@pytest.mark.parametrize("connections", [1, 4])
+def test_file_that_became_smaller_starts_over(server, tmp_path, connections):
+    # the only request that is left gets 416
+    dest = tmp_path / "f.bin"
+    if connections == 1:
+        drop_midway(server, dest, at=22 * 65_536)
+    else:
+        saved_segments(server, dest, done=22 * 65_536)
+    small = os.urandom(size * 9 // 10)
+    server.on_get = lambda: setattr(server, "data", small)  # HEAD still had the old size
+    fetch(server, dest, connections=connections, expected_size=size)
+    assert dest.read_bytes() == small
+    assert server.ranges[1] == "bytes=0-0", "asked at once"
+
+
+@pytest.mark.parametrize("name", ["f.docx", "f.csv", "f.bin"])
+@pytest.mark.parametrize("connections", [1, 4])
+@pytest.mark.parametrize("kind", ["text/html", "application/json"])
+def test_page_is_refused_when_head_says_size_zero(server, tmp_path, name, connections, kind):
+    dest = tmp_path / name
+    head = (200, {"Accept-Ranges": "bytes"}, b"")
+    server.answers = [head] * (connections > 1)
+    server.answers += [(200, {"Content-Type": kind}, b"<html>please log in</html>")] * 9
+    with pytest.raises(RuntimeError, match="unexpected HTML or JSON"):
+        fetch(server, dest, connections=connections, expected_size=0)
+    assert not dest.exists()
 
 
 # --- multi-connection answers ---
@@ -617,22 +702,29 @@ def test_error_text_is_not_written_into_a_segment(server, tmp_path, answer):
     assert None not in server.ranges, "went on with several connections"
 
 
+@pytest.mark.parametrize("connections", [1, 4])
 @pytest.mark.parametrize("changes", [1, 100])
-def test_file_replaced_during_the_download_is_not_mixed(server, tmp_path, changes):
+def test_size_that_changes_during_the_download(server, tmp_path, changes, connections):
     dest = tmp_path / "f.mp4"
-    server.etag = '"v0"'
     lock, seen = threading.Lock(), []
+    server.drop_after = 300_000
 
-    def replace_at_third():
+    def replace():
         with lock:
             seen.append(1)
-            if len(seen) % 3 == 0 and len(seen) <= 3 * changes and len(seen) < 12:
-                server.data, server.etag = os.urandom(size), f'"v{len(seen)}"'
+            if len(seen) % 6 == 0 and len(seen) <= 6 * changes:
+                server.data = os.urandom(size + len(seen))
 
-    server.on_get = replace_at_third
-    fetch(server, dest, connections=4, retries=6)
-    assert dest.read_bytes() == server.data
-    assert files(tmp_path) == ["f.mp4"]
+    server.on_get = replace
+    if changes == 1:
+        fetch(server, dest, connections=connections, retries=20)
+        assert dest.read_bytes() == server.data
+        assert files(tmp_path) == ["f.mp4"]
+    else:
+        with pytest.raises(RuntimeError, match="size"):
+            fetch(server, dest, connections=connections, retries=20)
+        assert not dest.exists()
+        assert len(seen) < 60
 
 
 @pytest.mark.parametrize("connections", [1, 4])
