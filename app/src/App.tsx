@@ -34,7 +34,7 @@ import {
   skippedVideos,
   stoppedFile,
 } from "./jobTypes";
-import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
+import { jobToQueueRow, mergeQueueRows, restoredJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
   type AppSettings,
@@ -417,6 +417,8 @@ export default function App() {
   const startingRef = useRef(false);
   const resumedRef = useRef(false);
   const restoredRef = useRef(false);
+  /** jobs whose process ended before the queue was restored */
+  const exitedRef = useRef<Set<string>>(new Set());
   const jobsRef = useRef<JobRow[]>([]);
   const queuesRef = useRef<SchedulerStatus["queues"]>([]);
   queuesRef.current = schedulerStatus?.queues ?? [];
@@ -841,7 +843,7 @@ export default function App() {
             return {
               ...job,
               files: job.files.map((f) =>
-                fid && (f.id === fid || fid.startsWith(`${f.id}`))
+                fid && (f.id === fid || fid.startsWith(`${f.id}:`))
                   ? {
                       ...f,
                       status: "merging",
@@ -859,7 +861,7 @@ export default function App() {
               ...job,
               message: line.message ? String(line.message) : "解壓 ZIP 中…",
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "extracting",
@@ -885,7 +887,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "done",
@@ -911,7 +913,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "error",
@@ -1024,6 +1026,7 @@ export default function App() {
 
     void listen<{ job_id: string; code: number | null }>("udl-exit", (event) => {
       const { job_id, code } = event.payload;
+      if (!restoredRef.current) exitedRef.current.add(job_id);
       touchedRef.current.set(job_id, Date.now());
       // 0 / 1 / 130 were recorded by the core; anything else died before that
       if (
@@ -1268,16 +1271,14 @@ export default function App() {
           unfinished: true,
         });
         if (!Array.isArray(rows) || rows.length === 0) return;
+        const alive = await invoke<string[]>("running_jobs").catch(() => []);
+        // one that has ended meanwhile sends no further event
+        const running = new Set(alive.filter((id) => !exitedRef.current.has(id)));
         setJobs((prev) => {
           const existing = new Set(prev.map((j) => j.id));
           const restored = rows
             .filter((r) => r.url && r.output_dir && !existing.has(r.id))
-            .map((r) =>
-              queueRowToJob(
-                r,
-                r.status === "paused" ? "可繼續" : "應用重啟後自動恢復",
-              ),
-            );
+            .map((r) => restoredJob(r, running));
           return restored.length ? [...restored, ...prev] : prev;
         });
       } catch {

@@ -329,8 +329,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emit a JSON-lines resolve event (default: pretty JSON object)",
     )
     _add_network_args(p_resolve)
-    _add_gallerydl_args(p_resolve)
-    _add_ytdlp_args(p_resolve)
+    _add_gallerydl_args(p_resolve, download=True)
+    _add_ytdlp_args(p_resolve, download=True)
 
     p_probe = sub.add_parser(
         "probe",
@@ -388,8 +388,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="bilibili filter during expand-all: page range e.g. 1-5",
     )
     _add_network_args(p_probe)
-    _add_gallerydl_args(p_probe)
-    _add_ytdlp_args(p_probe)
+    _add_gallerydl_args(p_probe, download=True)
+    _add_ytdlp_args(p_probe, download=True)
 
     p_get = sub.add_parser("get", help="download a URL")
     p_get.add_argument("url", help="content URL")
@@ -1180,7 +1180,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     for p_iwara in add_iwara_parser(sub).choices.values():
         _add_network_args(p_iwara)
-    add_mega_parser(sub)
+    for p_mega in add_mega_parser(sub).choices.values():
+        _add_network_args(p_mega, download=True)
 
     p_bili = sub.add_parser("bili", help="Bilibili account login / session")
     bili_sub = p_bili.add_subparsers(dest="bili_command", required=True)

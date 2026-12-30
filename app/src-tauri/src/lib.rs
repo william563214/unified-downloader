@@ -2065,6 +2065,10 @@ async fn start_download(
     let job_id = job_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // a reloaded page starts its jobs again; the events of the first process reach it
+    if job_is_running(&app, &job_id) {
+        return Ok(job_id);
+    }
     let mut args = vec![
         "get".into(),
         url,
@@ -2387,6 +2391,12 @@ async fn start_download(
                     );
                 }
                 CommandEvent::Terminated(payload) => {
+                    // first, so a retry on this event does not find it still running
+                    if let Some(jobs) = app_handle.try_state::<JobState>() {
+                        if let Ok(mut map) = jobs.children.lock() {
+                            map.remove(&jid);
+                        }
+                    }
                     let _ = app_handle.emit(
                         "udl-exit",
                         serde_json::json!({
@@ -2394,11 +2404,6 @@ async fn start_download(
                             "code": payload.code,
                         }),
                     );
-                    if let Some(jobs) = app_handle.try_state::<JobState>() {
-                        if let Ok(mut map) = jobs.children.lock() {
-                            map.remove(&jid);
-                        }
-                    }
                     break;
                 }
                 CommandEvent::Error(err) => {
@@ -2426,6 +2431,17 @@ fn job_is_running(app: &AppHandle, job_id: &str) -> bool {
         .lock()
         .map(|map| map.contains_key(job_id))
         .unwrap_or(false)
+}
+
+/// The jobs whose process this app has: a reloaded page shows them as running.
+#[tauri::command]
+fn running_jobs(state: State<'_, JobState>) -> Result<Vec<String>, String> {
+    let map = state.children.lock().map_err(|e| e.to_string())?;
+    Ok(map
+        .keys()
+        .filter(|id| !id.starts_with(STREAM_JOB_PREFIX))
+        .cloned()
+        .collect())
 }
 
 /// Wait up to STOP_GRACE; true when every job has exited.
@@ -2555,6 +2571,33 @@ async fn queue_add(app: AppHandle, jobs: Vec<serde_json::Value>) -> Result<(), S
     Ok(())
 }
 
+#[cfg(unix)]
+fn terminate_group(pid: u32) {
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-TERM", "--", &format!("-{pid}")])
+        .status();
+}
+
+/// Only one MEGA preview is on screen, so the servers of earlier ones can go.
+/// SIGTERM lets the packaged core delete the files it has unpacked.
+fn stop_streams(app: &AppHandle) {
+    let mut streams = Vec::new();
+    if let Ok(mut map) = app.state::<JobState>().children.lock() {
+        let ids: Vec<String> = map
+            .keys()
+            .filter(|id| id.starts_with(STREAM_JOB_PREFIX))
+            .cloned()
+            .collect();
+        streams.extend(ids.iter().filter_map(|id| map.remove(id)));
+    }
+    for child in streams {
+        #[cfg(unix)]
+        terminate_group(child.pid());
+        #[cfg(not(unix))]
+        let _ = child.kill();
+    }
+}
+
 /// On quit: SIGTERM lets the core stop external tools and requeue the job for
 /// the next start. Windows has no SIGTERM; its job object kills the whole tree.
 fn stop_children_on_exit(app: &AppHandle) {
@@ -2565,10 +2608,8 @@ fn stop_children_on_exit(app: &AppHandle) {
             Ok(map) => map.values().map(|child| child.pid()).collect(),
             Err(_) => return,
         };
-        for pid in &groups {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-TERM", "--", &format!("-{pid}")])
-                .status();
+        for pid in groups {
+            terminate_group(pid);
         }
         let deadline = Instant::now() + EXIT_GRACE;
         while Instant::now() < deadline {
@@ -3858,6 +3899,7 @@ async fn mega_stream(
     state: State<'_, JobState>,
     url: String,
 ) -> Result<serde_json::Value, String> {
+    stop_streams(&app);
     // keep sidecar alive after returning URL so localhost decrypt stream stays up
     let mut args = vec![
         "mega".into(),
@@ -4237,6 +4279,7 @@ pub fn run() {
             gallerydl_sites,
             start_download,
             stop_downloads,
+            running_jobs,
             queue_set_status,
             queue_add,
             open_path,

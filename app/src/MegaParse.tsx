@@ -275,6 +275,7 @@ export default function MegaParse({ settings, output, onEnqueue }: Props) {
                           type="button"
                           className="ghost"
                           onClick={() => startPreview(node)}
+                          disabled={busy}
                         >
                           預覽
                         </button>
