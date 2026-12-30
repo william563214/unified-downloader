@@ -9,9 +9,11 @@ import os
 import re
 import threading
 import time
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 
 from udl.download import http, segmented
 from udl.download.http import download_file, download_item, download_options
@@ -491,20 +493,128 @@ def test_error_with_an_etag_is_not_a_new_version(server, tmp_path, connections):
     assert progress(dest) == before
 
 
+def test_head_with_a_type_of_its_own_does_not_stop_a_resume(server, tmp_path):
+    dest = tmp_path / "f.mp4"
+    saved_segments(server, dest, done=1_000_000)
+    html_head = {"Content-Type": "text/html", "Accept-Ranges": "bytes", "Content-Length": size}
+    server.answers = [(200, html_head, b"")]
+    fetch(server, dest, connections=4)
+    assert dest.read_bytes() == server.data
+    assert server.ranges == ["bytes=0-0", f"bytes=1000000-{size - 1}"]
+
+
+@pytest.mark.parametrize(
+    ("age", "date", "stated"),
+    [(0, True, False), (4, True, False), (60, True, True), (0, False, True)],
+)
+def test_the_time_of_the_answer_is_not_a_version(age, date, stated):
+    now = time.time()
+    headers = {"Last-Modified": formatdate(now - age, usegmt=True)}
+    if date:
+        headers["Date"] = formatdate(now, usegmt=True)
+    assert bool(segmented.stated_last_modified(headers)) is stated
+
+
+def test_resolving_ignores_the_time_of_the_answer(server):
+    server.headers = {"Last-Modified": formatdate(usegmt=True)}
+    result = direct_extractor().resolve(f"http://127.0.0.1:{server.server_port}/f.csv")
+    assert result.files[0].meta["last_modified"] is None
+
+
+@pytest.fixture
+def check(server):
+    """asks the server about a file that was saved with the ETag "old"."""
+    notes = []
+
+    def make(total=size):
+        found = segmented.version_check(
+            requests.Session(), f"http://127.0.0.1:{server.server_port}/f.bin", "f.bin",
+            part_info(total, '"old"'), headers=None, timeout=5, cancel=None,
+            on_wait=notes.append,
+        )  # fmt: skip
+        found.notes = notes
+        return found
+
+    return make
+
+
+busy_answer = (429, {"Retry-After": "0"}, b"slow down")
+
+
+def test_version_check_goes_on_after_refusals(server, check):
+    server.etag = '"new"'
+
+    def refuse_every_third():
+        if len(server.ranges) % 3 == 0:
+            server.answers.append(busy_answer)
+
+    server.on_get = refuse_every_third
+    asked = check()
+    assert asked.is_replaced() is True
+    assert len(server.ranges) == 16 + 7
+    assert asked.notes == ["HTTP 429: the host asked to wait 0 seconds before retrying"] * 7
+
+
+def test_version_check_keeps_its_count_when_it_gives_up(server, check):
+    server.etag = '"new"'
+    server.on_get = lambda: len(server.ranges) == 10 and server.answers.extend([busy_answer] * 9)
+    asked = check()
+    assert asked.is_replaced() is None
+    server.ranges.clear()
+    server.on_get = None
+    assert asked.is_replaced() is True
+    assert len(server.ranges) == 16 - 9
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_version_check_stops_when_denied(server, check, status):
+    server.answers = [(status, {}, b"no")] * 5
+    asked = check()
+    assert asked.is_replaced() is None
+    assert (asked.denied, len(server.answers)) == (status, 4)
+
+
+def test_version_check_does_not_count_error_texts(server, check):
+    text = {"Content-Type": "text/plain", "ETag": '"e"'}
+    server.answers = [(200, text, b"link expired")] * 50
+    assert check().is_replaced() is None
+
+
+@pytest.mark.parametrize("longer", [0, 1000])
+def test_labels_that_never_repeat_mean_nothing(server, check, longer):
+    server.data += bytes(longer)
+
+    def new_etag():
+        server.etag = f'"{len(server.ranges)}"'
+
+    server.on_get = new_etag
+    asked = check()
+    assert asked.is_replaced() is bool(longer)
+    assert asked.saved.has_version is bool(longer)
+
+
 # --- multi-connection answers ---
 
 
-def test_error_text_is_not_written_into_a_segment(server, tmp_path):
+text_error = (200, {"Content-Type": "text/plain", "ETag": '"e"'}, b"too many connections")
+
+
+@pytest.mark.parametrize("answer", [json_error, text_error], ids=["json", "text"])
+def test_error_text_is_not_written_into_a_segment(server, tmp_path, answer):
     dest = tmp_path / "f.mp4"
     armed = [True]
 
     def first_get():
-        if armed.pop() if armed else False:
-            server.answers.append(json_error)
+        if armed:
+            armed.clear()
+            server.answers.append(answer)
+        else:
+            time.sleep(0.2)  # the error comes before any part of the file
 
     server.on_get = first_get
     fetch(server, dest, connections=4)
     assert dest.read_bytes() == server.data
+    assert None not in server.ranges, "went on with several connections"
 
 
 @pytest.mark.parametrize("changes", [1, 100])

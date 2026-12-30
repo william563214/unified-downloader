@@ -18,9 +18,13 @@ import re
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
+from multiprocessing import get_context
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +52,11 @@ servers = {
     "date differs by node": {"version": "L", "node": "L"},
     "W/ on HEAD only": {"version": "E", "weak_head": True},
     "no version": {"version": ""},
+    "new date every time": {"version": "L", "node": "now"},
+    "new ETag every time": {"version": "E", "node": "random"},
+    "limit with 503": {"limit": "503"},
+    "limit with 429": {"limit": "429"},
+    "limit, two nodes": {"limit": "503", "version": "E", "node": "E"},
 }
 # neither the size nor the version of the file can be seen while it is downloaded
 tells_nothing = "206 without total, no version"
@@ -62,18 +71,22 @@ answers = {
     "403": (403, {}, b"no"),
     "404": (404, {}, b"no"),
     "416": (416, {}, b""),
-    "429": (429, {}, b"slow down"),
+    "429": (429, {"Retry-After": "5"}, b"slow down"),
     "500": (500, {}, b"oops"),
     "503": (503, {}, b"busy"),
     "HTML": (200, {"Content-Type": "text/html"}, page),
     "JSON": (200, json_type, error),
     "JSON with ETag": (200, {**json_type, "ETag": 'W/"18-abc"'}, error),
+    "text with ETag": (200, {"Content-Type": "text/plain", "ETag": '"18-abc"'}, b"link expired"),
+    "no type, with ETag": (200, {"ETag": '"18-abc"'}, b"link expired"),
     "disconnect": None,
+    "wrong part": None,  # a Range request gets bytes from another place
 }
-troubles = ["none", *answers, "pause", "new version"]
-pages = ("HTML", "JSON", "JSON with ETag")
+troubles = ["none", *answers, "pause", "new version", "drops"]
+pages = ("HTML", "JSON", "JSON with ETag", "text with ETag", "no type, with ETag")
 gives_up_at_once = {"403", "404"}
 
+# drops: every connection is lost after a third of what was asked for, more or less
 # start: from the first request; midway: once half was sent; resume: after a pause,
 # until the run ends; blip: after a pause, for two requests
 moments = ["start", "midway", "resume", "blip"]
@@ -86,6 +99,8 @@ def makes_sense(trouble, moment):
         return moment == "midway"
     if trouble == "new version":
         return moment in ("midway", "resume")
+    if trouble == "drops":
+        return moment in ("start", "resume")
     return True
 
 
@@ -93,11 +108,15 @@ class remote:
     """one file on one server."""
 
     def __init__(self, data, *, ranges=True, head=True, head_size=None, length=True, gzip=False,
-                 content_range="full", version="EL", node="", weak_head=False):  # fmt: skip
+                 content_range="full", version="EL", node="", weak_head=False,
+                 limit=None):  # fmt: skip
         self.data, self.ranges, self.head, self.head_size = data, ranges, head, head_size
         self.length, self.gzip, self.content_range = length, gzip, content_range
         self.version, self.node, self.weak_head = version, node, weak_head
         self.release, self.requests, self.saved = 1, 0, 0
+        # after five answers one is refused; the wait after it gives two more
+        self.limit, self.left = limit, 5
+        self.drop_after = None
         self.lock = threading.Lock()
         self.trouble, self.trouble_left = None, 0
         # until the client has half of the file, no answer is sent completely
@@ -107,11 +126,15 @@ class remote:
         node = self.requests % 2
         found = {}
         if "E" in self.version:
-            tag = f'"v{self.release}{node if "E" in self.node else ""}"'
+            tag = f'"v{self.release}{node if self.node == "E" else ""}"'
+            if self.node == "random":
+                tag = f'"{os.urandom(8).hex()}"'
             found["ETag"] = f"W/{tag}" if head and self.weak_head else tag
         if "L" in self.version:
-            second = self.release * 2 + (node if "L" in self.node else 0)
+            second = self.release * 2 + (node if self.node == "L" else 0)
             found["Last-Modified"] = f"Mon, 01 Jan 2024 00:00:{second:02} GMT"
+            if self.node == "now":
+                found["Last-Modified"] = formatdate(time.time() - self.requests % 4, usegmt=True)
         return found
 
     def stated_size(self):
@@ -123,7 +146,13 @@ class remote:
         with self.lock:
             self.requests += 1
             if self.trouble is None or self.trouble_left <= 0:
-                return None
+                if self.limit is None:
+                    return None
+                self.left -= 1
+                if self.left >= 0:
+                    return None
+                self.left = 2
+                return self.limit
             self.trouble_left -= 1
             return self.trouble
 
@@ -156,7 +185,10 @@ class handler(BaseHTTPRequestHandler):
         trouble = cell.take_trouble()
         if trouble == "disconnect":
             return
-        if trouble is not None:
+        if trouble == "wrong part":
+            if self.headers.get("Range") in (None, "bytes=0-0"):
+                trouble = None
+        elif trouble is not None:
             status, headers, body = answers[trouble]
             self.start(status, {**headers, "Content-Length": len(body)})
             if not head:
@@ -179,6 +211,8 @@ class handler(BaseHTTPRequestHandler):
             if begin >= total:
                 self.start(416, {"Content-Length": 0})
                 return
+            if trouble == "wrong part":
+                begin = begin - 100 if begin >= 100 else begin + 100
             data, status = data[begin : end + 1], 206
             if cell.content_range:
                 shown = total if cell.content_range == "full" else "*"
@@ -192,6 +226,8 @@ class handler(BaseHTTPRequestHandler):
         step, armed = max(64, total // 32), cell.at_half is not None
         for at in range(0, len(data), step):
             piece = data[at : at + step]
+            if cell.drop_after and at >= cell.drop_after:
+                return
             if armed and (at + step >= len(data) or cell.cut.is_set()):
                 cell.cut.wait(5)
                 return
@@ -277,15 +313,23 @@ def play(base, cells, folder, key):
     folder.mkdir()
     cells[folder.name] = cell
     dest, wrong = folder / "f.bin", []
+    if not cell.length or cell.head_size is not None:
+        parts = 1  # the size is not known first
+    else:
+        # segments have at least 256 bytes, see patch
+        parts = max(1, min(connections, size // 256))
     resumes = server not in cannot_resume
 
     def begin_trouble():
         if trouble == "pause":
             cell.cancel.set()
         elif trouble == "new version":
-            # without version info only another size can show it
-            longer = 0 if cell.version else size // 10
+            # without useful version info only another size can show it
+            labelled = cell.version and cell.node not in ("now", "random")
+            longer = 0 if labelled else size // 10
             cell.data, cell.release = os.urandom(size + longer), 2
+        elif trouble == "drops":
+            cell.drop_after = size // (3 * parts)
         elif trouble != "none":
             cell.trouble = trouble
             cell.trouble_left = 2 if moment == "blip" else 10**9
@@ -329,20 +373,30 @@ def play(base, cells, folder, key):
     cannot_tell = (
         moment == "start" and trouble in pages and server in ("HEAD size 0", "no length")
     ) or (server == tells_nothing and replaced and moment == "midway" and connections == 8)
+    # one connection may start over when it gets bytes from another place
+    starts_over = trouble == "wrong part" and parts == 1
+    must_finish = trouble == "none" or (moment == "blip" and trouble not in gives_up_at_once)
+    if trouble == "drops":
+        must_finish = resumes
     failure = checked_run(
         "troubled run",
-        must_finish=trouble == "none" or (moment == "blip" and trouble not in gives_up_at_once),
-        only_the_rest=resumes and not replaced,
+        must_finish=must_finish and not cell.limit,
+        only_the_rest=resumes and not replaced and not starts_over,
     )
     if moment == "midway" and failure and resumes and not replaced and not progress(dest):
         wrong.append("troubled run: nothing was kept")
     if failure:
-        cell.trouble, cell.at_half = None, None
+        cell.trouble, cell.at_half, cell.drop_after = None, None, None
         # a new size without version info could also be an error text
         unclear = replaced and not cell.version and (not resumes or server == tells_nothing)
-        last = checked_run(
-            "next run", must_finish=not unclear, only_the_rest=resumes and not replaced
-        )
+        for tries_left in reversed(range(4 if cell.limit else 1)):
+            last = checked_run(
+                "next run",
+                must_finish=not unclear and not tries_left,
+                only_the_rest=resumes and not replaced,
+            )
+            if last is None:
+                break
         if last and "remove f.bin.part" not in last:
             wrong.append(f"next run: no advice in {last!r}")
     del cells[folder.name]
@@ -354,18 +408,7 @@ def play(base, cells, folder, key):
 # --- the table ---
 
 
-@pytest.fixture(scope="module")
-def base_url():
-    srv = quiet_server(("127.0.0.1", 0), handler)
-    srv.cells = {}
-    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
-    yield f"http://127.0.0.1:{srv.server_port}", srv.cells
-    srv.shutdown()
-    srv.server_close()
-
-
-@pytest.fixture
-def no_waiting(monkeypatch):
+def patch():
     """no backoff, small segments, and no limits shared between the cells."""
     tuner = SimpleNamespace(
         configure=lambda *_a, **_k: None,
@@ -377,17 +420,19 @@ def no_waiting(monkeypatch):
         sleep=lambda _s: time.sleep(0.002), perf_counter=time.perf_counter, time=time.time
     )
     for module in (http, segmented):
-        monkeypatch.setattr(module, "retry_delay", lambda *_a, **_k: 0)
-        monkeypatch.setattr(module, "global_tuner", lambda: tuner)
-        monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(segmented, "min_segment_bytes", 256)
+        module.retry_delay = lambda *_a, **_k: 0
+        module.global_tuner = lambda: tuner
+        module.time = clock
+    segmented.min_segment_bytes = 256
 
 
-report: dict[str, str] = {}
-
-
-@pytest.mark.parametrize("server", servers)
-def test_no_combination_loses_or_mixes_data(server, base_url, no_waiting, tmp_path):
+def play_all(server):
+    """every cell of one server; runs in a process of its own."""
+    patch()
+    srv = quiet_server(("127.0.0.1", 0), handler)
+    srv.cells = {}
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
     keys = [
         (server, trouble, moment, connections, size)
         for trouble, moment, connections, size in product(
@@ -395,24 +440,39 @@ def test_no_combination_loses_or_mixes_data(server, base_url, no_waiting, tmp_pa
         )
         if makes_sense(trouble, moment)
     ]
-    base, cells = base_url
-    number = list(servers).index(server)
-    with ThreadPoolExecutor(8) as pool:
+    with TemporaryDirectory() as folder, ThreadPoolExecutor(8) as pool:
         results = list(
             pool.map(
-                lambda job: play(base, cells, tmp_path / f"{number}-{job[0]}", job[1]),
+                lambda job: play(base, srv.cells, Path(folder, str(job[0])), job[1]),
                 enumerate(keys),
             )
         )
-    broken = [
-        f"{key[1:]}: {problem}"
-        for key, (_, wrong) in zip(keys, results, strict=True)
-        for problem in wrong
-    ]
+    srv.shutdown()
+    srv.server_close()
+    return list(zip(keys, results, strict=True))
+
+
+@pytest.fixture(scope="module")
+def tables(request):
+    cells = [i for i in request.session.items if i.module is request.module]
+    names = [i.callspec.params["server"] for i in cells]
+    # spawn: the test process has threads. The patches stay in these processes.
+    workers = min(4, os.cpu_count() or 1)
+    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+        yield {name: pool.submit(play_all, name) for name in names}
+
+
+report: dict[str, str] = {}
+
+
+@pytest.mark.parametrize("server", servers)
+def test_no_combination_loses_or_mixes_data(server, tables):
+    table = tables[server].result(timeout=300)
+    broken = [f"{key[1:]}: {problem}" for key, (_, wrong) in table for problem in wrong]
     if target := os.environ.get("UDL_MATRIX_REPORT"):
-        for key, (outcome, wrong) in zip(keys, results, strict=True):
+        for key, (outcome, wrong) in table:
             report[json.dumps(key)] = "; ".join([outcome, *wrong])
         with open(target, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=0)
     kinds = Counter(b.partition(": ")[2][:60] for b in broken)
-    assert not broken, "\n".join([f"{len(broken)} of {len(keys)}", str(kinds), *broken[:40]])
+    assert not broken, "\n".join([f"{len(broken)} of {len(table)}", str(kinds), *broken[:40]])

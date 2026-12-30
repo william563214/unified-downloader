@@ -277,14 +277,16 @@ def _refusal(
     saved: part_info | None,
     *,
     expected_size: int | None,
+    saved_bytes: int,
     part_is_useless: bool,
 ) -> str | None:
     """why a 200 must not replace the saved part, or None when it is the file."""
     got = "an unknown number of" if info.total is None else info.total
     if saved is None or saved.total is None:
         # sites may give a rounded or wrong size: only an error text is refused
-        if is_much_smaller(info.total, expected_size) and is_text_answer(response.headers):
-            return f"the server sent {got} bytes instead of {expected_size}"
+        wanted = max(expected_size or 0, saved_bytes)
+        if is_much_smaller(info.total, wanted) and is_text_answer(response.headers):
+            return f"the server sent {got} bytes instead of {wanted}"
         return None
     if saved.matches(info) or (
         info.total is not None
@@ -397,9 +399,20 @@ def download_file(
                 raise
 
     def _version_check(saved: part_info) -> version_check:
+        def _announce(message: str) -> None:
+            if emit:
+                emit.progress(
+                    job=job_id,
+                    file=item.file_id,
+                    bytes=tmp.stat().st_size,
+                    total=expected_size,
+                    bps=0,
+                    message=message,
+                )
+
         return version_check(
-            session, item.url, dest.name, saved,
-            headers=item.headers, timeout=opts.timeout, cancel=cancel,
+            session, item.url, dest.name, saved, headers=item.headers,
+            timeout=opts.timeout, cancel=cancel, on_wait=_announce,
         )  # fmt: skip
 
     last_error: Exception | None = None
@@ -504,6 +517,9 @@ def download_file(
                             response.close()
                             replaced = check.is_replaced()
                             if replaced is None:
+                                if check.denied:
+                                    last_error = RuntimeError(f"HTTP {check.denied}")
+                                    break
                                 last_error = RuntimeError(
                                     f"the server sends different versions{hint}"
                                 )
@@ -511,7 +527,11 @@ def download_file(
                                 attempt += 1
                             elif replaced:
                                 from_start = True
+                            elif not check.saved.has_version:
+                                save_part_info(tmp, check.saved)
                             continue
+                        if check is not None:
+                            check.saw_saved_version()
                         info = resumed
 
                     if status == 200:
@@ -520,6 +540,7 @@ def download_file(
                             info,
                             saved,
                             expected_size=expected_size,
+                            saved_bytes=tmp.stat().st_size if saved else 0,
                             part_is_useless=from_start,
                         )
                         if problem is not None:
