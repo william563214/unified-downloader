@@ -4914,7 +4914,8 @@ export default function App() {
 
             <h3>自動解壓 ZIP</h3>
             <p className="hint">
-              下載完成且校驗／掃毒通過後，可自動解壓 .zip（或 ZIP magic）。預設關閉；含
+              下載完成且校驗／掃毒通過後，可自動解壓 .zip，以及檔名看不出類型（沒有副檔名、.bin、
+              .php 等）但內容是 ZIP 的檔案（.docx、.epub、.apk、.cbz 等不會解壓）。預設關閉；含
               zip-slip／symlink／zip bomb 防護。加密 ZIP 依有序密碼表嘗試（僅
               stdlib zipfile 支援的 ZipCrypto／AES）；全部失敗標記 needs_password。
             </p>

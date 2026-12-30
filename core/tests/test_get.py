@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import struct
 import threading
 import time
 import zipfile
@@ -108,6 +110,51 @@ def test_move_template_runs_after_the_download(site, get):
     _root, base = site
     code, _events, files = get(f"{base}/clip.mp4", rules={"move_template": "Moved/{name}.{ext}"})
     assert (code, files) == (0, ["Moved/clip.mp4"])
+
+
+def test_zip_deleted_after_extraction_does_not_fail_the_job(site, get):
+    _root, base = site
+    code, events, files = get(
+        f"{base}/pack.zip",
+        "--auto-extract",
+        "--extract-delete-zip",
+        "--exec-cmd",
+        "no-such-program {path}",
+        rules={"move_template": "{title}.{ext}"},
+    )
+    assert (code, len(files)) == (0, 1)
+    assert "error" not in {e["ev"] for e in events}
+
+
+def test_checksum_after_extraction_and_deletion_still_counts(site, get):
+    root, base = site
+    args = ["--auto-extract", "--extract-delete-zip", "--pp-order", "extract,checksum,av"]
+    code, _events, files = get(f"{base}/pack.zip", "--sha256", "0" * 64, *args)
+    assert code != 0
+    assert "pack.zip" in files
+    digest = hashlib.sha256((root / "pack.zip").read_bytes()).hexdigest()
+    code, _events, files = get(f"{base}/pack.zip", "--sha256", digest, *args)
+    # the kept archive is still there, the second download is not
+    assert (code, files) == (0, ["pack (1)/初音.txt", "pack.zip", "pack/初音.txt"])
+
+
+def test_a_damaged_archive_ends_with_a_reason(site, get, tmp_path):
+    root, base = site
+    data = (root / "pack.zip").read_bytes()
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 0, 2)
+    (root / "download").write_bytes(data[:-22] + locator + data[-22:])
+    code, events, files = get(f"{base}/download", "--auto-extract")
+    assert (code, files) == (1, ["download"])
+    assert "error" in {e["ev"] for e in events}
+    conn = sqlite3.connect(tmp_path / "t.sqlite3")
+    assert conn.execute("select status, error_message from queue_jobs").fetchall() == [
+        ("error", "not a valid zip archive")
+    ]
+    assert conn.execute("select status from history_jobs").fetchall() == [("error",)]
+    assert conn.execute("select name, status from history_files").fetchall() == [
+        ("download", "error")
+    ]
+    conn.close()
 
 
 def test_db_option_leaves_the_default_store_alone(site, get, private_store):
