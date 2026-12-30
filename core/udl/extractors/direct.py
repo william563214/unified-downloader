@@ -244,7 +244,7 @@ class direct_extractor(extractor):
             },
         )
         file = extracted_file(
-            url=final_url,
+            url=url,  # a redirect may lead to another host each time
             name=name,
             size=size_int,
             meta={

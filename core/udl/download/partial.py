@@ -8,6 +8,7 @@ a state file without its ``.part`` (or the other way round) mixes contents.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,15 @@ def labels_of(etag: str | None, last_modified: str | None) -> list[str]:
     return [v for v in ((etag or "").strip().removeprefix("W/"), last_modified) if v]
 
 
+def same_version(known: list[str], other: list[str]) -> bool:
+    """whether the labels have one in common; ETags count more than dates."""
+    # a date ends in GMT; it may stay the same when the file is replaced
+    tags = [{v for v in side if not v.endswith(" GMT")} for side in (known, other)]
+    if all(tags):
+        return not tags[0].isdisjoint(tags[1])
+    return not set(known).isdisjoint(other)
+
+
 def saved_labels(data: dict[str, Any]) -> list[str]:
     """the labels in a state file; older ones have a single ETag and date."""
     if "labels" in data:
@@ -49,6 +59,7 @@ class part_info:
     total: int | None = None
     labels: list[str] = field(default_factory=list)
     _latest: list[str] = field(default_factory=list, compare=False, repr=False)
+    _latest_since: float = field(default=0.0, compare=False, repr=False)
 
     def differs_in_size(self, other: part_info) -> bool:
         return None not in (self.total, other.total) and self.total != other.total
@@ -58,22 +69,27 @@ class part_info:
         if self.differs_in_size(other):
             return False
         if self.labels:
-            return not set(self.labels).isdisjoint(other.labels)
+            return same_version(self.labels, other.labels)
         return None not in (self.total, other.total)
 
-    def remember(self, other: part_info) -> None:
+    def remember(self, other: part_info, asked: float | None = None) -> None:
         """write down the labels of an answer once a different answer follows it.
 
         So the last label is missing when the file was replaced on the way, and the
         next run finds out. No labels at all means that they are of no use.
+        ``asked`` is when the request was sent: a known version that was asked for
+        before the latest answer came does not follow it, it is only late.
         """
+        known = same_version(self.labels, other.labels)
+        if asked is not None and asked < self._latest_since and known:
+            return
+        if same_version(self._latest, other.labels):
+            return
         latest, self._latest = self._latest, other.labels
-        if (
-            self.labels
-            and set(self.labels).isdisjoint(latest)
-            and set(latest).isdisjoint(other.labels)
-        ):
-            self.labels.extend(latest[: max_labels - len(self.labels)])
+        self._latest_since = time.perf_counter()
+        if self.labels and not same_version(self.labels, latest):
+            new = [v for v in latest if v not in self.labels]
+            self.labels.extend(new[: max_labels - len(self.labels)])
 
 
 def _beside(path: Path, suffix: str) -> Path:

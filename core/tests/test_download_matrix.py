@@ -31,6 +31,7 @@ import pytest
 
 from udl.download import http, segmented
 from udl.download.http import download_file, download_item, download_options
+from udl.extractors.direct import direct_extractor
 
 # --- the servers ---
 
@@ -64,6 +65,15 @@ servers = {
     "short 206 without total, new ETag": {
         "content_range": "star", "version": "E", "node": "random", "at_most": 3,
     },
+    "short answers": {"at_most": 12},
+    "HTML type, no total": {"content_range": "star", "version": "", "kind": "text/html"},
+    "HTML type, no total, four nodes": {
+        "content_range": "star", "version": "E", "node": "E", "nodes": 4, "kind": "text/html",
+    },
+    "no size, no version": {"length": False, "content_range": "star", "version": ""},
+    "new ETag, same date": {"node": "same date"},
+    "redirect to four hosts": {"version": "E", "node": "E", "nodes": 4, "redirects": True},
+    "keeps growing": {"version": "", "grows": True},
     "just uploaded": {"version": "L", "node": "uploaded"},
     "just uploaded, old Date": {"version": "L", "node": "uploaded", "date": "uploaded"},
     "limit with 503": {"limit": "503"},
@@ -72,16 +82,20 @@ servers = {
     "limit, four nodes": {"limit": "503", "version": "E", "node": "E", "nodes": 4},
 }
 # neither the size nor the version of the file can be seen while it is downloaded
-tells_nothing = "206 without total, no version"
+tells_nothing = {"206 without total, no version", "HTML type, no total", "no size, no version"}
 # other servers with the same answers to an error are enough
 few_answers = ("416", "503", "JSON with ETag")
 only_other_labels = {
     "date of now", "date of now, no Date", "date of now, wrong time zone", "ETag of now",
     "206 without total, new ETag", "206 without Content-Range, new ETag",
     "short 206 without total, new ETag", "just uploaded", "just uploaded, old Date",
-    "limit, four nodes",
+    "limit, four nodes", "short answers", "HTML type, no total",
+    "HTML type, no total, four nodes", "no size, no version", "new ETag, same date",
+    "redirect to four hosts",
 }  # fmt: skip
-cannot_resume = {"no Range", "no length, no Range", "gzip"}
+cannot_resume = {
+    "no Range", "no length, no Range", "gzip", "no size, no version", "keeps growing",
+}  # fmt: skip
 
 # --- what goes wrong ---
 
@@ -100,13 +114,22 @@ answers = {
     "JSON with ETag": (200, {**json_type, "ETag": 'W/"18-abc"'}, error),
     "text with ETag": (200, {"Content-Type": "text/plain", "ETag": '"18-abc"'}, b"link expired"),
     "no type, with ETag": (200, {"ETag": '"18-abc"'}, b"link expired"),
+    "HTML, chunked": (200, {"Content-Type": "text/html", "Transfer-Encoding": "chunked"}, page),
+    "HTML, gzip": (200, {"Content-Type": "text/html", "Content-Encoding": "gzip"}, page),
+    "JSON, chunked": (200, {**json_type, "Transfer-Encoding": "chunked"}, error),
+    "JSON, gzip": (200, {**json_type, "Content-Encoding": "gzip"}, error),
     "disconnect": None,
     "earlier part": None,  # a Range request gets bytes from another place
     "later part": None,
 }
 other_parts = ("earlier part", "later part")
-troubles = ["none", *answers, "pause", "new version", "new version, pause", "drops"]
-pages = ("HTML", "JSON", "JSON with ETag", "text with ETag", "no type, with ETag")
+troubles = [
+    "none", *answers, "pause", "new version", "new version, pause", "smaller version", "drops",
+]  # fmt: skip
+without_length = ("HTML, chunked", "HTML, gzip", "JSON, chunked", "JSON, gzip")
+pages = (
+    "HTML", "JSON", "JSON with ETag", "text with ETag", "no type, with ETag", *without_length,
+)  # fmt: skip
 gives_up_at_once = {"403", "404"}
 
 # drops: every connection is lost after a third of what was asked for, more or less
@@ -116,6 +139,13 @@ moments = ["start", "midway", "resume", "blip"]
 
 
 def makes_sense(server, trouble, moment):
+    if server == "keeps growing":
+        return trouble == "none"
+    if trouble in without_length and server not in ("normal", "HEAD size 0", "no length"):
+        return False
+    if trouble == "smaller version":
+        # one connection sees the new size only at the end
+        return moment == "resume" and servers[server].get("content_range", 0) in (0, "star")
     if server in only_other_labels and trouble in answers and trouble not in few_answers:
         return False
     if trouble == "new version, pause":
@@ -158,23 +188,25 @@ class remote:
 
     def __init__(self, data, *, ranges=True, head=True, head_size=None, length=True, gzip=False,
                  content_range="full", version="EL", node="", weak_head=False,
-                 limit=None, nodes=2, date="now", at_most=None):  # fmt: skip
+                 limit=None, nodes=2, date="now", at_most=None,
+                 kind="application/octet-stream", redirects=False, grows=False):  # fmt: skip
         self.data, self.ranges, self.head, self.head_size = data, ranges, head, head_size
         self.length, self.gzip, self.content_range = length, gzip, content_range
         self.version, self.node, self.weak_head = version, node, weak_head
         # at_most: a third of the file, for example, in one answer
         self.nodes, self.date, self.at_most, self.born = nodes, date, at_most, clock.time()
-        self.release, self.requests, self.saved = 1, 0, 0
+        self.kind, self.redirects, self.grows = kind, redirects, grows
+        self.release, self.requests, self.saved, self.saved_at_head = 1, 0, 0, 0
         # after five answers one is refused; the wait after it gives two more
         self.limit, self.left = limit, 5
-        self.drop_after = None
+        self.drop_after, self.hosts_used = None, 0
         self.lock = threading.Lock()
         self.trouble, self.trouble_left = None, 0
         # until the client has half of the file, no answer is sent completely
         self.at_half, self.cut, self.half = None, threading.Event(), len(data) // 2
 
-    def labels(self, *, head):
-        node = self.requests % self.nodes
+    def labels(self, *, head, host=None):
+        node = self.requests % self.nodes if host is None else host
         found = {}
         if "E" in self.version:
             tag = f'"v{self.release}{node if self.node == "E" else ""}"'
@@ -184,7 +216,8 @@ class remote:
                 tag = f'"{int(clock.time())}"'
             found["ETag"] = f"W/{tag}" if head and self.weak_head else tag
         if "L" in self.version:
-            second = self.release * 2 + (node if self.node == "L" else 0)
+            release = 1 if self.node == "same date" else self.release
+            second = release * 2 + (node if self.node == "L" else 0)
             found["Last-Modified"] = f"Mon, 01 Jan 2024 00:00:{second:02} GMT"
             if self.node.startswith("now"):
                 zone = 8 * 3600 if self.node == "now + 8 h" else 0
@@ -212,6 +245,17 @@ class remote:
             self.trouble_left -= 1
             return self.trouble
 
+    def grow(self, head, wanted):
+        """only the first piece still has the size that HEAD gave."""
+        if head:
+            self.saved_at_head = self.saved
+        elif not wanted.startswith("bytes=0-"):
+            until = time.monotonic() + 0.3
+            while wanted and self.saved == self.saved_at_head and time.monotonic() < until:
+                time.sleep(0.001)
+            with self.lock:
+                self.data += os.urandom(20)
+
     def client_saved(self, count):
         """called for every piece that the client is about to write."""
         with self.lock:
@@ -238,7 +282,17 @@ class handler(BaseHTTPRequestHandler):
     def reply(self, *, head):
         self.close_connection = True
         cell = self.server.cells[self.path.split("/")[1]]
+        host = re.search(r"/host(\d+)/", self.path)
+        if cell.redirects and not host:
+            with cell.lock:
+                cell.hosts_used += 1
+                name = f"host{cell.hosts_used % cell.nodes}"
+            place = self.path.replace("/f.bin", f"/{name}/f.bin")
+            self.start(302, {"Content-Length": 0, "Location": place})
+            return
         trouble = cell.take_trouble()
+        if cell.grows:
+            cell.grow(head, self.headers.get("Range") or "")
         if trouble == "disconnect":
             return
         if trouble in other_parts:
@@ -246,26 +300,34 @@ class handler(BaseHTTPRequestHandler):
                 trouble = None
         elif trouble is not None:
             status, headers, body = answers[trouble]
-            self.start(status, {**headers, "Content-Length": len(body)})
+            if "Content-Encoding" in headers:
+                body = gzip.compress(body)  # its length is that of the compressed bytes
+            if "Transfer-Encoding" in headers:
+                body = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+            else:
+                headers = {**headers, "Content-Length": len(body)}
+            self.start(status, headers)
             if not head:
                 self.wfile.write(body)
             return
         if head and not cell.head:
             self.start(405, {"Content-Length": 0})
             return
-        headers = {"Content-Type": "application/octet-stream", **cell.labels(head=head)}
+        labels = cell.labels(head=head, host=int(host[1]) if host else None)
+        headers = {"Content-Type": cell.kind, **labels}
         if cell.ranges or cell.head_size is not None:
             headers["Accept-Ranges"] = "bytes"
         if head:
             size = cell.stated_size()
             self.start(200, headers if size is None else {**headers, "Content-Length": size})
             return
-        data, total, status = cell.data, len(cell.data), 200
+        data, status, capped = cell.data, 200, False
+        total = len(data)
         wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
         if wanted and cell.ranges:
             begin, end = int(wanted[1]), min(int(wanted[2] or total), total - 1)
-            if cell.at_most:
-                end = min(end, begin + total // cell.at_most)
+            if cell.at_most and end > begin + total // cell.at_most:
+                end, capped = begin + total // cell.at_most, True
             if begin >= total:
                 self.start(416, {"Content-Length": 0})
                 return
@@ -282,7 +344,8 @@ class handler(BaseHTTPRequestHandler):
         chunked = status == 200 and not cell.length
         headers |= {"Transfer-Encoding": "chunked"} if chunked else {"Content-Length": len(data)}
         self.start(status, headers)
-        step, armed = max(64, total // 32), cell.at_half is not None and not cell.cut.is_set()
+        step = max(64, total // 32)
+        armed = cell.at_half is not None and not cell.cut.is_set() and not capped
         for at in range(0, len(data), step):
             piece = data[at : at + step]
             if cell.drop_after and at >= cell.drop_after:
@@ -355,8 +418,11 @@ def run(base, cell, dest, connections):
         aria2_enabled=False, timeout=10,
     )  # fmt: skip
     opts._job_limiter = count
+    url = f"{base}/{dest.parent.name}/f.bin"
+    if cell.redirects:
+        url = direct_extractor().resolve(url).files[0].url
     item = download_item(
-        url=f"{base}/{dest.parent.name}/f.bin", dest=dest, file_id="f", name=dest.name,
+        url=url, dest=dest, file_id="f", name=dest.name,
         accept_ranges=cell.ranges or None, **resolved,
     )  # fmt: skip
     try:
@@ -388,10 +454,12 @@ def play(base, cells, folder, key):
             cell.cancel.set()
         elif trouble == "new version":
             # without useful version info only another size can show it
-            labelled = cell.version and cell.node in ("", "E", "L", "uploaded")
+            labelled = cell.version and cell.node in ("", "E", "L", "uploaded", "same date")
             # and during a download the labels are not looked at
             longer = 0 if labelled and moment == "resume" else size // 10
             cell.data, cell.release = os.urandom(size + longer), 2
+        elif trouble == "smaller version":
+            cell.data, cell.release = os.urandom(size * 5 // 6), 2
         elif trouble == "new version, pause":
             # the first half stays; the run stops after more of the new version
             cell.data, cell.release = os.urandom(size), 2
@@ -409,7 +477,9 @@ def play(base, cells, folder, key):
         if failure is None:
             if cannot_tell:
                 return None
-            if dest.read_bytes() != cell.data:
+            # what was appended after the last request does not belong to the answer
+            whole = cell.data[: dest.stat().st_size] if cell.grows else cell.data
+            if dest.read_bytes() != whole or (cell.grows and len(whole) < size):
                 wrong.append(f"{name}: says done but the content is wrong")
             # splitting a segment may fetch the chunk that is on its way twice
             twice = 64 * connections if connections > 1 and size > 1_000 else 0
@@ -436,18 +506,19 @@ def play(base, cells, folder, key):
         begin_trouble()
     cell.saved = 0
 
-    replaced = trouble.startswith("new version")
+    replaced = trouble.startswith("new version") or trouble == "smaller version"
     # an error page is saved when nothing is known about the file and its name says
     # nothing either; a replaced file is mixed when the answers do not give the size
-    texts = pages if server == "no length" else ("text with ETag", "no type, with ETag")
+    no_size = ("no length", "no size, no version")
+    texts = pages if server in no_size else ("text with ETag", "no type, with ETag")
     cannot_tell = (
-        moment == "start" and trouble in texts and server in ("HEAD size 0", "no length")
+        moment == "start" and trouble in texts and server in ("HEAD size 0", *no_size)
     ) or (replaced and moment == "midway" and (cell.content_range != "full" or not cell.length))
     # one connection may start over when it gets bytes from another place
     starts_over = trouble in other_parts and parts == 1
     must_finish = trouble == "none" or (moment == "blip" and trouble not in gives_up_at_once)
     if trouble == "drops":
-        must_finish = resumes
+        must_finish = resumes or server == "no size, no version"
     if trouble == "new version" and moment == "resume":
         must_finish = bool(cell.version)
     failure = checked_run(
@@ -460,7 +531,9 @@ def play(base, cells, folder, key):
     if failure:
         cell.trouble, cell.at_half, cell.drop_after = None, None, None
         # a new size without version info could also be an error text
-        unclear = replaced and not cell.version and (not resumes or server == tells_nothing)
+        unclear = replaced and not cell.version and (not resumes or server in tells_nothing)
+        # and with type text/html another size could be a login page
+        unclear = unclear or (replaced and cell.kind == "text/html")
         for tries_left in reversed(range(4 if cell.limit else 1)):
             last = checked_run(
                 "next run",

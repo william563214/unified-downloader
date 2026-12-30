@@ -263,6 +263,9 @@ def is_page_instead_of_file(
         own_names = (".json",)
     else:
         return False
+    known = saved.total if saved is not None else expected_size
+    if headers.get("Content-Range") and info.total in (None, known):
+        return False  # a piece of something; pages are sent whole
     # text/html is also what a download script sends when it sets no type
     disposition = (headers.get("Content-Disposition") or "").strip().lower()
     if disposition.startswith("attachment") or name.lower().endswith(own_names):
@@ -273,7 +276,9 @@ def is_page_instead_of_file(
     if saved is not None:
         same_size = info.total is not None and info.total == saved.total
         return not (same_size or saved.matches(info))
-    return None not in (info.total, expected_size) and info.total != expected_size
+    if info.total is None:
+        return expected_size == 0  # HEAD said so, and a file would be empty
+    return expected_size is not None and info.total != expected_size
 
 
 def is_text_answer(headers: Any) -> bool:
@@ -558,6 +563,7 @@ def download_file_segmented(
 
     saved = saved_segments(tmp)
     use_head = True
+    head_size: int | None = None
     for attempt in range(max(1, retries)):
         status, ra = None, None
         try:
@@ -574,6 +580,8 @@ def download_file_segmented(
             ):
                 # HEAD may have a type or size of its own: ask for the file
                 use_head = False
+                if not is_much_smaller(probe["total"], saved.total):
+                    head_size = probe["total"]
                 probe = probe_validators(
                     session, url, headers=headers, timeout=timeout, use_head=False
                 )
@@ -588,6 +596,8 @@ def download_file_segmented(
                 saved=saved.info() if saved else None,
             )
             info = part_info(probe["total"], labels_of(probe["etag"], probe["last_modified"]))
+            if info == part_info():
+                info.total = head_size  # nothing else tells about a new version
             if (
                 problem is None
                 and saved is not None
@@ -747,7 +757,7 @@ def download_file_segmented(
         with rt.lock:
             rt.worker_limit = max(1, min(new_limit, ceiling))
 
-    def _remember(info: part_info) -> None:
+    def _remember(info: part_info, asked: float) -> None:
         """note the labels; during a download they decide nothing."""
         with rt.lock:
             if not rt.version_known:
@@ -756,7 +766,7 @@ def download_file_segmented(
                     raise SegmentedUnsupported("the size of the file is not certain")
                 remote.labels.extend(v for v in info.labels if v not in remote.labels)
                 rt.version_known = True
-            remote.remember(info)
+            remote.remember(info, asked)
 
     def _stop_if_resized() -> None:
         info = _ask(remote)[0]
@@ -783,6 +793,7 @@ def download_file_segmented(
                 return
             req_headers = dict(headers or {})
             req_headers["Range"] = f"bytes={start}-{end}"
+            asked = time.perf_counter()
             try:
                 response = session.get(
                     final_url,
@@ -851,7 +862,7 @@ def download_file_segmented(
                     _stop_if_resized()
                     wait_retry(retry_delay(attempt), cancel)
                     continue
-                _remember(info)
+                _remember(info, asked)
 
                 offset = start
                 try:

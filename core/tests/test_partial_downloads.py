@@ -50,7 +50,8 @@ class handler(BaseHTTPRequestHandler):
             status, headers, body = srv.answers.pop(0)
             self.send_response(status)
             for name, value in {"Content-Length": len(body), **headers}.items():
-                self.send_header(name, str(value))
+                if value is not None:
+                    self.send_header(name, str(value))
             self.end_headers()
             if send_body:
                 self.wfile.write(body)
@@ -464,14 +465,15 @@ def test_part_with_an_etag_needs_one_in_the_answer(server, tmp_path, connections
 @pytest.mark.parametrize(
     ("saved", "answer", "same"),
     [
-        ((9, '"a"', "d1"), (9, 'W/"a"', "d2"), True),  # nodes differ in the date
-        ((9, '"a"', "d1"), (9, '"b"', "d1"), True),  # or in the ETag
-        ((9, '"a"', "d1"), (9, '"b"', "d2"), False),
+        ((9, '"a"', "1 GMT"), (9, 'W/"a"', "2 GMT"), True),  # nodes differ in the date
+        ((9, '"a"', "1 GMT"), (9, '"b"', "1 GMT"), False),  # copied with its old date
+        ((9, '"a"', "1 GMT"), (9, None, "1 GMT"), True),
+        ((9, '"a"', "1 GMT"), (9, '"b"', "2 GMT"), False),
         ((9, '"a"', None), (9, '"b"', None), False),
-        ((9, None, "d1"), (9, None, "d2"), False),
+        ((9, None, "1 GMT"), (9, None, "2 GMT"), False),
         ((9, '"a"', None), (9, None, None), False),
         ((9, None, None), (9, None, None), True),
-        ((9, '"a"', "d1"), (8, '"a"', "d1"), False),
+        ((9, '"a"', "1 GMT"), (8, '"a"', "1 GMT"), False),
         ((None, '"a"', None), (9, '"a"', None), True),
         ((None, None, None), (9, '"a"', None), False),
     ],
@@ -499,6 +501,78 @@ def test_which_labels_are_written_down(answers, kept):
         assert len(info.labels) == 32
     else:
         assert "".join(info.labels) == kept
+
+
+def test_new_etag_is_written_down_although_the_date_is_known():
+    info = part_info(9, ['"a"', "1 GMT"])
+    for tag in ('"a"', '"b"', '"a"'):
+        info.remember(part_info(9, [tag, "1 GMT"]))
+    assert info.labels == ['"a"', "1 GMT", '"b"']
+
+
+def test_late_answer_from_before_a_replacement_changes_nothing(server, tmp_path):
+    """the old version answers a request that was sent before the new one was seen."""
+    dest = tmp_path / "f.bin"
+    part = saved_segments(server, dest, done=1000, etag='"a"')
+    old, half = server.data, size // 2
+    state = segmented.load_state(segmented.state_path_for(part))
+    state.segments = [
+        segmented.segment(id=0, start=0, end=half - 1, current=1000),
+        segmented.segment(id=1, start=half, end=size - 1, current=half),
+    ]
+    segmented.save_state(segmented.state_path_for(part), state)
+    first_asked, new_seen = threading.Event(), threading.Event()
+
+    def piece(data, tag, begin, end):
+        headers = {
+            "ETag": tag, "Content-Range": f"bytes {begin}-{end}/{size}",
+            "Content-Length": end - begin + 1,
+        }  # fmt: skip
+        return 206, headers, data[begin : begin + 100_000]
+
+    class reordering(handler):
+        def reply(self, *, send_body):
+            wanted = self.headers.get("Range") or ""
+            if not send_body:
+                super().reply(send_body=False)
+            elif wanted.startswith("bytes=1000-") and not first_asked.is_set():
+                first_asked.set()
+                new_seen.wait(5)
+                self.send(*piece(old, '"a"', 1000, half - 1))
+            elif wanted.startswith(f"bytes={half}-") and not new_seen.is_set():
+                first_asked.wait(5)
+                self.send(*piece(new, '"b"', half, size - 1))
+            else:
+                self.send(503, {"Content-Length": 0}, b"")
+
+        def send(self, status, headers, body):
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            self.wfile.write(body)
+
+    new = os.urandom(size)
+    server.etag = '"a"'
+    server.RequestHandlerClass = reordering
+    remember = part_info.remember
+
+    def note(info, other, *args):
+        remember(info, other, *args)
+        if other.labels == ['"b"']:
+            new_seen.set()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(part_info, "remember", note)
+        with pytest.raises(RuntimeError, match="503"):
+            fetch(server, dest, connections=2)
+    assert new_seen.is_set()
+    assert segmented.load_state(segmented.state_path_for(part)).labels == ['"a"']
+
+    server.RequestHandlerClass = handler
+    server.data, server.etag = new, '"b"'
+    fetch(server, dest, connections=2)
+    assert dest.read_bytes() == new
 
 
 def test_labels_without_use_stay_dropped():
@@ -725,6 +799,195 @@ def test_size_that_changes_during_the_download(server, tmp_path, changes, connec
             fetch(server, dest, connections=connections, retries=20)
         assert not dest.exists()
         assert len(seen) < 60
+
+
+def test_file_that_keeps_growing_is_finished_by_one_connection(server, tmp_path):
+    first, dest = server.data, tmp_path / "f.bin"
+
+    def grow():
+        # the first piece still has the size that HEAD gave, the others do not
+        if not (server.ranges[-1] or "bytes=0-").startswith("bytes=0-"):
+            time.sleep(0.1)
+            server.data += b"x" * 1000
+
+    server.on_get = grow
+    fetch(server, dest, connections=4)
+    got = dest.read_bytes()
+    assert len(got) >= size
+    assert got == (first + b"x" * len(got))[: len(got)]
+    assert server.ranges[-1] is None, "went on with one connection"
+    assert files(tmp_path) == ["f.bin"]
+
+
+def test_short_answers_continue_as_long_as_they_bring_something(server, tmp_path):
+    dest = tmp_path / "f.bin"
+    server.etag = '"a"'
+    drop_midway(server, dest)
+
+    def limit():
+        begin = int(server.ranges[-1].removeprefix("bytes=").rstrip("-"))
+        body = server.data[begin : begin + 65_536]
+        said = f"bytes {begin}-{begin + len(body) - 1}/{size}"
+        server.answers.append((206, {"ETag": '"a"', "Content-Range": said}, body))
+
+    server.on_get = limit
+    fetch(server, dest)
+    assert dest.read_bytes() == server.data
+    assert len(server.ranges) == 16
+
+
+def without_total(server, etag=None):
+    """a Range answer says neither the size nor, without ``etag``, the version."""
+
+    def answer():
+        wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", server.ranges[-1] or "")
+        if wanted is None or int(wanted[1]) >= len(server.data):
+            return
+        begin, end = int(wanted[1]), int(wanted[2] or len(server.data) - 1)
+        said = {"Content-Range": f"bytes {begin}-{end}/*", **server.headers}
+        if etag:
+            said["ETag"] = etag()
+        server.answers.append((206, said, server.data[begin : end + 1]))
+
+    server.on_get = answer
+
+
+def test_source_without_size_and_labels_continues_after_a_drop(server, tmp_path):
+    without_total(server)
+    server.sends_length = False
+    # only a missing last chunk shows the lost connection
+    body = b"%x\r\n%s\r\n" % (500_000, server.data[:500_000])
+
+    class chunked(handler):
+        protocol_version = "HTTP/1.1"
+
+    server.RequestHandlerClass = chunked
+    headers = {"Transfer-Encoding": "chunked", "Connection": "close", "Content-Length": None}
+    server.headers = {"Connection": "close"}
+    server.answers = [(200, headers, body)]
+    dest = tmp_path / "f.bin"
+    fetch(server, dest)
+    assert dest.read_bytes() == server.data
+    assert server.ranges == [None, "bytes=500000-"]
+
+
+@pytest.mark.parametrize("kind", ["text/html", "application/json"])
+def test_error_page_without_a_length_is_not_continued(server, tmp_path, kind):
+    """the next answer is right, but the page is not the start of the file."""
+
+    class chunked(handler):
+        protocol_version = "HTTP/1.1"
+
+    server.RequestHandlerClass = chunked
+    server.headers = {"Connection": "close"}
+    page = {"Content-Type": kind, "Transfer-Encoding": "chunked", "Connection": "close"}
+    page["Content-Length"] = None
+    server.answers = [(200, page, b"5\r\nlogin\r\n0\r\n\r\n")]
+    dest = tmp_path / "f.bin"
+    fetch(server, dest, expected_size=size)
+    assert dest.read_bytes() == server.data
+
+
+def test_saved_size_counts_when_the_answer_gives_none(server, tmp_path):
+    """replaced by a smaller file while every answer has another ETag."""
+    dest = tmp_path / "f.bin"
+    server.etag = '"a"'
+    drop_midway(server, dest)
+    server.data, server.etag = os.urandom(size - 100_000), None
+    without_total(server, etag=lambda: f'"{os.urandom(4).hex()}"')
+    fetch(server, dest, expected_size=len(server.data))
+    assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize("name", ["f.bin", "report.docx"])
+def test_pieces_sent_as_html_without_a_total_are_the_file(server, tmp_path, name):
+    server.headers = {"Content-Type": "text/html"}
+    without_total(server)
+    dest = tmp_path / name
+    fetch(server, dest, connections=4, expected_size=size, accept_ranges=True)
+    assert dest.read_bytes() == server.data
+    assert None not in server.ranges
+
+
+def test_new_size_from_head_counts_when_nothing_else_tells(server, tmp_path):
+    dest = tmp_path / "f.bin"
+    saved_segments(server, dest, done=size // 2)
+    server.data = os.urandom(size + 1000)
+    server.headers = {"Content-Type": "text/html"}
+    without_total(server)
+    fetch(server, dest, connections=4, expected_size=len(server.data), accept_ranges=True)
+    assert dest.read_bytes() == server.data
+
+
+@pytest.mark.parametrize(
+    ("headers", "head_size", "refused"),
+    [
+        ({}, 0, True),  # chunked or compressed
+        ({}, None, False),
+        ({"Content-Range": "bytes 0-9/*"}, 0, False),
+        ({"Content-Range": "bytes 0-9/*"}, 50, False),
+    ],
+)
+def test_html_without_a_size(headers, head_size, refused):
+    found = segmented.is_page_instead_of_file(
+        {"Content-Type": "text/html", **headers},
+        "report.docx", part_info(), expected_size=head_size, saved=None,
+    )  # fmt: skip
+    assert found is refused
+
+
+def test_redirect_to_many_hosts_keeps_the_progress(server, tmp_path):
+    """every request to the link leads to another host, with a link that works 12 times."""
+    links, used = iter(range(10**6)), {}
+
+    class redirecting(handler):
+        def reply(self, *, send_body):
+            found = re.fullmatch(r"/host(\d)/(\d+)/f\.bin", self.path)
+            if found is None:
+                serial = next(links)
+                self.send_response(302)
+                self.send_header("Location", f"/host{serial % 4}/{serial}/f.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            used[self.path] = used.get(self.path, 0) + 1
+            if used[self.path] > 12:
+                self.send_error(403)
+                return
+            # the labels of this host; the other threads may answer for another
+            wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+            begin, end = 0, size - 1
+            if wanted:
+                begin, end = int(wanted[1]), int(wanted[2] or end)
+            self.send_response(206 if wanted else 200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", f'"host{found[1]}"')
+            self.send_header("Content-Length", str(end - begin + 1))
+            if wanted:
+                self.send_header("Content-Range", f"bytes {begin}-{end}/{size}")
+            self.end_headers()
+            if send_body:
+                server.ranges.append(self.headers.get("Range"))
+                self.wfile.write(server.data[begin : end + 1])
+
+    server.RequestHandlerClass = redirecting
+    url = f"http://127.0.0.1:{server.server_port}/get/f.bin"
+    site = direct_extractor()
+    for host in range(4):
+        # started on one host, continued on whichever comes next
+        folder = tmp_path / str(host)
+        folder.mkdir()
+        dest = folder / "f.bin"
+        saved_segments(server, dest, done=size // 2, etag=f'"host{host}"')
+        server.ranges.clear()
+        item = site.resolve(url)
+        assert item.files[0].name == "f.bin"
+        # what the history compares is the address at the end, as before
+        assert "/host" in item.metadata.canonical_url
+        assert site.download(item, folder)[0] == 1
+        assert dest.read_bytes() == server.data
+        pieces = [r for r in server.ranges if r != "bytes=0-0"]
+        assert min(int(r[6:].split("-")[0]) for r in pieces) == size // 2
 
 
 @pytest.mark.parametrize("connections", [1, 4])
