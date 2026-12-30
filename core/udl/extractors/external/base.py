@@ -6,6 +6,7 @@ import os
 import shutil
 from contextlib import suppress
 from pathlib import Path
+from threading import Lock, Thread
 
 from udl.extractors.base import extract_result, extractor
 from udl.naming import unique_path
@@ -27,6 +28,30 @@ def is_inside(path: str | Path, folder: Path) -> bool:
     # gallery-dl marks long Windows paths like this
     text = str(path).replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
     return Path(os.path.realpath(folder)) in Path(os.path.realpath(text)).parents
+
+
+def _copy(path: Path, planned: Path) -> Path:
+    """copy to `planned`, or a numbered name; the name appears with the whole file."""
+    part = unique_path(planned.with_name(planned.name + ".udl-part"))
+    try:
+        shutil.copy2(path, part)
+        target = unique_path(planned)
+        part.rename(target)
+    finally:
+        part.unlink(missing_ok=True)
+    return target
+
+
+def wait_for_reader(reader: Thread, lines: list[str], busy: Lock) -> None:
+    """after the tool has ended: until all of its output is handled.
+
+    A copy can take minutes, and more lines may follow it. Only a reader that gets
+    nothing more (a helper of the tool still holds the pipe) is left alone.
+    """
+    seen = -1
+    while reader.is_alive() and (busy.locked() or len(lines) != seen):
+        seen = len(lines)
+        reader.join(timeout=5)
 
 
 def place_file(
@@ -66,15 +91,18 @@ def place_file(
         meta["fetched_again"] = True
     # a stand-in for "whatever the tool finds" has no real name
     placeholder = meta.get("kind") == "url"
+    own = meta.get("own_path")
+    if not fetched and own and os.path.exists(own) and os.path.samefile(path, own):
+        fetched = True  # by an earlier run of this job
     if not in_place and not placeholder:
         try:
             planned.parent.mkdir(parents=True, exist_ok=True)
             # never replace another file
-            target = unique_path(planned)
             if fetched:
+                target = unique_path(planned)
                 shutil.move(str(path), str(target))
             else:
-                shutil.copy2(path, target)
+                target = _copy(path, planned)
             path = target
             in_place = True
         except OSError:

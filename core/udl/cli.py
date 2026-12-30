@@ -45,6 +45,7 @@ from udl.rules import (
 from udl.scheduler import note_traffic
 from udl.secrets import delete_secret, get_secret, set_secret
 from udl.session import (
+    file_recorder,
     finalize_download,
     metadata_payload,
     open_store,
@@ -1841,6 +1842,9 @@ def _run_get(
                     already_downloaded=True,
                 )
         else:
+            if conn is not None:
+                db_file = Path(conn.execute("pragma database_list").fetchone()[2])
+                emit.on_file_done = file_recorder(db_file, job_id, result, skip_indexes)
             ok, failed = ext.download(
                 result,
                 out,
@@ -1883,6 +1887,7 @@ def _run_get(
             conn.close()
         return 1
     finally:
+        emit.on_file_done = None
         close = getattr(ext, "close", None)
         if callable(close):
             close()
@@ -1933,9 +1938,7 @@ def _run_get(
             result,
             out,
             job_id=job_id,
-            skip_indexes=skip_indexes
-            | failed_indexes
-            | {i for i, f in enumerate(result.files) if f.meta.get("found")},
+            skip_indexes=skip_indexes | failed_indexes,
             file_dest_overrides=overrides,
             cli_checksum=cli_checksum,
             checksum_auto=checksum_auto,

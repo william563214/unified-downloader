@@ -27,7 +27,11 @@ from urllib.parse import urlparse
 
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
-from udl.extractors.external.base import external_extractor, place_file
+from udl.extractors.external.base import (
+    external_extractor,
+    place_file,
+    wait_for_reader,
+)
 from udl.metadata import item_metadata
 from udl.network import (
     active_network,
@@ -1036,7 +1040,7 @@ class ytdlp_extractor(external_extractor):
                     raise InterruptedError("cancelled")
                 time.sleep(0.05)
         finally:
-            t_out.join(timeout=5)
+            wait_for_reader(t_out, stdout_lines, state_lock)
             t_err.join(timeout=5)
 
         if cancel is not None and cancel.is_set():

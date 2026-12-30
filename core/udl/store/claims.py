@@ -66,9 +66,11 @@ class live_claims:
             # held before the first claim is written, so a claim never looks dead
             self._alive = sqlite3.connect(self._lock_path(self._owner), isolation_level=None)
             self._alive.execute("begin exclusive")
-            self._table = sqlite3.connect(
-                self._folder / "claims.sqlite3", timeout=30, isolation_level=None
-            )
+            table = self._folder / "claims.sqlite3"
+            # before the first claim: one written to a damaged table would get lost
+            if table.exists() and _is_damaged(table):
+                self._rebuild()
+            self._table = sqlite3.connect(table, timeout=30, isolation_level=None)
             self._table.execute("pragma synchronous = off")
             self._table.execute(
                 "create table if not exists claims (name text primary key, owner text not null)"
@@ -104,14 +106,18 @@ class live_claims:
         if self._broken:
             return True
         try:
-            try:
-                return self._take(key)
-            except sqlite3.DatabaseError as exc:
-                if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in damaged_codes:
-                    raise
-                self.close()
-                self._rebuild()
-                return self._take(key)
+            for attempt in range(3):
+                try:
+                    return self._take(key)
+                except sqlite3.DatabaseError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                    # waiting for a lock has taken 30 seconds already
+                    if attempt == 2 or code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    # another process may have replaced the table in the meantime
+                    self.close()
+                    if code in damaged_codes:
+                        self._rebuild()
         except (sqlite3.Error, OSError) as exc:
             self.close()
             self._broken = True

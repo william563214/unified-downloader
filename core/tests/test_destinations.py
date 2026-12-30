@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -219,6 +220,47 @@ def test_processes_that_find_a_damaged_table_agree_on_one_owner(tmp_path):
         for p in procs:
             p.communicate("\n")
         assert answers == ["False False"] * 3 + ["True False"]
+
+
+def test_a_partly_destroyed_table_still_has_one_owner_per_name():
+    code = (
+        "import sys; from udl.store.claims import live_claims\n"
+        "c = live_claims(); print('ready', flush=True); sys.stdin.readline()\n"
+        "print(c.take('x'), c._broken, flush=True); sys.stdin.readline(); c.close()"
+    )
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "text": True}
+    with live_claims() as claims:
+        for n in range(300):
+            assert claims.take(f"n{n}")
+        table = claims._folder / "claims.sqlite3"
+        size = table.stat().st_size
+    good_page = table.read_bytes()[:4096]
+    for _ in range(4):
+        table.write_bytes(good_page + b"\xa5" * (size - 4096))
+        procs = [subprocess.Popen([sys.executable, "-c", code], **pipes) for _ in range(10)]
+        assert [p.stdout.readline().strip() for p in procs] == ["ready"] * 10
+        for p in procs:
+            p.stdin.write("\n")
+            p.stdin.flush()
+        answers = sorted(p.stdout.readline().strip() for p in procs)
+        for p in procs:
+            p.communicate("\n")
+        assert answers == ["False False"] * 9 + ["True False"]
+
+
+def test_a_busy_table_is_not_tried_again(monkeypatch, capsys):
+    calls = []
+
+    def busy(self, key):
+        calls.append(key)
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+
+    monkeypatch.setattr(live_claims, "_take", busy)
+    with live_claims() as claims:
+        assert claims.take("x")
+    assert len(calls) == 1 and "cannot lock" in capsys.readouterr().err
 
 
 def test_claims_of_a_killed_process_are_free(tmp_path):
@@ -574,3 +616,106 @@ def test_an_nfo_of_the_user_is_kept(fake_site):
         assert fake_site.run("--write-nfo", "--on-duplicate", "overwrite")[0] == 0
     assert (fake_site.out / "a.nfo").read_text() == "mine"
     assert (fake_site.out / "b.nfo").is_file()
+
+
+def names_in(folder):
+    return {p.name: p.read_text() for p in folder.iterdir()}
+
+
+@pytest.mark.parametrize("options", [["--sha256", "0" * 64], ["--exec-cmd", "exit 3"]])
+def test_retries_after_a_failed_check_add_no_copies(fake_site, options):
+    fake_site.out.mkdir()
+    (fake_site.out / "a.bin").write_text("mine")
+    fake_site.result = lambda: album("a.bin")
+    for _ in range(3):
+        assert fake_site.run("--on-duplicate", "overwrite", *options)[0] == 1
+        assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
+
+
+def test_a_file_the_user_named_udl_old_is_kept(fake_site, tmp_path):
+    fake_site.out.mkdir()
+    (fake_site.out / "a.bin.udl-old").write_text("mine")
+    fake_site.result = lambda: album("a.bin")
+    for job in ("j", "j", "k"):
+        assert fake_site.run("--on-duplicate", "overwrite", job=job)[0] == 0
+        assert names_in(fake_site.out) == {"a.bin": "x", "a.bin.udl-old": "mine"}
+
+
+def killed_while_planning(fake_site, tmp_path, job):
+    conn = connect(tmp_path / "t.sqlite3")
+    prepare_download(
+        conn, job_id=job, url="u", output_dir=fake_site.out, result=album("a.bin"),
+        on_duplicate="overwrite", config=udl_config(),
+    )  # fmt: skip
+
+
+def test_another_job_leaves_the_old_file_of_a_killed_one(fake_site, tmp_path):
+    fake_site.out.mkdir()
+    (fake_site.out / "a.bin").write_text("mine")
+    fake_site.result = lambda: album("a.bin")
+    killed_while_planning(fake_site, tmp_path, "killed")
+    assert fake_site.run("--on-duplicate", "overwrite", job="other")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "a.bin.udl-old": "mine"}
+    # the killed job gives it back; the place is taken now
+    fake_site.fail = {0}
+    assert fake_site.run("--on-duplicate", "overwrite", job="killed")[0] == 1
+    assert names_in(fake_site.out) == {"a.bin": "x", "a (1).bin": "mine"}
+
+
+def test_a_killed_job_deletes_the_old_files_it_moved(fake_site, tmp_path, monkeypatch):
+    """killed after two of three files, again and again."""
+    fake_site.out.mkdir()
+    for name in "abc":
+        (fake_site.out / f"{name}.bin").write_text("old")
+    fake_site.result = lambda: album("a.bin", "b.bin", "c.bin")
+    with monkeypatch.context() as patch:
+
+        def killed(*_args, **_kwargs):
+            raise SystemExit("killed")
+
+        patch.setattr(cli, "finalize_download", killed)
+        for _ in range(3):
+            with pytest.raises(SystemExit):
+                fake_site.run("--on-duplicate", "overwrite")
+            assert sum(text == "old" for text in names_in(fake_site.out).values()) == 3
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x", "c.bin": "x"}
+
+
+def test_a_locked_file_puts_the_others_back(fake_site, monkeypatch):
+    fake_site.out.mkdir()
+    for name in ("a.bin", "b.bin"):
+        (fake_site.out / name).write_text("mine")
+    fake_site.result = lambda: album("a.bin", "b.bin")
+    real = Path.rename
+
+    def rename(path, target):
+        if path.name == "b.bin":
+            raise PermissionError(13, "locked")
+        return real(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", rename)
+        with pytest.raises(PermissionError):
+            fake_site.run("--on-duplicate", "overwrite")
+    assert names_in(fake_site.out) == {"a.bin": "mine", "b.bin": "mine"}
+    assert fake_site.run("--on-duplicate", "overwrite")[0] == 0
+    assert names_in(fake_site.out) == {"a.bin": "x", "b.bin": "x"}
+
+
+def test_a_full_disk_puts_the_old_files_back(fake_site, monkeypatch):
+    fake_site.out.mkdir()
+    for name in ("a.bin", "b.bin"):
+        (fake_site.out / name).write_text("mine")
+    fake_site.result = lambda: album("a.bin", "b.bin")
+    fake_site.fail = {0, 1}
+
+    def full(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr("udl.session.record_file_done", full)
+    with pytest.raises(sqlite3.OperationalError):
+        fake_site.run("--on-duplicate", "overwrite")
+    assert names_in(fake_site.out) == {"a.bin": "mine", "b.bin": "mine"}

@@ -62,6 +62,8 @@ class emitter:
         self._on_lost = on_lost
         # files whose last word was an error; kept even when nothing is written
         self.failed_files: set[str] = set()
+        # called with the file id and path of every file that is complete
+        self.on_file_done: Callable[[str, str], None] | None = None
 
     def emit(self, ev: str, **fields: Any) -> None:
         if not self._enabled:
@@ -382,6 +384,8 @@ class emitter:
         if file is not None:
             payload["file"] = file
             self.failed_files.discard(file)
+            if self.on_file_done is not None and path is not None and not skipped:
+                self.on_file_done(file, path)
         if path is not None:
             payload["path"] = path
         if ok is not None:

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextlib import closing
+from functools import wraps
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from udl.checksum import checksum_result, expected_checksum
 from udl.config import load_config, udl_config
 from udl.events import emitter
-from udl.extractors.base import extract_result, extracted_file
+from udl.extractors.base import extract_result
 from udl.metadata import item_metadata
 from udl.naming import (
     detect_media_type,
@@ -20,7 +23,6 @@ from udl.naming import (
     resolve_output_path,
     sanitize_component,
     sanitize_relative_path,
-    unique_path,
 )
 from udl.postprocess.chain import (
     chain_options,
@@ -44,6 +46,7 @@ from udl.store.queue import (
     status_after_stop,
     update_queue_status,
 )
+from udl.store.set_aside import set_aside_files
 
 
 def open_store(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -216,6 +219,25 @@ def plan_file_destinations(
     return set(decisions) - set(planned), overrides, decisions
 
 
+def _on_error(cleanup: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """no old file stays hidden when the function fails halfway."""
+
+    def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(function)
+        def wrapper(*args: Any, result: extract_result, **kwargs: Any) -> Any:
+            try:
+                return function(*args, result=result, **kwargs)
+            except BaseException:
+                if result.set_aside is not None:
+                    getattr(result.set_aside, cleanup)()
+                raise
+
+        return wrapper
+
+    return decorate
+
+
+@_on_error("undo")
 def prepare_download(
     conn: sqlite3.Connection,
     *,
@@ -246,6 +268,11 @@ def prepare_download(
     if meta.title is None:
         meta.title = result.title
 
+    last_run = conn.execute(
+        "select status from history_jobs where id = ?", (job_id,)
+    ).fetchone()
+    # a .part from a run that did not end is this job's own progress
+    continues = last_run is not None and last_run["status"] not in ("done", "skipped")
     # keep what was stored at enqueue time (named queue, request options)
     existing = load_queue_job(conn, job_id)
     if requested_stop(conn, job_id):
@@ -293,13 +320,22 @@ def prepare_download(
     picker = _destination_picker(
         _conflict_mode(cfg, on_duplicate), claims, planned.values(), replace=replace
     )
+    aside = result.set_aside = set_aside_files(conn, job_id, claims)
+    aside.recover(_own_paths(_earlier_paths(conn, job_id, result)))
     recorded = _recorded_paths(conn, result, planned) if replace else {}
     for idx, path in recorded.items():
         picker.keep(idx, path)
     own_files = _earlier_paths(conn, job_id, result)
-    for idx, path in own_files:
+    for idx, path, _ in own_files:
         picker.keep(idx, path)
-    downloaded = {idx for idx, _ in own_files}
+    downloaded = {idx for idx, *_ in own_files}
+    own_paths = _own_paths(own_files)
+    for idx, path, own in own_files:
+        if own and idx >= 0:
+            result.files[idx].meta["own_path"] = path  # for place_file
+    if replace:
+        places = [path for idx, path, own in own_files if own and idx >= 0]
+        aside.plan([*planned.values(), *recorded.values(), *map(Path, places)], own_paths)
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
@@ -358,7 +394,8 @@ def prepare_download(
             size=f.size,
             job_id=job_id,
             file_id=f"{job_id}:{idx}",
-            keep_old=lambda path, f=f: _set_aside(f, path),
+            keep_old=lambda path, idx=idx: aside.move(idx, path),
+            keep_partial=continues,
         )
         if action.dest is not None and action.dest != dest:
             dest = picker.pick(idx, action.dest)
@@ -418,31 +455,6 @@ def _is_unchanged(path: Path, size: int | None) -> bool:
     return size is not None and path.is_file() and path.stat().st_size == size
 
 
-def _set_aside(f: extracted_file, dest: Path) -> None:
-    """keep the file that is about to be overwritten until the new one is there."""
-    old = dest.with_name(f"{dest.name}.udl-old")
-    if dest.is_file():
-        old = unique_path(old)
-        dest.rename(old)
-    elif not old.is_file():  # else: left by a run that was killed
-        return
-    f.meta["replaced"] = (dest, old)
-
-
-def _settle_replaced(f: extracted_file, new: Path | None) -> None:
-    """delete the overwritten file when `new` took its place, or put it back."""
-    dest, old = f.meta.pop("replaced", (None, None))
-    if old is None:
-        return
-    try:
-        if new == dest and dest.is_file():
-            old.unlink(missing_ok=True)
-        else:
-            old.rename(unique_path(dest))
-    except OSError as exc:
-        print(f"warning: the previous file is still at {old}: {exc}", file=sys.stderr)
-
-
 def _recorded_paths(
     conn: sqlite3.Connection, result: extract_result, planned: dict[int, Path]
 ) -> dict[int, Path]:
@@ -480,24 +492,75 @@ def _recorded_paths(
 
 def _earlier_paths(
     conn: sqlite3.Connection, job_id: str, result: extract_result
-) -> list[tuple[int, str]]:
-    """files an earlier run of this job left on disk, with their current index."""
+) -> list[tuple[int, str, bool]]:
+    """(current index, path, own) of the files an earlier run of this job named.
+
+    `own`: that run downloaded the file; it did not just find it there.
+    """
     ids = {
         f"{job_id}:{idx}": (idx, f.metadata.item_id if f.metadata else None)
         for idx, f in enumerate(result.files)
     }
     rows = conn.execute(
-        "select file_id, item_id, path, size from history_files"
+        "select file_id, item_id, path, size, status from history_files"
         # no size: the download failed, so a file there now is not ours
         " where job_id = ? and path is not null and size is not null",
         (job_id,),
     ).fetchall()
-    out: list[tuple[int, str]] = []
+    out: list[tuple[int, str, bool]] = []
     for row in rows:
         idx, item_id = ids.get(row["file_id"], (-1, None))
         if Path(row["path"]).is_file() and _is_unchanged(Path(row["path"]), row["size"]):
-            out.append((idx if row["item_id"] == item_id else -1, row["path"]))
+            idx = idx if row["item_id"] == item_id else -1
+            out.append((idx, row["path"], row["status"] != "skipped"))
     return out
+
+
+def _own_paths(files: list[tuple[int, str, bool]]) -> dict[str, int]:
+    return {path_key(path): idx for idx, path, own in files if own}
+
+
+def file_recorder(
+    db: Path, job_id: str, result: extract_result, skip_indexes: set[int]
+) -> Callable[[str, str], None]:
+    """notes each file as soon as it is complete (file id, path).
+
+    After a kill the next run then knows that the file is the job's own and only
+    has to post-process it.
+    """
+    lock = Lock()
+
+    def note(file_id: str, path: str) -> None:
+        number = file_id.removeprefix(f"{job_id}:")
+        idx = int(number) if number.isdecimal() else len(result.files)
+        if idx >= len(result.files):
+            return  # a sidecar, or a file that was not in the list
+        f = result.files[idx]
+        if f.meta.get("found") or (idx in skip_indexes and not f.meta.get("fetched_again")):
+            return
+        if not Path(path).is_file():
+            return
+        file_meta = f.metadata or result.metadata
+        try:
+            # downloads finish in threads of their own
+            with lock, closing(sqlite3.connect(db, timeout=30)) as conn:
+                record_file_done(
+                    conn,
+                    job_id=job_id,
+                    site=result.site,
+                    file_id=file_id,
+                    name=f.name,
+                    path=path,
+                    status="downloaded",
+                    item_id=file_meta.item_id if file_meta else None,
+                    canonical_url=file_meta.canonical_url if file_meta else None,
+                    metadata=file_meta,
+                    compute_hash=False,
+                )
+        except sqlite3.Error as exc:  # the end of the job writes it again
+            print(f"warning: cannot store {path}: {exc}", file=sys.stderr)
+
+    return note
 
 
 def _unfinished_files(
@@ -533,6 +596,7 @@ def _archive_was_deleted(meta: item_metadata | None, dest: Path) -> bool:
     )
 
 
+@_on_error("close")
 def finalize_download(
     conn: sqlite3.Connection,
     *,
@@ -598,7 +662,8 @@ def finalize_download(
                 site=result.site,
                 file_id=f"{job_id}:{idx}",
                 name=f.name,
-                path=dest,
+                path=None if found else dest,
+                clear_path=found,
                 status="error",
                 item_id=file_meta.item_id if file_meta else None,
                 canonical_url=file_meta.canonical_url if file_meta else None,
@@ -657,9 +722,15 @@ def finalize_download(
                 compute_hash=False,
             )
 
-        complete = failure is None and idx not in failed_indexes
-        _settle_replaced(f, dest if complete else None)
+        if result.set_aside is not None:
+            result.set_aside.settle(
+                idx,
+                complete=failure is None and idx not in failed_indexes,
+                failed_check=failure is not None,
+            )
 
+    if result.set_aside is not None:
+        result.set_aside.close()
     if cancelled:
         status = "cancelled"
     elif failed == 0:

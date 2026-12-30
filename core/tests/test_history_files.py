@@ -284,6 +284,19 @@ def test_links_into_one_mega_folder_are_different_items(conn, tmp_path, monkeypa
         assert [add(u, f"{turn}-{i}") for i, u in enumerate(links)] == [known] * len(links)
     assert add(f"{base}/file/OLD", "again") is True
 
+    # an older version skipped this link without a download, and called that done
+    wrong = f"{base}/file/WRONG"
+    record_job_started(
+        conn, job_id="wrong", site="mega", source_url=wrong, output_dir=tmp_path,
+        metadata=item_metadata(site="mega", item_id="Fold1234", canonical_url=wrong),
+    )  # fmt: skip
+    record_file_done(
+        conn, job_id="wrong", site="mega", file_id="wrong:0", name="f", path=tmp_path,
+        status="skipped", item_id="Fold1234", canonical_url=wrong,
+    )  # fmt: skip
+    record_job_finished(conn, job_id="wrong", status="done", ok=1, failed=0)
+    assert [add(wrong, "w1"), add(wrong, "w2")] == [False, True]
+
 
 @pytest.mark.parametrize("kind", ["file", "folder"])
 def test_link_of_the_external_mega_tool_is_known(conn, tmp_path, kind):

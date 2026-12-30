@@ -11,6 +11,9 @@ from typing import Any, Literal
 from udl.metadata import item_metadata
 from udl.store.hashutil import hash_file_for_history
 
+# how far a download has come, next to its .part file: segments, fragments, MEGA
+resume_suffixes = (".part.udl-seg.json", ".part.udl.frag.json", ".udl.segments.json")
+
 duplicate_mode = Literal["skip", "overwrite", "rename"]
 
 
@@ -87,7 +90,8 @@ def find_duplicate(
     whole_job = """status in ('done', 'skipped') and not exists (
         select 1 from history_files f
         where f.job_id = history_jobs.id and f.role is null
-          and (f.status = 'error' or (f.status = 'skipped' and f.path is null))
+          and (f.status = 'error' or (f.status = 'skipped' and (f.path is null or f.path in (
+            select output_dir from history_jobs where output_dir is not null))))
     )"""
     if site and item_id:
         row = None
@@ -233,9 +237,14 @@ def resolve_duplicate(
     job_id: str | None = None,
     file_id: str | None = None,
     keep_old: Callable[[Path], None] | None = None,
+    keep_partial: bool = False,
 ) -> duplicate_action:
-    """`keep_old` may put the file that overwrite mode replaces somewhere safe."""
+    """for overwrite mode: `keep_old` puts the file that gets replaced somewhere safe;
+    `keep_partial`: this job goes on, so what it has fetched so far stays.
+    """
     meta = metadata
+    if not dest.with_name(dest.name + ".part").exists():
+        _forget_progress(dest)  # killed just after the file was complete
     hit = find_duplicate(
         conn,
         site=site,
@@ -266,6 +275,16 @@ def resolve_duplicate(
 
     if mode == "overwrite" and keep_old is not None:
         keep_old(dest)
+    if mode == "overwrite" and not dest.exists():
+        if keep_partial:
+            return duplicate_action(
+                action="overwrite",
+                hit=hit,
+                dest=dest,
+                already_downloaded=False,
+                message="overwriting existing download",
+            )
+        _forget_progress(dest)  # the .part it describes is deleted below
 
     if mode == "skip":
         return duplicate_action(
@@ -297,6 +316,11 @@ def resolve_duplicate(
         already_downloaded=False,
         message=f"renamed to avoid overwrite: {new_dest.name}",
     )
+
+
+def _forget_progress(dest: Path) -> None:
+    for suffix in resume_suffixes:
+        dest.with_name(dest.name + suffix).unlink(missing_ok=True)
 
 
 def _unique_path(dest: Path) -> Path:

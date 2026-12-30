@@ -213,6 +213,8 @@ def run_postprocessor_chain(
         skip_indexes=skip_indexes,
         overrides=overrides,
     )
+    # files the tool found there are checked, but not moved, changed or deleted
+    own_states = [s for s in states if not s.extracted.meta.get("found")]
     checksum_results: list[checksum_result] = []
     all_artifacts: list[artifact_result] = []
 
@@ -235,7 +237,7 @@ def run_postprocessor_chain(
             _run_av_step(states, opts, job_id=job_id, emit=emit)
         elif step == "extract":
             _run_extract_step(
-                states,
+                own_states,
                 opts,
                 result=result,
                 output_dir=output_dir,
@@ -278,7 +280,7 @@ def run_postprocessor_chain(
             _attach_artifacts(states, arts)
         elif step == "move":
             _run_move_step(
-                states,
+                own_states,
                 opts,
                 output_dir=output_dir,
                 job_id=job_id,

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -322,6 +324,109 @@ def test_a_file_the_tool_found_is_copied_not_moved(run, tmp_path):
     run("ytdlp", video, "--write-nfo", "--move-template", "S/{title}.{ext}", job="k")
     delete_history(conn, ["k"], delete_files=True)
     assert mine.read_text() == "mine"
+
+
+def test_the_job_waits_for_slow_copies_and_the_lines_after_them(run, tmp_path, monkeypatch):
+    """three found files take longer than the time a silent tool gets."""
+    videos = [{"id": f"v{n}", "title": f"Clip {n}"} for n in range(4)]
+    for n in range(3):
+        found = tmp_path / f"out/site/Clip {n} [v{n}].mp4"
+        found.parent.mkdir(parents=True, exist_ok=True)
+        found.write_text(f"mine {n}")
+
+    def copy(source, target):
+        data = Path(source).read_text()
+        Path(target).write_text(data[:3])
+        time.sleep(2)
+        Path(target).write_text(data)
+
+    monkeypatch.setattr(shutil, "copy2", copy)
+    code, events, files = run("ytdlp", videos, "--name-template", "P/{title}.{ext}")
+    assert (code, events[-1]["ok"]) == (0, 4)
+    placed = {name: text for name, text in files.items() if name.startswith("P/")}
+    assert placed == {**{f"P/Clip {n}.mp4": f"mine {n}" for n in range(3)}, "P/Clip 3.mp4": "v3"}
+    rows = connect(tmp_path / "t.sqlite3").execute("select status, size from history_files")
+    assert sorted(map(tuple, rows)) == [("done", 2), ("done", 6), ("done", 6), ("done", 6)]
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+def test_a_failed_copy_leaves_nothing_behind(run, tmp_path, monkeypatch, mode):
+    out = tmp_path / "out"
+    (out / "site").mkdir(parents=True)
+    (out / "site/Clip [v1].mp4").write_text("mine")
+    (out / "P").mkdir()
+    (out / "P/Clip.mp4").write_text("good")
+
+    def copy(source, target):
+        Path(target).write_text("mi")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copy2", copy)
+    args = ["--name-template", "P/{title}.{ext}", "--on-duplicate", mode]
+    _, _, files = run("ytdlp", [{"id": "v1", "title": "Clip"}], *args)
+    assert files == {"site/Clip [v1].mp4": "mine", "P/Clip.mp4": "good"}
+
+
+bad_sum = ["--sha256", "0" * 64]
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
+@pytest.mark.parametrize("step", ["checksum", "hook"])
+def test_a_retry_runs_the_failed_step_again(run, tmp_path, mode, step):
+    video = [{"id": "v1", "title": "Clip"}]
+    ran = tmp_path / "ran.txt"
+    command = f'"{sys.executable}" -c "open({str(ran)!r}, {{}}).write(\'1\'); {{}}"'
+    bad = ["--post-cmd", command.format("'a'", "raise SystemExit(3)")]
+    bad = bad_sum if step == "checksum" else bad
+    args = ["--on-duplicate", mode]
+    for _ in range(2):
+        assert run("ytdlp", video, *args, *bad)[0] == 1
+    good = ["--post-cmd", command.format("'a'", "pass"), "--write-nfo"]
+    ran.unlink(missing_ok=True)
+    code, _, files = run("ytdlp", video, *args, *good)
+    assert code == 0 and ran.read_text() == "1"
+    assert set(files) == {"site/Clip [v1].mp4", "site/Clip [v1].nfo"}
+    conn = connect(tmp_path / "t.sqlite3")
+    row = conn.execute("select status from history_files where file_id = 'j:0'").fetchone()
+    assert row[0] == "done"
+    delete_history(conn, ["j"], delete_files=True)
+    assert not (tmp_path / "out/site/Clip [v1].mp4").exists()
+
+
+def test_found_files_are_checked_but_not_touched(run, tmp_path):
+    video = [{"id": "v1", "title": "Clip"}]
+    mine = tmp_path / "out/site/Clip [v1].mp4"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine")
+    move = ["--move-template", "S/{title}.{ext}"]
+    for _ in range(2):  # the failed attempt does not make it the job's own file
+        assert run("ytdlp", video, *move, *bad_sum, "--on-duplicate", "overwrite")[0] == 1
+    ran = tmp_path / "ran.txt"
+    command = f'"{sys.executable}" -c "open({str(ran)!r}, \'w\')"'
+    code, _, files = run("ytdlp", video, *move, "--post-cmd", command, "--write-nfo", job="k")
+    assert code == 0 and ran.exists()
+    assert set(files) == {"site/Clip [v1].mp4", "site/Clip [v1].nfo"}
+    delete_history(connect(tmp_path / "t.sqlite3"), ["j", "k"], delete_files=True)
+    assert mine.read_text() == "mine"
+
+
+@pytest.mark.parametrize("tool", ["gallerydl", "ytdlp"])
+def test_a_job_killed_after_the_download_is_still_processed(run, tmp_path, monkeypatch, tool):
+    pages = [page(0)] if tool == "gallerydl" else [{"id": "v1", "title": "Clip"}]
+    with monkeypatch.context() as patch:
+
+        def killed(*_args, **_kwargs):
+            raise SystemExit("killed")
+
+        patch.setattr(cli, "post_download_verify", killed)
+        with pytest.raises(SystemExit):
+            run(tool, pages, "--write-nfo")
+    code, _, files = run(tool, pages, "--write-nfo")
+    assert code == 0 and len(files) == 2 and any(name.endswith(".nfo") for name in files)
+    conn = connect(tmp_path / "t.sqlite3")
+    rows = conn.execute("select status from history_files where role is null").fetchall()
+    assert [r[0] for r in rows] == ["done"]
+    assert len(delete_history(conn, ["j"], delete_files=True)["removed_files"]) == 2
 
 
 @pytest.mark.parametrize("spelling", ["same", "relative", "case"])

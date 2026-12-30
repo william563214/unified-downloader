@@ -302,7 +302,8 @@ def run_postprocess(
                         code=getattr(exc, "code", None) or "cover_failed",
                     )
 
-        if opts.embed_cover and cover_path is not None and media_path.suffix.lower() in video_exts:
+        embed = opts.embed_cover and not extracted.meta.get("found")  # it changes the file
+        if embed and cover_path is not None and media_path.suffix.lower() in video_exts:
             try:
                 if emit:
                     emit.postprocess(

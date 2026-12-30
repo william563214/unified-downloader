@@ -26,7 +26,12 @@ from urllib.parse import urlparse
 
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
-from udl.extractors.external.base import external_extractor, is_inside, place_file
+from udl.extractors.external.base import (
+    external_extractor,
+    is_inside,
+    place_file,
+    wait_for_reader,
+)
 from udl.metadata import item_metadata
 from udl.network import (
     active_network,
@@ -1188,7 +1193,7 @@ class gallerydl_extractor(external_extractor):
                     raise InterruptedError("cancelled")
                 time.sleep(0.05)
         finally:
-            t_out.join(timeout=5)
+            wait_for_reader(t_out, stdout_lines, state_lock)
             t_err.join(timeout=5)
             with state_lock:
                 # stopped before the tool said that these are complete
