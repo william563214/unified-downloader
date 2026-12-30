@@ -31,6 +31,19 @@ udl get URL -o DIR --exec-cmd 'echo done {path}' --exec-timeout 60
 udl get URL -o DIR --outtmpl-na NA
 ```
 
+### 指令裡的 `{path}`
+
+`{path}` 會換成檔案的完整路徑，並保持為單一參數。檔名由網站決定，因此不要把 `{path}` 寫進另一個 shell 的指令字串，改成當作參數傳入：
+
+| 用途 | 寫法 |
+|------|------|
+| `sh`／`bash`／`zsh` | `sh -c 'echo done "$1"' sh {path}` |
+| PowerShell | `powershell -File C:\tools\post.ps1 {path}`，在腳本裡用 `param([string]$Path)` 接收 |
+
+不要寫成 `sh -c "echo done {path}"` 或 `powershell -Command "… {path}"`：shell 會把檔名裡的特殊字元當成指令的一部分。掃毒 hook 的指令也適用。
+
+Windows 的批次檔與 `cmd /c` 會自動替路徑加上引號；路徑含有 `%` 時不執行。批次檔請用 `%~1` 取得不含引號的路徑。
+
 ## 設定（udl.config.json）
 
 ```json

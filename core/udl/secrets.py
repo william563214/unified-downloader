@@ -126,6 +126,13 @@ def set_secret(key: str, value: str) -> None:
     data = _read_fallback()
     data[name] = value
     _write_fallback(data)
+    # reads prefer the keychain: an old value there would hide this one
+    try:
+        import keyring
+
+        keyring.delete_password(service_name, name)
+    except Exception:  # noqa: BLE001 — usually there is none
+        pass
 
 
 def get_secret(key: str) -> str | None:

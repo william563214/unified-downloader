@@ -80,6 +80,32 @@ export type JobRow = {
   stopping?: boolean;
 };
 
+/** what the core's last "done" line says about the whole job */
+export function finishedJob(job: JobRow, line: Record<string, unknown>): JobRow {
+  const failed = typeof line.failed === "number" ? line.failed : job.failed;
+  const missing = Number(failed) > 0;
+  return {
+    ...job,
+    status: missing ? "error" : "done",
+    ok: typeof line.ok === "number" ? line.ok : job.ok,
+    failed,
+    message:
+      line.already_downloaded === true
+        ? "已下載（略過）"
+        : job.message || (missing ? `${failed} 個檔案下載失敗` : undefined),
+  };
+}
+
+/** true when this line ends a job with every file there: that uses up a run-once queue */
+export function completesRun(job: JobRow, line: Record<string, unknown>): boolean {
+  return (
+    line.ev === "done" &&
+    !line.file &&
+    (job.status === "running" || job.status === "queued") &&
+    finishedJob(job, line).status === "done"
+  );
+}
+
 export type QueueFilter =
   | "all"
   | "active"

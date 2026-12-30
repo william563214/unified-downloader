@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 import struct
 import zipfile
@@ -37,7 +38,7 @@ def test_extracts_into_folder_named_after_archive(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name", ["../evil.txt", "a/../../evil.txt", "/evil.txt", "C:/evil.txt", "..\\evil.txt"]
+    "name", ["../evil.txt", "a/../../evil.txt", "/evil.txt", "C:/evil.txt", "..\\evil.txt", "."]
 )
 def test_paths_outside_the_folder_are_refused(tmp_path, name):
     archive = make_zip(tmp_path / "x.zip", (name, "x"))
@@ -168,3 +169,221 @@ def test_shift_jis_names_are_decoded(tmp_path):
     archive.write_bytes(archive.read_bytes().replace(b"XXXXXX", "初音ミ".encode("cp932")))
     assert extract_zip(archive, options()).ok
     assert files_under(tmp_path) == ["x.zip", "x/初音ミ.txt"]
+
+
+def test_second_archive_of_the_same_name_gets_its_own_folder(tmp_path):
+    for content in ("album A", "album B"):
+        archive = make_zip(tmp_path / "photos.zip", ("001.jpg", content))
+        assert extract_zip(archive, options(delete_zip=True)).deleted_archive
+    assert (tmp_path / "photos/001.jpg").read_text() == "album A"
+    assert (tmp_path / "photos (1)/001.jpg").read_text() == "album B"
+
+
+def test_an_empty_folder_of_that_name_is_used(tmp_path):
+    (tmp_path / "Vol.1").mkdir()
+    archive = make_zip(tmp_path / "Vol.1.zip", ("a.txt", "1"))
+    for _ in range(2):
+        assert extract_zip(archive, options()).ok
+    assert files_under(tmp_path) == ["Vol.1 (1)/a.txt", "Vol.1.zip", "Vol.1/a.txt"]
+
+
+def test_members_differing_only_in_case_are_both_kept(tmp_path):
+    archive = make_zip(tmp_path / "x.zip", ("README", "upper"), ("readme", "lower"))
+    result = extract_zip(archive, options(delete_zip=True))
+    assert result.ok
+    contents = sorted(p.read_text() for p in (tmp_path / "x").iterdir())
+    assert contents == ["lower", "upper"]
+
+
+@pytest.mark.parametrize("destination", ["subfolder", "same_folder"])
+def test_failure_part_way_removes_only_what_it_wrote(tmp_path, destination):
+    archive = tmp_path / "x.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("new/good.txt", "fine")
+        zf.writestr("mine/also.txt", "fine")
+        zf.writestr("mine/v.bin", b"A" * 5000)
+    archive.write_bytes(archive.read_bytes().replace(b"A" * 5000, b"A" * 4999 + b"B"))
+    for folder in ("mine", "x/mine"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "v.bin").write_text("mine")
+    before = sorted(tmp_path.rglob("*"))
+    result = extract_zip(archive, options(destination=destination, delete_zip=True))
+    assert (result.ok, result.code) == (False, "extract_failed")
+    assert sorted(tmp_path.rglob("*")) == before
+    assert (tmp_path / "x/mine/v.bin").read_text() == "mine"
+
+
+@pytest.mark.parametrize("name", [
+        "report.docx",
+        "book.epub",
+        "app.apk",
+        "comic.cbz",
+        "report.docx.2",
+        "app.apk.1",
+    ],
+)
+def test_documents_that_happen_to_be_zips_are_left_alone(tmp_path, name):
+    archive = make_zip(tmp_path / name, ("a.xml", "1"))
+    assert extract_zip(archive, options(delete_zip=True)) is None
+    assert files_under(tmp_path) == [name]
+
+
+@pytest.mark.parametrize("name", [
+        "download",
+        "download.bin",
+        "My album Vol. 1",
+        "x.ZIP",
+        "download.php",
+        "get.aspx",
+        "Release v1.2",
+        "pack.zip.1",
+        "x.zip.001",
+        "pack.v1.2.3",
+        "tool.v1.2",
+        "My.Album.2023",
+    ],
+)
+def test_unnamed_archives_are_recognized_by_content(tmp_path, name):
+    assert zip_extract.is_zip_candidate(make_zip(tmp_path / name, ("a.txt", "1")))
+
+
+def test_member_names_windows_cannot_store(tmp_path, monkeypatch):
+    members = [
+        ("Episode 1: Foo.mp4", "1"),
+        ("What?.mp3", "2"),
+        ("What*.mp3", "3"),
+        ("dir. /aux.txt", "4"),
+        ("ab:c/", ""),
+        (".htaccess", "5"),
+    ]
+    archive = make_zip(tmp_path / "x.zip", *members)
+    monkeypatch.setattr(zip_extract.sys, "platform", "win32")
+    result = extract_zip(archive, options())
+    monkeypatch.undo()
+    assert result.ok, result
+    assert files_under(tmp_path / "x") == [
+        ".htaccess",
+        "Episode 1_ Foo.mp4",
+        "What_ (1).mp3",
+        "What_.mp3",
+        "dir/_aux.txt",
+    ]
+    assert (tmp_path / "x/ab_c").is_dir()
+
+
+def test_paths_outside_the_folder_are_refused_on_windows_too(tmp_path, monkeypatch):
+    archive = make_zip(tmp_path / "x.zip", ("a/../../evil.txt", "x"))
+    monkeypatch.setattr(zip_extract.sys, "platform", "win32")
+    assert extract_zip(archive, options()).code == "zip_slip"
+
+
+# every guess affects the others, so a change has to keep all of these
+samples = [
+    (encoding, name)
+    for encodings, names in {
+        "cp932": "画像ﾌｧｲﾙ.jpg ｶﾗｵｹ音源.mp3 ﾊﾞｯｸｱｯﾌﾟ.txt ﾃﾞｰﾀ.txt ﾃﾞｰﾀ.csv ﾌｧｲﾙ一覧.xls "
+        "ﾎﾞｰｶﾛ曲集.mp3 ﾒﾆｭｰ.txt ﾃｽﾄ.txt ｲﾗｽﾄ集.jpg ﾏﾝｶﾞ用.jpg "
+        "初音ミ.txt 初音ミク.txt 【東方】紅魔郷.mp3 第１話.mp4 "
+        "（完全版）.mp4 第1話.mp4 写真.jpg 動画.mp4 新しいフォルダー/画像.png 十.txt 予定表.txt "
+        "音楽.mp3 説明書.txt 日本語.txt 能力.txt 卒業アルバム/写真１.jpg",
+        "gbk": "图片.jpg 图片/1.jpg 图片1.png 目录.txt 说明.txt 照片.jpg 视频教程.mp4 音乐.mp3 "
+        "我的文档.doc 中文.txt 作品集.zip 下载.txt 第01话.mp4 资料.txt 风景.jpg 使用说明书.txt "
+        "封面.jpg 高清.mp4 新建文本文档.txt",
+        "cp950": "許蓋功.txt 新增資料夾/圖片.jpg 第一章.mp4 照片.jpg 影片.mp4 音樂.mp3 "
+        "我的文件.doc 繁體中文.txt 下載.txt 風景.jpg 封面.jpg 使用說明書.txt 高畫質.mp4 "
+        "上.mp4 新.txt 2023年.txt 6寸.jpg",
+        "cp437 cp850 utf-8": "España.txt mañana.txt El\xa0niño.mp4 Año\xa0nuevo.jpg "
+        "Muñoz\xa0-\xa0Señor.mp3 SEÑAL.txt baño.txt otoño.jpg piñata.png señores.txt café.txt "
+        "Receta\xa0de\xa0ñoquis.mp4 ñoquis.mp4 Ñoño.txt Ñengo\xa0Flow.mp3 Ñuñoa.jpg Los\xa0ñus.txt "
+        "Saúl\xa0Ñíguez.mp4 Compañía\xa0Ñoña.pdf",
+        "utf-8": "Привет.txt Новая\xa0папка/Документ.doc Ελλάδα.txt Φωτογραφίες/1.jpg Łódź.txt "
+        "İstanbul.txt Việt\xa0Nam.txt München.txt Espan\u0303a.txt 画像.jpg 图片.jpg 圖片.jpg",
+    }.items()
+    for encoding in encodings.split()
+    for name in (n.replace("\xa0", " ") for n in names.split(" "))
+]
+
+
+@pytest.mark.parametrize(
+    ("encoding", "name"),
+    [
+        ("gbk", "测试文件.txt"),
+        ("gbk", "新建文件夹/图片.jpg"),
+        ("gbk", "第一章.mp4"),
+        ("cp950", "測試檔案.txt"),
+        ("cp950", "說明.txt"),
+        ("cp950", "功能.txt"),
+        ("cp932", "ソフト.txt"),
+        ("cp932", "表示.txt"),
+        ("cp932", "ｱｲｳ.txt"),
+        *samples,
+    ],
+)
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_old_style_names_are_decoded(monkeypatch, encoding, name, sep):
+    # on Windows zipfile replaces every 0x5C byte in ZipInfo.filename
+    monkeypatch.setattr(zipfile.os, "sep", sep)
+    info = zipfile.ZipInfo(name.encode(encoding).decode("cp437"))
+    monkeypatch.undo()
+    assert zip_extract.decode_zip_filename(info) == name
+
+
+def test_unicode_path_extra_field_wins_over_the_old_name():
+    info = zipfile.ZipInfo("測試.txt".encode("cp950").decode("cp437"))
+    info.filename = "測試.txt"  # what zipfile does with that field
+    assert zip_extract.decode_zip_filename(info) == "測試.txt"
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads all")
+@pytest.mark.parametrize("mode", [0o000, 0o300])
+def test_a_folder_that_cannot_be_listed_is_left_alone(tmp_path, mode):
+    archive = make_zip(tmp_path / "p.zip", ("a.txt", "1"))
+    (tmp_path / "p").mkdir(mode=mode)
+    try:
+        result = extract_zip(archive, options())
+    finally:
+        (tmp_path / "p").chmod(0o700)
+    assert result.ok
+    assert files_under(tmp_path) == ["p (1)/a.txt", "p.zip"]
+
+
+def test_a_drive_that_disappears_ends_the_extraction(monkeypatch):
+    calls = iter(range(1000))
+    monkeypatch.setattr(zip_extract.Path, "exists", lambda _self: next(calls) < 0)
+    created = []
+    zip_extract._make_dirs(zip_extract.Path("/"), created)
+    assert created == []
+
+
+def test_the_first_part_of_a_split_archive_is_left_alone(tmp_path):
+    whole = make_zip(tmp_path / "x.zip", ("a.txt", "1"), ("b.txt", "2")).read_bytes()
+    part = tmp_path / "big.zip.001"
+    part.write_bytes(whole[: len(whole) // 2])
+    assert extract_zip(part, options(delete_zip=True)) is None
+    assert part.exists()
+
+
+@pytest.mark.parametrize("cut", range(5, 100, 10))
+def test_a_split_part_with_whole_archives_inside_is_left_alone(tmp_path, cut):
+    inner = make_zip(tmp_path / "inner.cbz", ("1.jpg", os.urandom(2000))).read_bytes()
+    with zipfile.ZipFile(tmp_path / "big.zip", "w") as zf:
+        for n in range(20):
+            zf.writestr(f"{n}.cbz", inner)
+    whole = (tmp_path / "big.zip").read_bytes()
+    part = tmp_path / "big.zip.001"
+    part.write_bytes(whole[: len(whole) * cut // 100])
+    assert extract_zip(part, options(delete_zip=True)) is None
+    assert part.exists()
+
+
+def make_multi_disk_zip(path):
+    data = make_zip(path, ("a.txt", "1")).read_bytes()
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 0, 2)
+    path.write_bytes(data[:-22] + locator + data[-22:])
+    return path
+
+
+@pytest.mark.parametrize("name", ["download", "x.zip.001"])
+def test_a_damaged_archive_is_reported(tmp_path, name):
+    result = extract_zip(make_multi_disk_zip(tmp_path / name), options())
+    assert (result.ok, result.code) == (False, "extract_failed")

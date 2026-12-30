@@ -2,11 +2,15 @@
 
 Never write passwords into config logs history or SQLite.
 Legacy single key zip.password is migrated into the list on first load.
+
+The list is one JSON value. On Windows, where a keychain value may have only
+1280 characters, it holds ids and labels, and each password has its own entry.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -37,33 +41,32 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _entry_key(entry_id: str) -> str:
+    return f"{zip_passwords_key}.{entry_id}"
+
+
+def _stored_items() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(get_secret(zip_passwords_key) or "[]")
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = data.get("entries") or data.get("passwords")
+    return [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+
+
 def load_password_entries() -> list[password_entry]:
     """load ordered entries; migrate legacy zip.password when list empty."""
-    raw = get_secret(zip_passwords_key)
     entries: list[password_entry] = []
-    if raw:
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            data = None
-        if isinstance(data, dict):
-            items = data.get("entries") or data.get("passwords") or []
-        elif isinstance(data, list):
-            items = data
-        else:
-            items = []
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                pwd = item.get("password")
-                if pwd is None or str(pwd) == "":
-                    continue
-                eid = str(item.get("id") or _new_id())
-                label = str(item.get("label") or "")
-                entries.append(
-                    password_entry(id=eid, label=label, password=str(pwd))
-                )
+    for item in _stored_items():
+        pwd = item.get("password")
+        if pwd is None and item.get("id"):
+            pwd = get_secret(_entry_key(str(item["id"])))
+        if pwd is None or str(pwd) == "":
+            continue
+        eid = str(item.get("id") or _new_id())
+        label = str(item.get("label") or "")
+        entries.append(password_entry(id=eid, label=label, password=str(pwd)))
 
     if not entries:
         legacy = get_secret(zip_password_key)
@@ -77,12 +80,18 @@ def load_password_entries() -> list[password_entry]:
 
 
 def save_password_entries(entries: list[password_entry]) -> None:
-    payload = {
-        "entries": [
-            {"id": e.id, "label": e.label, "password": e.password} for e in entries
-        ]
-    }
-    set_secret(zip_passwords_key, json.dumps(payload, ensure_ascii=False))
+    items = [{"id": e.id, "label": e.label, "password": e.password} for e in entries]
+    removed: set[str] = set()
+    if sys.platform == "win32":
+        removed = {str(i.get("id")) for i in _stored_items() if "password" not in i}
+        for item in items:
+            key, password = _entry_key(item["id"]), item.pop("password")
+            if get_secret(key) != password:
+                set_secret(key, password)
+            removed.discard(item["id"])
+    set_secret(zip_passwords_key, json.dumps({"entries": items}, ensure_ascii=False))
+    for entry_id in removed:
+        delete_secret(_entry_key(entry_id))
 
 
 def list_password_public() -> list[dict[str, Any]]:

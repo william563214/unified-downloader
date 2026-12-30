@@ -2412,22 +2412,27 @@ async fn wait_for_jobs(app: &AppHandle, job_ids: &[String]) -> bool {
     true
 }
 
+/// One command per 200 jobs: Windows limits a command line to 32,767 characters.
+fn set_status_commands(job_ids: &[String], status: &str) -> Vec<Vec<String>> {
+    job_ids
+        .chunks(200)
+        .map(|ids| {
+            vec![
+                "queue".into(),
+                "set-status".into(),
+                ids.join(","),
+                status.into(),
+                "--json".into(),
+            ]
+        })
+        .collect()
+}
+
 async fn set_queue_status(app: &AppHandle, job_ids: &[String], status: &str) -> Result<(), String> {
-    if job_ids.is_empty() {
-        return Ok(());
+    for args in set_status_commands(job_ids, status) {
+        run_udl_json(app, args).await?;
     }
-    run_udl_json(
-        app,
-        vec![
-            "queue".into(),
-            "set-status".into(),
-            job_ids.join(","),
-            status.into(),
-            "--json".into(),
-        ],
-    )
-    .await
-    .map(|_| ())
+    Ok(())
 }
 
 /// A failed status update does not mean the jobs still run, so report both.
@@ -3031,7 +3036,7 @@ async fn schedule_quota(
 }
 
 #[tauri::command]
-fn system_power_action(action: String) -> Result<serde_json::Value, String> {
+fn system_power_action(app: AppHandle, action: String) -> Result<serde_json::Value, String> {
     // macOS + Windows primary; Linux best-effort for local/dev
     let action = action.trim().to_lowercase();
     let os = std::env::consts::OS;
@@ -3041,11 +3046,11 @@ fn system_power_action(action: String) -> Result<serde_json::Value, String> {
             "action": "notify",
             "message": "排程佇列已完成"
         })),
-        "quit" => Ok(serde_json::json!({
-            "ok": true,
-            "action": "quit",
-            "needs_frontend": true
-        })),
+        // closing the window would only hide it while minimize-to-tray is on
+        "quit" => {
+            app.exit(0);
+            Ok(serde_json::json!({ "ok": true, "action": "quit" }))
+        }
         "sleep" => {
             let status = match os {
                 "macos" => std::process::Command::new("pmset")
@@ -3191,6 +3196,23 @@ async fn repair_scan(
         .map_err(|e| format!("parse repair scan: {e}; raw={stdout}; err={stderr}"))
 }
 
+/// What to repair: arguments, and a line for stdin. A list of issues goes to
+/// stdin (Windows limits the command line) and already carries the ids.
+fn repair_selection(
+    job_ids: Vec<String>,
+    file_row_ids: Vec<i64>,
+    issues: Option<serde_json::Value>,
+) -> (Vec<String>, Option<String>) {
+    if let Some(issues) = issues {
+        return (vec!["--issues".into(), "-".into()], Some(format!("{issues}\n")));
+    }
+    let jobs = job_ids.into_iter().flat_map(|id| ["--job-id".into(), id]);
+    let files = file_row_ids
+        .into_iter()
+        .flat_map(|id| ["--file-row-id".into(), id.to_string()]);
+    (jobs.chain(files).collect(), None)
+}
+
 #[tauri::command]
 async fn repair_fix(
     app: AppHandle,
@@ -3210,18 +3232,12 @@ async fn repair_fix(
         action,
         "--json".into(),
     ];
-    if let Some(ids) = job_ids {
-        for id in ids {
-            args.push("--job-id".into());
-            args.push(id);
-        }
-    }
-    if let Some(ids) = file_row_ids {
-        for id in ids {
-            args.push("--file-row-id".into());
-            args.push(id.to_string());
-        }
-    }
+    let (selection, input) = repair_selection(
+        job_ids.unwrap_or_default(),
+        file_row_ids.unwrap_or_default(),
+        issues,
+    );
+    args.extend(selection);
     if let Some(path) = relink_path.filter(|s| !s.trim().is_empty()) {
         args.push("--relink-path".into());
         args.push(path);
@@ -3229,10 +3245,6 @@ async fn repair_fix(
     if let Some(out) = output.filter(|s| !s.trim().is_empty()) {
         args.push("--output".into());
         args.push(out);
-    }
-    if let Some(iss) = issues {
-        args.push("--issues".into());
-        args.push(iss.to_string());
     }
     if let Some(pw) = extract_password.filter(|s| !s.trim().is_empty()) {
         args.push("--extract-password".into());
@@ -3245,7 +3257,12 @@ async fn repair_fix(
         args.push("--password-label".into());
         args.push(label);
     }
-    let (mut rx, _child) = spawn_udl(&app, args)?;
+    let (mut rx, mut child) = spawn_udl(&app, args)?;
+    if let Some(input) = input {
+        child
+            .write(input.as_bytes())
+            .map_err(|e| format!("send repair issues: {e}"))?;
+    }
     let (stdout, stderr, code) = collect_stdout_json(&mut rx).await?;
     if code.unwrap_or(1) != 0 {
         return Err(format!("udl repair fix exited {:?}: {stderr}", code));
@@ -4045,6 +4062,13 @@ pub fn run() {
     };
 
     let mut builder = tauri::Builder::default()
+        // must stay first: a second start hands over here and exits before it does anything
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+            }
+            let _ = show_main_window(app.clone());
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -4081,6 +4105,11 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+            }
+            // left alone it keeps the app running without a main window, and a
+            // new start only hands over to this process
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                let _ = close_geetest_window(window.app_handle().clone());
             }
         })
         .invoke_handler(main_window_only(tauri::generate_handler![
@@ -4319,6 +4348,34 @@ mod tests {
         store.set(&missing, &state);
         assert_eq!(store.get(&missing), state);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_jobs_are_split_into_short_commands() {
+        let ids: Vec<String> = (0..1000).map(|_| Uuid::new_v4().to_string()).collect();
+        let commands = set_status_commands(&ids, "cancelled");
+        for args in &commands {
+            assert!(args.join(" ").len() < 32_767 / 2);
+        }
+        let sent: Vec<&str> = commands.iter().flat_map(|args| args[2].split(',')).collect();
+        assert_eq!(sent, ids);
+        assert!(set_status_commands(&[], "cancelled").is_empty());
+    }
+
+    #[test]
+    fn repair_issues_are_not_on_the_command_line() {
+        let issue = serde_json::json!({"job_id": "a", "file_row_id": 1, "title": "x\ny"});
+        let issues = serde_json::Value::Array(vec![issue; 500]);
+        let (args, input) = repair_selection(vec!["a".into()], vec![1], Some(issues.clone()));
+        assert_eq!(args, ["--issues", "-"]);
+        let line = input.unwrap();
+        // the core reads a single line
+        assert_eq!(line.matches('\n').count(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), issues);
+
+        let (args, input) = repair_selection(vec!["a".into()], vec![1], None);
+        assert_eq!(args, ["--job-id", "a", "--file-row-id", "1"]);
+        assert_eq!(input, None);
     }
 
     #[test]

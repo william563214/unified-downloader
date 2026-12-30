@@ -81,13 +81,22 @@ def time_in_window(
     return minutes >= start_m or minutes < end_m
 
 
+def window_weekday(now: datetime, start_time: str | None, end_time: str | None) -> int:
+    """day the window began: after midnight an overnight one is yesterday's."""
+    start = _parse_hhmm(start_time)
+    end = _parse_hhmm(end_time)
+    if start and end and (now.hour, now.minute) < end < start:
+        return (now.weekday() - 1) % 7
+    return now.weekday()
+
+
 def queue_window_active(queue: named_queue, now: datetime | None = None) -> bool:
     now = now or datetime.now()
     if not queue.enabled:
         return False
     if queue.repeat_mode == "once" and queue.once_completed_at:
         return False
-    if not day_matches(queue.day_spec, now.weekday()):
+    if not day_matches(queue.day_spec, window_weekday(now, queue.start_time, queue.end_time)):
         return False
     return time_in_window(now, queue.start_time, queue.end_time)
 
@@ -102,7 +111,8 @@ def resolve_profile_speed_bps(
         return None
     matched: list[int] = []
     for window in profile.windows:
-        if not day_matches(window.day_spec, now.weekday()):
+        weekday = window_weekday(now, window.start_time, window.end_time)
+        if not day_matches(window.day_spec, weekday):
             continue
         if not time_in_window(now, window.start_time, window.end_time):
             continue
@@ -296,13 +306,14 @@ def evaluate_scheduler(
         base_bps = parse_speed_limit(base_speed_limit)
         runtimes: list[queue_runtime] = []
         for queue in list_named_queues(conn):
+            weekday = window_weekday(now, queue.start_time, queue.end_time)
             active = queue_window_active(queue, now)
             reason = None
             if not queue.enabled:
                 reason = "disabled"
             elif queue.repeat_mode == "once" and queue.once_completed_at:
                 reason = "once_completed"
-            elif not day_matches(queue.day_spec, now.weekday()):
+            elif not day_matches(queue.day_spec, weekday):
                 reason = "outside_days"
             elif not time_in_window(now, queue.start_time, queue.end_time):
                 reason = "outside_window"

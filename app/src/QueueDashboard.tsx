@@ -1,3 +1,4 @@
+import { type ChangeEvent, useRef, useState } from "react";
 import { statusLabel } from "./errors";
 import { formatBytes, formatEta, formatSpeed, jobProgress, siteTone } from "./format";
 import type { JobRow, QueueFilter } from "./jobTypes";
@@ -40,6 +41,49 @@ function matchesFilter(job: JobRow, filter: QueueFilter): boolean {
     default:
       return true;
   }
+}
+
+/** Half-typed numbers must not start downloads: applies on Enter or on leaving. */
+function LimitInput({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (n: number) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+
+  function apply(typed: string | null) {
+    window.clearTimeout(timer.current);
+    setText(null);
+    const n = Number(typed);
+    if (Number.isInteger(n) && n >= 1 && n <= 8 && n !== value) onChange(n);
+  }
+
+  function edit(e: ChangeEvent<HTMLInputElement>) {
+    const typed = e.target.value;
+    setText(typed);
+    window.clearTimeout(timer.current);
+    // the arrows give no input type; they apply after a short pause
+    if (!(e.nativeEvent as InputEvent).inputType) {
+      timer.current = window.setTimeout(() => apply(typed), 500);
+    }
+  }
+
+  return (
+    <input
+      type="number"
+      min={1}
+      max={8}
+      value={text ?? value}
+      onChange={edit}
+      onBlur={() => apply(text)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") apply(text);
+      }}
+    />
+  );
 }
 
 export function QueueDashboard({
@@ -87,13 +131,7 @@ export function QueueDashboard({
         </div>
         <label className="field compact concurrency-inline">
           <span>並發</span>
-          <input
-            type="number"
-            min={1}
-            max={8}
-            value={maxConcurrent}
-            onChange={(e) => onMaxConcurrentChange(Number(e.target.value) || 1)}
-          />
+          <LimitInput value={maxConcurrent} onChange={onMaxConcurrentChange} />
         </label>
       </div>
 

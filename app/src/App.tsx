@@ -25,7 +25,14 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
+import {
+  type JobRow,
+  type QueueFilter,
+  completesRun,
+  finishedJob,
+  newJobId,
+  skippedVideos,
+} from "./jobTypes";
 import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
@@ -94,6 +101,8 @@ import {
   type PendingPowerAction,
   type SchedulerStatus,
   after_completion_labels,
+  blocksPower,
+  finishedQueues,
   statusReader,
 } from "./scheduler";
 import "./App.css";
@@ -389,6 +398,8 @@ export default function App() {
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(
     null,
   );
+  // false until the first answer, or failure, about schedules and quota
+  const [schedulerAsked, setSchedulerAsked] = useState(false);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const [pendingPower, setPendingPower] = useState<PendingPowerAction | null>(
     null,
@@ -397,6 +408,8 @@ export default function App() {
   const resumedRef = useRef(false);
   const restoredRef = useRef(false);
   const jobsRef = useRef<JobRow[]>([]);
+  const queuesRef = useRef<SchedulerStatus["queues"]>([]);
+  queuesRef.current = schedulerStatus?.queues ?? [];
   const settingsRef = useRef(settings);
   const [iwaraSyncing, setIwaraSyncing] = useState(false);
   const [iwaraSyncer] = useState(() =>
@@ -417,7 +430,13 @@ export default function App() {
     }),
   );
   const notifiedRef = useRef<Set<string>>(new Set());
-  const afterFiredRef = useRef<Set<string>>(new Set());
+  // queues that had unfinished jobs and have not run their after-action yet
+  const busyQueuesRef = useRef<Set<string>>(new Set());
+  // queues that completed at least one job since they last finished
+  const ranQueuesRef = useRef<Set<string>>(new Set());
+  // limit being written to the default queue, and how many writes have ended
+  const wantedLimitRef = useRef<number | null>(null);
+  const limitWritesRef = useRef(0);
   const powerTimerRef = useRef<number | null>(null);
   // when the user last changed a job; older DB snapshots must not undo it
   const touchedRef = useRef<Map<string, number>>(new Map());
@@ -741,6 +760,10 @@ export default function App() {
       if (ev === "done" || ev === "error") {
         touchedRef.current.set(job_id, Date.now());
       }
+      const target = jobsRef.current.find((j) => j.id === job_id);
+      if (target && completesRun(target, line)) {
+        ranQueuesRef.current.add(target.queueName || "default");
+      }
       setJobs((prev) =>
         prev.map((job) => {
           if (job.id !== job_id) return job;
@@ -940,16 +963,7 @@ export default function App() {
                 ),
               };
             }
-            return {
-              ...job,
-              status: "done",
-              ok: typeof line.ok === "number" ? line.ok : job.ok,
-              failed: typeof line.failed === "number" ? line.failed : job.failed,
-              message:
-                line.already_downloaded === true
-                  ? "已下載（略過）"
-                  : job.message,
-            };
+            return finishedJob(job, line);
           }
           if (ev === "error") {
             const code = line.code ? String(line.code) : null;
@@ -1042,12 +1056,17 @@ export default function App() {
   }, []);
 
   const refreshScheduler = useCallback(async () => {
+    const writes = limitWritesRef.current;
     try {
       const { status, startedAt } = await readSchedulerStatus(
         settings.speedLimit || null,
       );
       // copied, so a reused answer still re-runs the effect that starts jobs
-      setSchedulerStatus({ ...status });
+      // an answer from before the end of a write may have the old limit
+      if (wantedLimitRef.current == null && writes === limitWritesRef.current) {
+        setSchedulerStatus({ ...status });
+        setSchedulerAsked(true);
+      }
       if (status.jobs && restoredRef.current) {
         const rows = status.jobs;
         setJobs((prev) =>
@@ -1060,8 +1079,12 @@ export default function App() {
       }
     } catch {
       /* schedule optional when sidecar missing */
+      setSchedulerAsked(true);
     }
   }, [settings.speedLimit]);
+  // for work that outlives a render: asks with the settings of that moment
+  const refreshSchedulerRef = useRef(refreshScheduler);
+  refreshSchedulerRef.current = refreshScheduler;
 
   useEffect(() => {
     void refreshScheduler();
@@ -1070,6 +1093,20 @@ export default function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [refreshScheduler]);
+
+  // the default queue decides how many jobs run; settings only show its limit
+  useEffect(() => {
+    const queueLimit = schedulerStatus?.queues.find(
+      (q) => q.name === "default",
+    )?.max_concurrent;
+    const shown = settings.maxConcurrent;
+    if (queueLimit == null || queueLimit === shown) return;
+    if (wantedLimitRef.current != null) return;
+    setSettings((s) => ({ ...s, maxConcurrent: queueLimit }));
+    setSettingsDraft((s) =>
+      s.maxConcurrent === shown ? { ...s, maxConcurrent: queueLimit } : s,
+    );
+  }, [schedulerStatus, settings.maxConcurrent]);
 
   // the first check comes 30 seconds after the start, once the app has settled
   useEffect(() => {
@@ -1107,14 +1144,9 @@ export default function App() {
               powerTimerRef.current = null;
             }
             void (async () => {
+              const queues = queuesRef.current;
+              if (blocksPower(jobsRef.current, prev.queueName, queues)) return;
               try {
-                if (prev.action === "quit") {
-                  const { getCurrentWindow } = await import(
-                    "@tauri-apps/api/window"
-                  );
-                  await getCurrentWindow().close();
-                  return;
-                }
                 await invoke("system_power_action", { action: prev.action });
               } catch (e) {
                 setError(humanizeError(String(e)));
@@ -1246,7 +1278,18 @@ export default function App() {
     })();
   }, []);
 
+  const historyKey = JSON.stringify([
+    historySite,
+    historyStatus,
+    historyTag,
+    historyQuery,
+  ]);
+  const historyKeyRef = useRef(historyKey);
+  historyKeyRef.current = historyKey;
+
   const refreshHistory = useCallback(async () => {
+    // answers can arrive out of order; only the one for the current filters counts
+    const isCurrent = () => historyKeyRef.current === historyKey;
     setHistoryBusy(true);
     setError(null);
     try {
@@ -1259,18 +1302,20 @@ export default function App() {
         order: "desc",
         limit: 200,
       });
+      if (!isCurrent()) return;
       setHistoryRows(Array.isArray(rows) ? rows : []);
       setSelectedHistory(new Set());
     } catch (e) {
-      setError(humanizeError(String(e)));
+      if (isCurrent()) setError(humanizeError(String(e)));
     } finally {
-      setHistoryBusy(false);
+      if (isCurrent()) setHistoryBusy(false);
     }
-  }, [historyQuery, historySite, historyStatus, historyTag]);
+  }, [historyKey, historyQuery, historySite, historyStatus, historyTag]);
 
   useEffect(() => {
     if (page !== "history") return;
-    void refreshHistory();
+    const handle = window.setTimeout(() => void refreshHistory(), 300);
+    return () => window.clearTimeout(handle);
   }, [page, refreshHistory]);
 
   useEffect(() => {
@@ -1295,7 +1340,7 @@ export default function App() {
   }, [historyRows]);
 
   useEffect(() => {
-    if (schedulerStatus?.quota?.exceeded) return;
+    if (!schedulerAsked || schedulerStatus?.quota?.exceeded) return;
     const queued = jobs.filter((j) => j.status === "queued");
     if (queued.length === 0 || startingRef.current) return;
 
@@ -1328,29 +1373,22 @@ export default function App() {
       }
       startingRef.current = false;
     })();
-  }, [jobs, settings.maxConcurrent, launchJob, schedulerStatus]);
+  }, [jobs, settings.maxConcurrent, launchJob, schedulerAsked, schedulerStatus]);
 
   useEffect(() => {
-    if (!schedulerStatus) return;
-    for (const runtime of schedulerStatus.queues) {
-      if (runtime.after_completion === "none") continue;
+    const queues = schedulerStatus?.queues ?? [];
+    const pending = pendingPower?.queueName;
+    if (pending != null && blocksPower(jobs, pending, queues)) {
+      cancelPendingPower();
+      // counts down again once that work has finished
+      busyQueuesRef.current.add(pending);
+    }
+    for (const runtime of finishedQueues(busyQueuesRef.current, jobs, queues)) {
       const name = runtime.name;
-      const related = jobs.filter((j) => (j.queueName || "default") === name);
-      if (related.length === 0) continue;
-      const unfinished = related.some(
-        (j) => j.status === "queued" || j.status === "running" || j.status === "paused",
-      );
-      if (unfinished) {
-        afterFiredRef.current.delete(name);
-        continue;
-      }
-      const allTerminal = related.every((j) =>
-        ["done", "error", "cancelled"].includes(j.status),
-      );
-      if (!allTerminal || afterFiredRef.current.has(name)) continue;
-      afterFiredRef.current.add(name);
       beginAfterAction(runtime.after_completion, name);
-      if (runtime.queue.repeat_mode === "once") {
+      // cancelled and failed jobs do not use up the single run
+      const ran = ranQueuesRef.current.delete(name);
+      if (ran && runtime.queue.repeat_mode === "once") {
         void invoke("schedule_complete_once", { name })
           .then(() => refreshScheduler())
           .catch(() => {
@@ -1358,7 +1396,14 @@ export default function App() {
           });
       }
     }
-  }, [jobs, schedulerStatus, beginAfterAction, refreshScheduler]);
+  }, [
+    jobs,
+    schedulerStatus,
+    pendingPower?.queueName,
+    cancelPendingPower,
+    beginAfterAction,
+    refreshScheduler,
+  ]);
 
   useEffect(() => {
     for (const job of jobs) {
@@ -1709,16 +1754,64 @@ export default function App() {
     });
   }
 
+  /**
+   * Gives the default queue its limit; quick changes are written in order.
+   * `atOnce` lets jobs start with it before the write has ended.
+   */
+  async function setQueueLimit(value: number, atOnce: boolean) {
+    if (atOnce) {
+      setSchedulerStatus(
+        (s) =>
+          s && {
+            ...s,
+            queues: s.queues.map((q) =>
+              q.name === "default" ? { ...q, max_concurrent: value } : q,
+            ),
+          },
+      );
+    }
+    const writing = wantedLimitRef.current != null;
+    wantedLimitRef.current = value;
+    if (writing) return;
+    try {
+      let written: number | null = null;
+      while (written !== wantedLimitRef.current) {
+        written = wantedLimitRef.current;
+        await invoke("schedule_set", { name: "default", maxConcurrent: written });
+      }
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
+    wantedLimitRef.current = null;
+    limitWritesRef.current += 1;
+    await refreshSchedulerRef.current();
+  }
+
+  async function writeSettingsDraft() {
+    const saved = await invoke<AppSettings>("save_settings", {
+      settings: settingsDraft,
+    });
+    setSettings(saved);
+    if (settingsDraft.maxConcurrent !== settings.maxConcurrent) {
+      // the status still holds the old speed limit, which a new job would keep
+      const sameSpeed = saved.speedLimit === settings.speedLimit;
+      void setQueueLimit(saved.maxConcurrent, sameSpeed);
+    }
+    return saved;
+  }
+
   async function persistConcurrency(n: number) {
     const value = Math.min(8, Math.max(1, n || 1));
     setSettings((s) => ({ ...s, maxConcurrent: value }));
     setSettingsDraft((s) => ({ ...s, maxConcurrent: value }));
+    void setQueueLimit(value, true);
     try {
       const saved = await invoke<AppSettings>("save_settings", {
         settings: { ...settings, maxConcurrent: value },
       });
       setSettings(saved);
-      setSettingsDraft(saved);
+      // only this field: the settings page may hold other unsaved changes
+      setSettingsDraft((s) => ({ ...s, maxConcurrent: saved.maxConcurrent }));
     } catch (e) {
       setError(humanizeError(String(e)));
     }
@@ -1848,6 +1941,17 @@ export default function App() {
       setError(humanizeError(String(e)));
       return;
     }
+    // a finished run-once queue would never start them again; the mark may be
+    // newer than the status, so it is cleared without looking at it
+    const names = new Set(targets.map((j) => j.queueName || "default"));
+    const once = (schedulerStatus?.queues ?? []).filter(
+      (q) => q.queue.repeat_mode === "once" && names.has(q.name),
+    );
+    try {
+      for (const { name } of once) await invoke("schedule_reset_once", { name });
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
     for (const id of ids) {
       touchedRef.current.set(id, Date.now());
       notifiedRef.current.delete(`${id}:done`);
@@ -1867,6 +1971,7 @@ export default function App() {
           : j,
       ),
     );
+    if (once.length > 0) void refreshSchedulerRef.current();
   }
 
   async function openFolder(path: string) {
@@ -1896,10 +2001,7 @@ export default function App() {
       } else if (proxyPassword.trim()) {
         await invoke("set_proxy_password", { password: proxyPassword });
       }
-      const saved = await invoke<AppSettings>("save_settings", {
-        settings: settingsDraft,
-      });
-      setSettings(saved);
+      const saved = await writeSettingsDraft();
       setSettingsDraft(saved);
       setSettingsDirty(false);
       setProxyPassword("");
@@ -1980,7 +2082,7 @@ export default function App() {
     setRulesTestBusy(true);
     try {
       // persist draft rules first so core config matches editor
-      await invoke("save_settings", { settings: settingsDraft });
+      await writeSettingsDraft();
       const result = await invoke<{
         decision?: {
           matched?: boolean;
@@ -4827,7 +4929,8 @@ export default function App() {
 
             <h3>自動解壓 ZIP</h3>
             <p className="hint">
-              下載完成且校驗／掃毒通過後，可自動解壓 .zip（或 ZIP magic）。預設關閉；含
+              下載完成且校驗／掃毒通過後，可自動解壓 .zip，以及檔名看不出類型（沒有副檔名、.bin、
+              .php 等）但內容是 ZIP 的檔案（.docx、.epub、.apk、.cbz 等不會解壓）。預設關閉；含
               zip-slip／symlink／zip bomb 防護。加密 ZIP 依有序密碼表嘗試（僅
               stdlib zipfile 支援的 ZipCrypto／AES）；全部失敗標記 needs_password。
             </p>
