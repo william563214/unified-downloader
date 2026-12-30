@@ -392,9 +392,11 @@ def download_file(
             except SegmentedUnsupported:
                 break
             except Exception as exc:
-                if start_over and isinstance(exc, remote_file_changed):
+                if isinstance(exc, remote_file_changed):
                     discard_partial(tmp)
-                    continue
+                    if start_over:
+                        continue
+                    break  # it keeps growing: one answer has a fixed length
                 if own_session:
                     session.close()
                 raise
@@ -441,7 +443,8 @@ def download_file(
                 part_size = 0
                 if (
                     saved is not None
-                    and saved != part_info()  # nothing to check an answer against
+                    # a later run has nothing to check an answer against
+                    and (checked or saved != part_info())
                     and not from_start
                     and not state_path_for(tmp).is_file()
                 ):
@@ -584,7 +587,7 @@ def download_file(
                     if total is None and not content_encoding(
                         response.headers, dest.name
                     ):
-                        total = expected_size
+                        total = (saved.total if saved and part_size else None) or expected_size
 
                     try:
                         _write_stream(
@@ -624,9 +627,22 @@ def download_file(
                             f"size mismatch: got {size} expected {total or expected_size}"
                         )
                         # a shorter file is what a lost connection leaves
-                        if total is None or size > total or not load_part_info(tmp):
+                        # but it may also be an error text that says nothing about itself
+                        error_text = (
+                            info == part_info()
+                            and is_text_answer(response.headers)
+                            and is_much_smaller(size, total)
+                        )
+                        if (
+                            total is None
+                            or size > total
+                            or error_text
+                            or not load_part_info(tmp)
+                        ):
                             discard_partial(tmp)
-                        attempt += 1
+                        # some servers limit the length of an answer
+                        short = total is not None and 0 < part_size < size < total
+                        attempt = 0 if short else attempt + 1
                         continue
 
                     tuner.record_success(host)
