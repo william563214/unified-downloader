@@ -1087,3 +1087,66 @@ def test_cleanup_leaves_the_other_engines_file(tmp_path, chosen, kept):
     result = cleanup_partial_files([tmp_path / chosen])
     assert result["removed"] == [str(tmp_path / chosen)]
     assert files(tmp_path) == sorted(kept)
+
+
+def limit_answers(server, *, content_type, total="*", etag=None):
+    """at most a twentieth of the file in one 206; a whole 200 is lost after a third."""
+
+    class limiting(handler):
+        def reply(self, *, send_body):
+            wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+            begin, end = 0, size
+            if wanted:
+                begin = int(wanted[1])
+                end = min(size, begin + size // 20)
+            self.send_response(206 if wanted else 200)
+            self.send_header("Content-Length", str(end - begin))
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            if etag:
+                self.send_header("ETag", etag)
+            if wanted:
+                self.send_header("Content-Range", f"bytes {begin}-{end - 1}/{total}")
+            self.end_headers()
+            if send_body:
+                server.ranges.append(self.headers.get("Range"))
+                assert len(server.ranges) < 100, "does not stop"
+                self.wfile.write(server.data[begin : end if wanted else size // 3])
+
+    server.RequestHandlerClass = limiting
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", None])
+@pytest.mark.parametrize("retries", [3, 4])
+def test_short_answers_that_look_like_an_error_text_do_not_repeat_forever(
+    server, tmp_path, content_type, retries
+):
+    limit_answers(server, content_type=content_type)
+    cancel = threading.Event()
+    stop = threading.Timer(20, cancel.set)
+    stop.start()
+    try:
+        # which one depends on the answer that came last
+        reason = "Connection broken: .* bytes read|size mismatch: got .* expected"
+        with pytest.raises(RuntimeError, match=rf"failed to download f\.bin: .*({reason})"):
+            fetch(server, tmp_path / "f.bin", cancel=cancel, retries=retries)
+    finally:
+        stop.cancel()
+    assert len(server.ranges) == retries
+    assert not (tmp_path / "f.bin").exists()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"content_type": "text/plain", "total": size},
+        {"content_type": "text/plain", "etag": '"a"'},
+        {"content_type": "application/octet-stream"},
+    ],
+)
+def test_short_answers_finish_in_one_run(server, tmp_path, answer):
+    limit_answers(server, **answer)
+    dest = tmp_path / "f.bin"
+    assert fetch(server, dest) == dest
+    assert dest.read_bytes() == server.data
+    assert server.ranges.count(None) == 1  # nothing was fetched again

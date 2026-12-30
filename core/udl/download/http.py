@@ -651,7 +651,7 @@ def download_file(
                             discard_partial(tmp)
                         # some servers limit the length of an answer
                         short = total is not None and 0 < part_size < size < total
-                        attempt = 0 if short else attempt + 1
+                        attempt = 0 if short and not error_text else attempt + 1
                         continue
 
                     tuner.record_success(host)
