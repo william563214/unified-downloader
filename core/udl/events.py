@@ -29,6 +29,7 @@ ev_resolve = "resolve"
 ev_probe = "probe"
 ev_duplicate = "duplicate"
 ev_expand = "expand"
+ev_warning = "warning"
 
 
 @dataclass
@@ -416,6 +417,11 @@ class emitter:
         if code is not None:
             payload["code"] = code
         self.emit(ev_error, **payload)
+
+    def warning(self, *, job: str, message: str, file: str | None = None) -> None:
+        """the download goes on, but the user gets less than they asked for."""
+        payload = {"file": file} if file is not None else {}
+        self.emit(ev_warning, job=job, **payload, message=message)
 
     def cancel(self, *, job: str, status: str | None = None) -> None:
         payload = {"status": status} if status else {}

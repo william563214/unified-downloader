@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -134,6 +135,9 @@ def prepare_download(
     existing = load_queue_job(conn, job_id)
     if requested_stop(conn, job_id):
         raise InterruptedError("stopped before start")
+    if result.site == "bilibili":
+        _follow_moved_items(conn, job_id, result)
+        _correct_missing_notice(conn, job_id, result)
     save_queue_job(
         conn,
         queue_job(
@@ -179,6 +183,19 @@ def prepare_download(
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(conn, job_id, failed_too=on_duplicate == "skip")
+    kept_paths = {
+        str(old["path"]).casefold()
+        for idx, f in enumerate(result.files)
+        if (old := earlier.get(f"{job_id}:{idx}"))
+        and old["item_id"] == (f.metadata or meta).item_id
+    }
+    for idx, f in enumerate(result.files):
+        path = overrides.get(idx, output_dir / (f.relative_dir or "") / f.name)
+        if str(path).casefold() in kept_paths:
+            # the finished file of another item, which had this place in the list
+            from udl.naming import unique_path
+
+            overrides[idx] = unique_path(path)
 
     for idx, f in enumerate(result.files):
         file_meta = f.metadata or meta
@@ -233,6 +250,14 @@ def prepare_download(
             job_id=job_id,
             file_id=f"{job_id}:{idx}",
         )
+        if on_duplicate == "overwrite":
+            # whichever item of this job had its file there has lost it
+            with conn:
+                conn.execute(
+                    "update history_files set path = null"
+                    " where job_id = ? and path = ? and file_id != ?",
+                    (job_id, str(dest), f"{job_id}:{idx}"),
+                )
         if action.dest is not None and action.dest != dest:
             overrides[idx] = action.dest
             dest = action.dest
@@ -286,14 +311,20 @@ def _unfinished_files(
 ) -> dict[str, sqlite3.Row]:
     """files on disk whose post-processing was interrupted (or failed)."""
     rows = conn.execute(
-        "select file_id, item_id, path, status from history_files where job_id = ?",
+        "select file_id, item_id, path, size, status from history_files where job_id = ?",
         (job_id,),
     ).fetchall()
     wanted = {"downloaded", "error"} if failed_too else {"downloaded"}
     return {
         row["file_id"]: row
         for row in rows
-        if row["status"] in wanted and row["path"] and Path(row["path"]).is_file()
+        if row["status"] in wanted
+        and row["path"]
+        # no size: the download itself failed, so the file there is not ours
+        and row["size"] is not None
+        and Path(row["path"]).is_file()
+        # damaged since then: download it again
+        and Path(row["path"]).stat().st_size == row["size"]
     }
 
 
@@ -415,6 +446,125 @@ def finalize_download(
         title=result.title,
         site=result.site,
     )
+
+
+def _follow_moved_items(
+    conn: sqlite3.Connection, job_id: str, result: extract_result
+) -> None:
+    """point the rows of an earlier run of this job at the items' current places.
+
+    A list grows while its job is paused, and older versions put the place in the
+    list into the item id. The video itself is the same, so its row gets the new
+    index and id, and the notice stored with it is kept. Rows of items that left
+    the list are called `gone<row id>`, and are found again when the item is back.
+    """
+
+    def identity(extra: dict[str, Any]) -> tuple[Any, ...] | None:
+        key = tuple(extra.get(k) for k in ("bvid", "cid", "ep_id", "audio_id"))
+        return key if any(key) else None
+
+    def same_part(meta: item_metadata, row: sqlite3.Row, extra: dict[str, Any]) -> bool:
+        # the id has the number of the part, which changes when one is put before it
+        cids = {meta.extra.get("cid"), extra.get("cid")} - {None, 0}
+        return meta.item_id == row["item_id"] and len(cids) < 2
+
+    prefix = f"{job_id}:"
+    rows = []  # (row, index or "gone…", ":nfo" and the like, extra)
+    lost = []  # failed without a file; the next one of that name is not theirs
+    for row in conn.execute(
+        "select id, site, file_id, item_id, path, status, role, metadata_json"
+        " from history_files where job_id = ?",
+        (job_id,),
+    ).fetchall():
+        index, _, role = str(row["file_id"] or "").removeprefix(prefix).partition(":")
+        # a sidecar that is gone has lost its suffix, but not its role
+        if index.isdecimal() or (index.startswith("gone") and row["role"] is None):
+            extra = json.loads(row["metadata_json"] or "{}").get("extra") or {}
+            rows.append((row, index, role, extra))
+        if (
+            row["site"] == result.site
+            and row["status"] == "error"
+            and row["path"]
+            and not Path(row["path"]).is_file()
+        ):
+            lost.append((row["id"],))
+    rows.sort(key=lambda r: not r[1].isdecimal())
+    metas = {i: f.metadata for i, f in enumerate(result.files) if f.metadata}
+    free = dict(metas)
+    moved: dict[str, int] = {}
+    media = [r for r in rows if not r[2]]
+    # one video can be in the list twice: whoever did not move goes first
+    for row, index, _, extra in media:
+        place = int(index) if index.isdecimal() else -1
+        meta = free.get(place)
+        if meta and (
+            same_part(meta, row, extra) or identity(meta.extra) == identity(extra)
+        ):
+            moved[index] = place
+            del free[place]
+    for _, index, _, extra in media:
+        key = identity(extra)
+        if index in moved or key is None:
+            continue
+        for new, meta in free.items():
+            if identity(meta.extra) == key:
+                moved[index] = new
+                del free[new]
+                break
+
+    with conn:
+        conn.executemany("update history_files set path = null where id = ?", lost)
+        # two steps, because (job_id, file_id) is unique at every moment
+        for row, index, _, _ in rows:
+            if str(moved.get(index)) != index:
+                conn.execute(
+                    "update history_files set file_id = ? where id = ?",
+                    (f"{prefix}gone{row['id']}", row["id"]),
+                )
+        for row, index, role, extra in rows:
+            new = moved.get(index)
+            if new is None:
+                continue  # no longer in the list; the entry stays in the history
+            if str(new) != index:
+                conn.execute(
+                    "update history_files set file_id = ? where id = ?",
+                    (f"{prefix}{new}" + (f":{role}" if role else ""), row["id"]),
+                )
+            if not role:
+                meta = metas[new]
+                conn.execute(
+                    "update history_files set item_id = ?, canonical_url = ? where id = ?",
+                    (meta.item_id, meta.canonical_url, row["id"]),
+                )
+                if extra.get("notice"):
+                    meta.extra["notice"] = extra["notice"]
+
+
+def _correct_missing_notice(
+    conn: sqlite3.Connection, job_id: str, result: extract_result
+) -> None:
+    """a ticked item that left the list is not missing when this job has its file."""
+    from udl.extractors.bilibili.extractor import missing_notice
+
+    missing = result.meta.get("missing")
+    if not missing or result.metadata is None:
+        return
+    have: set[str] = set()
+    for row in conn.execute(
+        "select item_id, path, metadata_json from history_files where job_id = ?"
+        " and site = ? and role is null and status in ('done', 'skipped', 'downloaded')",
+        (job_id, result.site),
+    ):
+        if row["path"] and Path(row["path"]).is_file():
+            extra = json.loads(row["metadata_json"] or "{}").get("extra") or {}
+            have |= {
+                str(row["item_id"]),
+                str(extra.get("bvid")),
+                f"ep{extra.get('ep_id')}",
+                f"au{extra.get('audio_id')}",
+                f"P{extra.get('page')}",
+            }
+    result.metadata.extra["notice"] = missing_notice([i for i in missing if i not in have])
 
 
 def build_chain_options(

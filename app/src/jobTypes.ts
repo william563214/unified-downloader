@@ -60,6 +60,9 @@ export type JobRow = {
   embedSubtitle?: boolean;
   filterTitle?: string | null;
   partRange?: string | null;
+  checkedPages?: string | null;
+  checkedItems?: string | null;
+  listPage?: number | null;
   expandAll?: boolean;
   nodeNames?: string | null;
   megaSelect?: string | null;
@@ -74,7 +77,7 @@ export type JobRow = {
   failed?: number;
   status: JobStatus;
   message?: string;
-  /** videos the core left out of a list, and why */
+  /** what the core left out, and why */
   skipped?: string;
   /** paused / cancelled here, but its process has not exited yet */
   stopping?: boolean;
@@ -90,14 +93,36 @@ export type QueueFilter =
 
 /** the items left out of a list or album, from job metadata or a history row */
 export function skippedVideos(metadata: unknown): string | undefined {
-  const videos = (
-    metadata as {
-      extra?: { skipped?: { title: string; reason: string }[] };
-    } | null | undefined
-  )?.extra?.skipped;
-  if (!videos?.length) return undefined;
-  const names = videos.map((v) => `${v.title}（${v.reason}）`).join("、");
-  return `略過 ${videos.length} 個項目，重試後網站仍回報錯誤：${names}`;
+  type Extra = {
+    skipped?: { title: string; reason: string }[];
+    notice?: string;
+  };
+  const row = metadata as {
+    extra?: Extra;
+    files?: { metadata?: { extra?: Extra } }[];
+  } | null | undefined;
+  const notices = [row, ...(row?.files ?? []).map((f) => f.metadata)].flatMap(
+    (m) => m?.extra?.notice ?? [],
+  );
+  const videos = row?.extra?.skipped;
+  if (videos?.length) {
+    const names = videos.map((v) => `${v.title}（${v.reason}）`).join("、");
+    notices.unshift(`略過 ${videos.length} 個項目，重試後網站仍回報錯誤：${names}`);
+  }
+  const more = notices.length > 3 ? `；…共 ${notices.length} 則提示` : "";
+  return notices.slice(0, 3).join("；") + more || undefined;
+}
+
+/** a file of a job that was paused or cancelled; what it waited for is over */
+export function stoppedFile(file: FileRow, status: "paused" | "cancelled"): FileRow {
+  if (file.status === "done" || file.status === "error") return file;
+  return {
+    ...file,
+    status,
+    bps: 0,
+    connections: undefined,
+    message: file.alreadyDownloaded ? file.message : undefined,
+  };
 }
 
 /** doubles as the queue DB id, so it must be unique across restarts */
