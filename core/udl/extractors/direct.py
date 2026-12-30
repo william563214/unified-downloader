@@ -244,11 +244,11 @@ class direct_extractor(extractor):
             },
         )
         file = extracted_file(
-            url=url,  # a redirect may lead to another host each time
+            url=final_url,
             name=name,
             size=size_int,
             meta={
-                "final_url": final_url,
+                "asked_url": url,
                 "etag": info.get("etag"),
                 "last_modified": info.get("last_modified"),
                 "accept_ranges": bool(info.get("accept_ranges")),
@@ -343,6 +343,7 @@ class direct_extractor(extractor):
                     etag=(f.meta or {}).get("etag"),
                     last_modified=(f.meta or {}).get("last_modified"),
                     accept_ranges=(f.meta or {}).get("accept_ranges"),
+                    asked_url=(f.meta or {}).get("asked_url"),
                 )
             )
             if emit:

@@ -530,6 +530,7 @@ def download_file_segmented(
     etag: str | None = None,
     last_modified: str | None = None,
     accept_ranges: bool | None = None,
+    asked_url: str | None = None,
     job_limiter: rate_limiter | None = None,
     state_save_interval: float = 1.0,
 ) -> Path:
@@ -559,7 +560,9 @@ def download_file_segmented(
 
     def _ask(saved: part_info) -> tuple[part_info | None, int | None, float | None]:
         # the address given first: a redirect may lead to every node
-        return ask_remote(session, url, dest.name, saved, headers=headers, timeout=timeout)
+        return ask_remote(
+            session, asked_url or url, dest.name, saved, headers=headers, timeout=timeout
+        )
 
     saved = saved_segments(tmp)
     use_head = True

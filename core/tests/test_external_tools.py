@@ -6,6 +6,7 @@ import io
 import json
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -701,3 +702,63 @@ def test_a_link_that_needs_a_login_is_matched_with_the_cookies(tmp_path, monkeyp
     ytdlp._match_cache.clear()
     monkeypatch.setattr(ytdlp, "_cookies_path", str(jar))
     assert ytdlp.matches("http://x.invalid/private") is True
+
+
+def test_a_bad_cookies_file_does_not_hide_that_the_link_is_known(tmp_path, monkeypatch):
+    calls = tmp_path / "calls"
+    script = tmp_path / "tool.py"
+    script.write_text(
+        "import sys\n"
+        f"open({str(calls)!r}, 'a').write('x')\n"
+        "url = sys.argv[-1]\n"
+        "if 'other' in url: sys.exit('ERROR: Unsupported URL: ' + url)\n"
+        "if 'plain' in url: print('generic True'); sys.exit()\n"
+        "if '--cookies' in sys.argv: sys.exit('ERROR: invalid Netscape format cookies file')\n"
+        "print('site False')\n"
+    )
+    jar = tmp_path / "cookies.txt"
+    jar.write_text("[]")
+    tool = ytdlp.ytdlp_tool(kind="binary", path=script, prefix=(sys.executable, str(script)))
+    monkeypatch.setattr(ytdlp, "find_ytdlp_tool", lambda *_: tool)
+    monkeypatch.setattr(ytdlp, "is_enabled", lambda: True)
+    monkeypatch.setattr(ytdlp, "_match_cache", {})
+    monkeypatch.setattr(ytdlp, "_cookies_path", str(jar))
+    assert ytdlp.matches("http://x.invalid/video") is True
+    assert calls.read_text() == "xx"
+    # the answer does not depend on the cookies
+    assert ytdlp.matches("http://x.invalid/other") is False
+    assert ytdlp.matches("http://x.invalid/plain") is False
+    assert calls.read_text() == "xxxx"
+
+    # the download says what is wrong
+    monkeypatch.setattr(cli, "get_extractor", lambda _url: ytdlp.ytdlp_extractor())
+    info = type("info", (), {"supported": True, "site": "ytdlp"})
+    monkeypatch.setattr(cli, "resolve", lambda _url: info)
+    config = tmp_path / "cfg.json"
+    config.write_text("{}")
+    said = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", said)
+    monkeypatch.setattr(sys, "stderr", said)
+    code = cli.main(
+        ["--db", str(tmp_path / "t.sqlite3"), "get", "http://x.invalid/video", "-o",
+         str(tmp_path / "out"), "--config", str(config), "--json", "--ytdlp-cookies", str(jar)]
+    )  # fmt: skip
+    assert code != 0 and "invalid Netscape format" in said.getvalue()
+
+
+def test_a_tool_that_does_not_answer_is_not_asked_twice(tmp_path, monkeypatch):
+    calls = []
+
+    def hang(*args, **_kwargs):
+        calls.append(args)
+        raise subprocess.TimeoutExpired("yt-dlp", 45)
+
+    jar = tmp_path / "cookies.txt"
+    jar.write_text("jar")
+    tool = ytdlp.ytdlp_tool(kind="binary", path=jar, prefix=("yt-dlp",))
+    monkeypatch.setattr(ytdlp, "find_ytdlp_tool", lambda *_: tool)
+    monkeypatch.setattr(ytdlp, "is_enabled", lambda: True)
+    monkeypatch.setattr(ytdlp, "_match_cache", {})
+    monkeypatch.setattr(ytdlp, "_cookies_path", str(jar))
+    monkeypatch.setattr(ytdlp.subprocess, "run", hang)
+    assert ytdlp.matches("http://x.invalid/video") is False and len(calls) == 1

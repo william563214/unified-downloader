@@ -1820,6 +1820,7 @@ def _run_get(
         }
 
     failed_indexes: set[int] = set()
+    processed: set[int] = set()
 
     def _finish_cancelled() -> int:
         stop = "cancelled"
@@ -1968,6 +1969,12 @@ def _run_get(
             cfg.move_template = str(args.move_template)
         if getattr(args, "outtmpl_na", None) is not None:
             cfg.outtmpl_na_placeholder = str(args.outtmpl_na)
+        processed = {
+            i
+            for i, f in enumerate(result.files)
+            if i not in skip_indexes | failed_indexes
+            and overrides.get(i, out / (f.relative_dir or "") / f.name).is_file()
+        }
         file_failures, _checked = post_download_verify(
             result,
             out,
@@ -2015,6 +2022,7 @@ def _run_get(
             file_dest_overrides=overrides,
             file_failures=file_failures or None,
             failed_indexes=failed_indexes,
+            processed=processed,
         )
 
     flush_traffic_accounting()

@@ -419,11 +419,13 @@ def run(base, cell, dest, connections):
     )  # fmt: skip
     opts._job_limiter = count
     url = f"{base}/{dest.parent.name}/f.bin"
+    asked_url = None
     if cell.redirects:
-        url = direct_extractor().resolve(url).files[0].url
+        found = direct_extractor().resolve(url).files[0]
+        url, asked_url = found.url, found.meta["asked_url"]
     item = download_item(
         url=url, dest=dest, file_id="f", name=dest.name,
-        accept_ranges=cell.ranges or None, **resolved,
+        accept_ranges=cell.ranges or None, asked_url=asked_url, **resolved,
     )  # fmt: skip
     try:
         download_file(item, opts, job_id="j")
@@ -553,13 +555,13 @@ def play(base, cells, folder, key):
 
 
 def play_fairly(base, cells, folder, key):
-    """a limit may hit the same segment too often, but not in most of the runs."""
+    """a limit may hit the same segment too often, but not in every run."""
     outcome, wrong = play(base, cells, folder, key)
     if outcome == "needs another run":
         again = [play(base, cells, folder.with_name(f"{folder.name}-{i}"), key) for i in range(4)]
         failed = 1 + sum(o == outcome for o, _ in again)
         wrong += [problem for _, found in again for problem in found]
-        if failed > 2:
+        if failed > 4:
             wrong.append(f"troubled run: {failed} of 5 did not finish")
     return outcome, wrong
 

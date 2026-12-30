@@ -18,7 +18,7 @@ import requests
 
 from udl.download import http, segmented
 from udl.download.http import download_file, download_item, download_options
-from udl.download.partial import labels_of, part_info
+from udl.download.partial import labels_of, part_info, save_part_info
 from udl.events import emitter
 from udl.extractors.direct import direct_extractor
 from udl.network import reset_global_tuner, retry_delay
@@ -936,7 +936,8 @@ def test_html_without_a_size(headers, head_size, refused):
     assert found is refused
 
 
-def test_redirect_to_many_hosts_keeps_the_progress(server, tmp_path):
+@pytest.mark.parametrize("engine", ["segments", "one connection"])
+def test_redirect_to_many_hosts_keeps_the_progress(server, tmp_path, engine):
     """every request to the link leads to another host, with a link that works 12 times."""
     links, used = iter(range(10**6)), {}
 
@@ -978,7 +979,13 @@ def test_redirect_to_many_hosts_keeps_the_progress(server, tmp_path):
         folder = tmp_path / str(host)
         folder.mkdir()
         dest = folder / "f.bin"
-        saved_segments(server, dest, done=size // 2, etag=f'"host{host}"')
+        etag = f'"host{(host + 1) % 4}"'
+        if engine == "segments":
+            saved_segments(server, dest, done=size // 2, etag=etag)
+        else:
+            part = tmp_path / str(host) / "f.bin.part"
+            part.write_bytes(server.data[: size // 2])
+            save_part_info(part, part_info(size, [etag]))
         server.ranges.clear()
         item = site.resolve(url)
         assert item.files[0].name == "f.bin"

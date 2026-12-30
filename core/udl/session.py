@@ -146,8 +146,7 @@ def _render_destinations(
         f.relative_dir = sanitize_relative_path(f.relative_dir) if f.relative_dir else ""
         file_meta = f.metadata or meta
         media_type = detect_media_type(f.name)
-        # rules may name the host that a link leads to
-        file_url = f.meta.get("final_url") or getattr(f, "url", None) or job_url
+        file_url = getattr(f, "url", None) or job_url
         decision = apply_rules(
             rules,
             file_meta,
@@ -350,7 +349,10 @@ def prepare_download(
     skip_indexes: set[int] = set(rule_skips)
     fetched: set[int] = set()
     earlier = _unfinished_files(
-        conn, job_id, failed_too=on_duplicate == "skip", unpacked_too=replace
+        conn,
+        job_id,
+        failed_too=on_duplicate == "skip",
+        unpacked_too=replace and continues,
     )
     kept_paths = {
         str(old["path"]).casefold()
@@ -646,7 +648,8 @@ def _unfinished_files(
 ) -> dict[str, sqlite3.Row]:
     """files on disk whose post-processing was interrupted (or failed).
 
-    `unpacked_too`: also a good archive that was unpacked before a later step failed.
+    `unpacked_too`: also a good archive that was unpacked before a later step, or
+    another file of the job, failed.
     """
     rows = conn.execute(
         "select file_id, item_id, path, size, status,"
@@ -661,7 +664,7 @@ def _unfinished_files(
         for row in rows
         if (
             row["status"] in wanted
-            or (unpacked_too and row["status"] == "error" and row["unpacked"])
+            or (unpacked_too and row["status"] in {"error", "done"} and row["unpacked"])
         )
         and row["path"]
         # no size: the download itself failed, so the file there is not ours
@@ -721,11 +724,13 @@ def finalize_download(
     file_failures: dict[int, dict[str, Any]] | None = None,
     failed_indexes: set[int] | None = None,
     unprocessed: bool = False,
+    processed: set[int] | None = None,
 ) -> None:
     """store the outcome of a job.
 
     `failed_indexes`: files whose own download failed. `unprocessed`: the job
-    ended before post-processing, which a retry still has to do.
+    ended before post-processing, which a retry still has to do. `processed`: files
+    that were there when post-processing began.
     """
     skip_indexes = skip_indexes or set()
     failed_indexes = failed_indexes or set()
@@ -821,6 +826,9 @@ def finalize_download(
             and idx not in failed_indexes
             # otherwise a file failed without a name, and it may be this one
             and failed <= len(failed_indexes) + len(file_failures)
+            # or the disk was unplugged, and nothing has looked at the file yet
+            and idx in (processed or ())
+            and output_dir.is_dir()
             and _forget_removed_file(conn, job_id, idx)
         ):
             pass

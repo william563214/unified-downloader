@@ -404,7 +404,7 @@ def test_a_running_job_is_not_started_twice(tmp_path, slow_server, monkeypatch, 
 def fake_site(monkeypatch, tmp_path, capsys):
     """`udl get` with an extractor that writes the bytes it is told to."""
     state = SimpleNamespace(result=None, fail=set(), crash=None, planted={}, stop={}, gets=0,
-                            unnamed=0)  # fmt: skip
+                            unnamed=0, before={})  # fmt: skip
 
     class fake(extractor):
         site = "gofile"
@@ -423,6 +423,8 @@ def fake_site(monkeypatch, tmp_path, capsys):
                 if i in (skip_indexes or ()):
                     ok += 1
                     continue
+                if i in state.before:
+                    state.before.pop(i)()
                 if i in state.stop:
                     raise state.stop[i]
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -897,6 +899,21 @@ def test_a_retry_with_a_rule_and_a_template_adds_no_copies(fake_site, extension,
     assert fake_site.gets == 1
 
 
+def test_a_failed_file_does_not_unpack_the_other_archives_again(fake_site):
+    fake_site.result = lambda: archives("a.zip", "b.zip")
+    args = ["--auto-extract", "--on-duplicate", "overwrite"]
+    fake_site.fail = {1}
+    for times in (1, 2, 3):
+        assert fake_site.run(*args)[0] == 1
+        assert fake_site.gets == 1 + times
+    fake_site.fail = set()
+    assert fake_site.run(*args)[0] == 0
+    assert [p for p in tree(fake_site.out) if p.endswith(".txt")] == ["a/in.txt", "b/in.txt"]
+    # a finished job that is started again gets everything anew
+    gets = fake_site.gets
+    assert fake_site.run(*args)[0] == 0 and fake_site.gets == gets + 2
+
+
 def moved_to(folder):
     return {"extension_rules": [{"extension": "txt", "target_folder": folder}]}
 
@@ -989,6 +1006,41 @@ def test_a_failed_file_does_not_repeat_those_a_command_took(fake_site, bad):
         assert fake_site.gets == (2 + times if bad == "download" else 3)
     issues = scan_repair(fake_site.db(), include_orphans=False).issues
     assert not {"a.bin", "b.bin"} & {Path(i.path).name for i in issues if i.path}
+
+
+@pytest.mark.parametrize("comes_back", [False, True])
+@pytest.mark.parametrize("last_fails", [False, True])
+def test_files_on_a_disk_that_was_unplugged_are_not_done(
+    fake_site, tmp_path, comes_back, last_fails
+):
+    fake_site.result = lambda: album("0.bin", "1.bin", "2.bin")
+    command, scanned = hook(tmp_path)
+
+    def unplug():
+        fake_site.out.rename(tmp_path / "unplugged")
+        if comes_back:
+            fake_site.out.mkdir()
+
+    fake_site.before = {2: unplug}
+    fake_site.fail = {2} if last_fails else set()
+    fake_site.run("--post-cmd", command)
+    assert not {"0.bin", "1.bin"} & set(scanned())
+    fake_site.fail, fake_site.stop = set(), {}
+    before = fake_site.gets
+    assert fake_site.run("--post-cmd", command)[0] == 0
+    assert fake_site.gets - before >= 2
+    assert sorted(set(scanned())) == ["0.bin", "1.bin", "2.bin"]
+    assert names_in(fake_site.out) == dict.fromkeys(["0.bin", "1.bin", "2.bin"], "x")
+
+
+def test_files_that_go_with_their_folder_while_a_command_runs_are_not_done(fake_site, tmp_path):
+    fake_site.result = lambda: album("0.bin", "1.bin")
+    code = f"import os; os.rename({str(fake_site.out)!r}, {str(tmp_path / 'gone')!r})"
+    script = tmp_path / "unplug.py"
+    script.write_text(code)
+    fake_site.run("--exec-cmd", f'"{sys.executable}" "{script}"')
+    assert fake_site.run()[0] == 0
+    assert fake_site.gets == 4 and set(names_in(fake_site.out)) == {"0.bin", "1.bin"}
 
 
 def test_a_failure_without_a_name_marks_nothing_as_done(fake_site):
@@ -1166,8 +1218,11 @@ def test_another_deleted_archive_does_not_hide_a_broken_one(fake_site):
 
 @pytest.fixture
 def links(tmp_path, monkeypatch, capsys):
-    """`udl get` for links of a local server; "/get/x" leads to "/files/x"."""
-    state = SimpleNamespace(files={}, ranges=[], type="application/octet-stream")
+    """`udl get` for links of a local server; "/get/x" leads to "/files/x".
+
+    "/once/x" does so for one request, "/next/x" leads to another file each time.
+    """
+    state = SimpleNamespace(files={}, ranges=[], type="application/octet-stream", used=0)
 
     class handler(BaseHTTPRequestHandler):
         def do_HEAD(self):
@@ -1178,7 +1233,13 @@ def links(tmp_path, monkeypatch, capsys):
 
         def reply(self):
             _, folder, name = self.path.split("/")
-            if folder == "get":
+            if folder in ("get", "once", "next"):
+                state.used += 1
+                if folder == "once" and state.used > 1:
+                    self.send_error(403)
+                    return
+                if folder == "next":
+                    name = f"{state.used}.bin"
                 self.send_response(302)
                 self.send_header("Location", f"http://localhost:{srv.server_port}/files/{name}")
                 self.send_header("Content-Length", "0")
@@ -1299,6 +1360,23 @@ def test_links_that_older_versions_stored_are_known(links):
         if mode == "skip":
             assert links.ranges == []
     assert links.run("files/a.bin", job="k")[0] == 0
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-segmented"]])
+def test_a_link_to_another_file_each_time_gives_name_and_content_of_one(links, extra):
+    links.files = {f"{n}.bin": f"file {n}".encode() for n in range(1, 40)}
+    for job in ("a", "b"):
+        assert links.run("next/x", *extra, job=job)[0] == 0
+    found = names_in(links.out)
+    assert len(found) == 2
+    assert all(text == f"file {name.removesuffix('.bin')}" for name, text in found.items())
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-segmented"]])
+def test_a_link_that_works_once_can_be_downloaded(links, extra):
+    links.files["a.bin"] = b"data"
+    assert links.run("once/a.bin", *extra)[0] == 0
+    assert names_in(links.out) == {"a.bin": "data"}
 
 
 def test_a_rule_for_the_host_after_a_redirect_still_matches(links):

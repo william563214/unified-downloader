@@ -313,6 +313,17 @@ def matches(url: str) -> bool:
         _match_cache[cache_key] = False
         return False
     cookies = _cookies_arg()
+    ok, out = _ask_tool(tool, text, cookies)
+    if not ok and cookies and out is not None:
+        # the cookies file itself may be the problem; the download then says so
+        if "Unsupported URL" not in out and "generic True" not in out:
+            ok, _ = _ask_tool(tool, text, None)
+    _match_cache[cache_key] = ok
+    return ok
+
+
+def _ask_tool(tool: ytdlp_tool, url: str, cookies: str | None) -> tuple[bool, str | None]:
+    """whether yt-dlp can download the URL, and what it printed (None: no answer)."""
     try:
         proc = subprocess.run(
             [
@@ -323,7 +334,7 @@ def matches(url: str) -> bool:
                 *(["--cookies", cookies] if cookies else []),
                 "--print",
                 "%(extractor)s %(direct)s",
-                text,
+                url,
             ],
             capture_output=True,
             encoding="utf-8",
@@ -333,8 +344,7 @@ def matches(url: str) -> bool:
             env=_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
-        _match_cache[cache_key] = False
-        return False
+        return False, None
     out = f"{proc.stdout or ''}{proc.stderr or ''}"
     ok = (
         proc.returncode == 0
@@ -344,8 +354,7 @@ def matches(url: str) -> bool:
         # a plain file, not a page or stream: leave it to the direct extractor
         and (proc.stdout or "").strip() != "generic True"
     )
-    _match_cache[cache_key] = ok
-    return ok
+    return ok, out
 
 
 def _subprocess_env() -> dict[str, str]:

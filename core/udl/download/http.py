@@ -115,6 +115,9 @@ class download_item:
     etag: str | None = None
     last_modified: str | None = None
     accept_ranges: bool | None = None
+    # before a redirect, which may lead to another host each time; only for the
+    # question whether the file was replaced
+    asked_url: str | None = None
 
 
 ProgressCb = Callable[[str, int, int | None, float], None]
@@ -384,6 +387,7 @@ def download_file(
                         etag=item.etag,
                         last_modified=item.last_modified,
                         accept_ranges=item.accept_ranges,
+                        asked_url=item.asked_url,
                         job_limiter=job_limiter,
                     )
                 if own_session:
@@ -403,7 +407,12 @@ def download_file(
 
     def _ask(saved: part_info) -> tuple[part_info | None, int | None, float | None]:
         return ask_remote(
-            session, item.url, dest.name, saved, headers=item.headers, timeout=opts.timeout
+            session,
+            item.asked_url or item.url,
+            dest.name,
+            saved,
+            headers=item.headers,
+            timeout=opts.timeout,
         )
 
     def _is_resized(saved: part_info) -> bool:
