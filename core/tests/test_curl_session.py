@@ -14,9 +14,10 @@ import pytest
 from curl_cffi import requests as curl_requests
 
 from udl.extractors import iwara
-from udl.network import request
+from udl.network import network_settings, request
 from udl.network._curlcffi import CurlCffiRH
 from udl.network.curl_session import curl_session
+from udl.network.director import build_director
 from udl.network.exceptions import certificate_verify_error
 
 
@@ -148,6 +149,30 @@ def test_a_certificate_file_from_the_environment_still_wins(
         assert fetch(session, url(servers["site"])).text == "ok"
         with pytest.raises(curl_requests.exceptions.CertificateVerifyError):
             fetch(session, url(servers["proxy"]))
+
+
+@pytest.mark.parametrize("variable", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"])
+@pytest.mark.parametrize("kind", ["missing", "folder"])
+def test_unreadable_certificate_file_is_reported_on_use(
+    servers, trust, tmp_path, monkeypatch, variable, kind
+):
+    trust("site")
+    path = tmp_path / "old-ca"
+    if kind == "folder":
+        path.mkdir()
+    monkeypatch.setenv(variable, str(path))
+    # sites that never use curl_cffi go on working
+    director = build_director(network_settings())
+    try:
+        assert {"RequestsRH", "UrllibRH", "CurlCffiRH"} <= {
+            type(rh).__name__ for rh in director.handlers.values()
+        }
+    finally:
+        director.close()
+    session = iwara._curl_session()
+    assert isinstance(session, curl_session)
+    with session, pytest.raises(OSError, match=r"\(77\).*old-ca"):
+        fetch(session, url(servers["site"]))
 
 
 @pytest.mark.parametrize(("trusted", "works"), [("both", True), ("site", False), ("proxy", False)])

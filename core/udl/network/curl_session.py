@@ -43,13 +43,16 @@ class _blob_curl(Curl):
 
 
 class curl_session(Session):
-    """a Session for any thread; raises OSError when the certificates cannot be read."""
+    """a Session for any thread; without a readable file curl reports it when used."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE arrive as a path in verify
         self.ca_file = self.verify if isinstance(self.verify, str) else curl.DEFAULT_CACERT
-        certificates = Path(self.ca_file).read_bytes()
+        try:
+            certificates = Path(self.ca_file).read_bytes()
+        except OSError:
+            return  # still verifying: curl names the file when this session is used
         if isinstance(self.verify, str):
             self.verify = True
         # a name that is no file: curl_cffi leaves the path alone, and nothing
