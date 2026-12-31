@@ -91,6 +91,11 @@ export function unlistedProgress(job: JobRow, line: Record<string, unknown>): Jo
   return waiting === job.waiting ? job : { ...job, waiting };
 }
 
+/** a job whose process is about to start: nothing of an earlier run is left */
+export function launchedJob(job: JobRow): JobRow {
+  return { ...job, status: "running", message: undefined, waiting: undefined, files: [] };
+}
+
 /** what is shown beside the state of a job */
 export function jobNote(job: JobRow): string | undefined {
   return job.message || (job.status === "running" ? job.waiting : undefined);

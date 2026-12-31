@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { finishedJob, jobNote, unlistedProgress } from "../src/jobTypes.ts";
+import { finishedJob, jobNote, launchedJob, unlistedProgress } from "../src/jobTypes.ts";
 import {
   jobToQueueRow,
   mergeQueueRows,
@@ -96,6 +96,9 @@ test("after a reload a job says why it waits, until it goes on", () => {
   assert.equal(jobNote(unlistedProgress(waiting, { ev: "progress", file: "a:0" })), undefined);
   // it is not the reason of what comes later
   assert.equal(jobNote({ ...waiting, status: "paused" }), undefined);
+  // paused while it waits, then continued: the new run lists its files
+  const again = launchedJob({ ...waiting, status: "paused", message: "可繼續" });
+  assert.deepEqual([again.status, jobNote(again), again.files], ["running", undefined, []]);
   assert.equal(finishedJob(waiting, { ok: 1, failed: 0 }).message, undefined);
   assert.equal(finishedJob(waiting, { ok: 0, failed: 1 }).message, "1 個檔案下載失敗");
 });

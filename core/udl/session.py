@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterable
 from contextlib import closing
+from dataclasses import replace as dataclass_replace
 from functools import wraps
 from pathlib import Path
 from threading import Lock
@@ -354,6 +355,17 @@ def prepare_download(
         failed_too=on_duplicate == "skip",
         unpacked_too=replace and continues,
     )
+    if replace:
+        for idx, f in enumerate(result.files):
+            old = earlier.get(f"{job_id}:{idx}")
+            if old is not None and old["status"] != "downloaded" and f.size and old["listed"]:
+                # not compared with the file: a site may round its sizes
+                if old["listed"] != f.size:
+                    del earlier[f"{job_id}:{idx}"]  # a new version
+            if f.metadata is not None and f.size:
+                # a copy, because files may share their metadata
+                extra = {**f.metadata.extra, "listed_size": f.size}
+                f.metadata = dataclass_replace(f.metadata, extra=extra)
     kept_paths = {
         str(old["path"]).casefold()
         for idx, f in enumerate(result.files)
@@ -653,6 +665,7 @@ def _unfinished_files(
     """
     rows = conn.execute(
         "select file_id, item_id, path, size, status,"
+        " json_extract(metadata_json, '$.extra.listed_size') as listed,"
         " json_extract(metadata_json, '$.extra.extract.ok')"
         " and json_extract(metadata_json, '$.extra.checksum.ok') is not 0 as unpacked"
         " from history_files where job_id = ?",

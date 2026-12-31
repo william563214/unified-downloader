@@ -30,6 +30,7 @@ import {
   type QueueFilter,
   completesRun,
   finishedJob,
+  launchedJob,
   newJobId,
   skippedVideos,
   stoppedFile,
@@ -1188,9 +1189,7 @@ export default function App() {
       // mark running before await so the scheduler cannot double-start
       setJobs((prev) =>
         prev.map((j) =>
-          j.clientId === job.clientId
-            ? { ...j, status: "running", message: undefined, files: [] }
-            : j,
+          j.clientId === job.clientId ? launchedJob(j) : j,
         ),
       );
       try {
