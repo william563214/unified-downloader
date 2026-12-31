@@ -249,6 +249,7 @@ cd app && npm run tauri build
 - `.github/workflows/release.yml`：**未簽章** macOS arm64 `.dmg`、Windows x64 NSIS，並上傳對應 triple 命名的 `udl` sidecar；缺產物時失敗
 
 正式打包請用 `./scripts/build-sidecar.sh <target-triple>`（CI matrix 會傳入），再 `npm run tauri -- build --target <triple>`。
+`build-sidecar.sh` 會用打包後的執行檔跑 `udl check-bundle`（只連本機），確認 curl_cffi、憑證檔、MEGA 解密與 MCP 都包進去了；缺任何一項就停止打包。
 
 ## 注意事項
 
