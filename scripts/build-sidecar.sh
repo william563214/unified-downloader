@@ -43,17 +43,35 @@ else
   dest="$outdir/udl-${target}"
 fi
 
-# ask the packaged file itself, away from the user's real data and keychain
+# ask the packaged file itself, away from the user's real data and keychain. It
+# unpacks into the temporary folder, whose path holds the user name on Windows
 echo "Checking the bundled parts of $src"
-check_home="$(mktemp -d)"
-trap 'rm -rf "$check_home"' EXIT
-if ! HOME="$check_home" \
-  UDL_DATA_DIR="$check_home/data" \
-  UDL_DB="$check_home/udl.sqlite3" \
-  UDL_CONFIG="$check_home/config.json" \
-  PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
-  "$src" check-bundle; then
+check_root="$(mktemp -d)"
+trap 'rm -rf "$check_root"' EXIT
+check_name="中文 使用者"
+check_home="$check_root/$check_name"
+mkdir "$check_home"
+if command -v cygpath >/dev/null; then # Git Bash: hand udl.exe a Windows path
+  check_home="$(cygpath -w "$check_home")"
+fi
+check_status=0
+check_output="$(
+  unset SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE
+  HOME="$check_home" \
+    TMPDIR="$check_home" TEMP="$check_home" TMP="$check_home" \
+    UDL_DATA_DIR="$check_home/data" \
+    UDL_DB="$check_home/udl.sqlite3" \
+    UDL_CONFIG="$check_home/config.json" \
+    PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+    "$src" check-bundle 2>&1
+)" || check_status=$?
+echo "$check_output"
+if [[ $check_status -ne 0 ]]; then
   echo "ERROR: the packaged udl is missing parts (see FAILED above); not using this build" >&2
+  exit 1
+fi
+if ! grep "certificate file" <<<"$check_output" | grep -qF "$check_name"; then
+  echo "ERROR: udl did not unpack into '$check_home', so the check proves too little" >&2
   exit 1
 fi
 

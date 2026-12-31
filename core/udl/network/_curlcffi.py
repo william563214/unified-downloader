@@ -24,7 +24,8 @@ from udl.network.impersonate import impersonate_request_handler, impersonate_tar
 
 try:
     import curl_cffi
-    from curl_cffi import requests as curl_requests
+
+    from udl.network.curl_session import curl_session
 except ImportError as exc:  # pragma: no cover - optional dependency
     raise ImportError("curl_cffi is not installed") from exc
 
@@ -83,7 +84,7 @@ class CurlCffiRH(impersonate_request_handler):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._session = curl_requests.Session()
+        self._session = curl_session()
 
     def close(self) -> None:
         try:

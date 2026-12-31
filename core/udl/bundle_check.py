@@ -33,9 +33,7 @@ def _certificates() -> str:
 
 
 def _browser_handshake() -> str:
-    """the session Iwara uses must start TLS and read the bundled certificates."""
-    import certifi
-
+    """the session Iwara uses, as Iwara uses it, must start TLS and read its certificates."""
     from udl.extractors.iwara import _curl_session
 
     session = _curl_session()
@@ -61,8 +59,6 @@ def _browser_handshake() -> str:
         try:
             session.get(
                 f"https://127.0.0.1:{server.getsockname()[1]}/",
-                # named here because curl_cffi prefers the system's file when there is one
-                verify=certifi.where(),
                 proxies={"all": ""},
                 timeout=10,
             )
@@ -71,7 +67,7 @@ def _browser_handshake() -> str:
             # any other error means it did not get that far
             if "HANDSHAKE_FAILURE" not in str(exc):
                 raise
-    return f"impersonate={session.impersonate}"
+    return f"impersonate={session.impersonate}, certificates from {session.ca_file}"
 
 
 def _imports(name: str) -> Callable[[], str]:

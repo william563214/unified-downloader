@@ -28,6 +28,8 @@ def test_unusable_certificate_file_fails(monkeypatch, capsys, tmp_path, content)
     if content is not None:
         path.write_text(content)
     monkeypatch.setattr(certifi, "where", lambda: str(path))
+    # what curl_cffi picks where the system has no file of its own, as on Windows
+    monkeypatch.setattr("curl_cffi.curl.DEFAULT_CACERT", str(path))
     assert main(["check-bundle"]) == 1
     out = capsys.readouterr().out
     assert "FAILED  certificate file" in out
