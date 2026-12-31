@@ -13,7 +13,7 @@ import {
 } from "./scheduler";
 
 type Props = {
-  onStatus?: (status: SchedulerStatus | null) => void;
+  onStatus?: (status: SchedulerStatus) => void;
 };
 
 const after_options: AfterCompletion[] = [
@@ -44,7 +44,7 @@ export function SchedulerPage({ onStatus }: Props) {
     try {
       const list = await invoke<ScheduleListPayload>("schedule_list");
       setPayload(list);
-      onStatus?.(list?.status ?? null);
+      if (list?.status) onStatus?.(list.status);
       const profs = await invoke<SpeedProfile[]>("schedule_profile_list");
       setProfiles(Array.isArray(profs) ? profs : []);
       const quota = list?.status?.quota;
@@ -54,8 +54,8 @@ export function SchedulerPage({ onStatus }: Props) {
         if (quota.day_limit_mb != null) setDayMb(String(quota.day_limit_mb));
       }
     } catch (e) {
+      // the app keeps the last status it knows; without one, every job may start
       setError(humanizeError(String(e)));
-      onStatus?.(null);
     } finally {
       setBusy(false);
     }

@@ -9,10 +9,13 @@ then move / exec. ZIP extract and classification hooks stay integrated.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shutil
 import sqlite3
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -26,7 +29,7 @@ from udl.checksum import (
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
 from udl.metadata import item_metadata
-from udl.naming import detect_media_type, resolve_output_path
+from udl.naming import detect_media_type, resolve_output_path, unique_path
 from udl.postprocess.artifacts import artifact_result, run_postprocess
 from udl.postprocess.hook import hook_options, hook_result, run_hook
 from udl.postprocess.options import postprocess_options
@@ -213,8 +216,19 @@ def run_postprocessor_chain(
         skip_indexes=skip_indexes,
         overrides=overrides,
     )
+    # files the tool found there are checked, but not moved, changed or deleted
+    own_states = [s for s in states if not s.extracted.meta.get("found")]
     checksum_results: list[checksum_result] = []
     all_artifacts: list[artifact_result] = []
+    written = {_path_key(s.path) for s in states}
+    if conn is not None:
+        # a retry: files that earlier runs of this job have finished
+        current = {s.file_id for s in states}
+        rows = conn.execute(
+            "select file_id, path from history_files where job_id = ? and path is not null",
+            (job_id,),
+        )
+        written.update(_path_key(Path(path)) for file_id, path in rows if file_id not in current)
 
     if emit is not None:
         emit.postprocess(
@@ -223,6 +237,12 @@ def run_postprocessor_chain(
             message=f"postprocessor order: {','.join(order)}",
             ok=True,
         )
+
+    # "delete ZIP" waits for the checks that are ordered after the extraction
+    checks = [s for s in order[order.index("extract") :] if s in {"checksum", "av"}]
+    delete_after = checks[-1] if checks and opts.extract.delete_zip else None
+    if delete_after:
+        opts = replace(opts, extract=replace(opts.extract, delete_zip=False))
 
     for step in order:
         if cancel is not None and cancel.is_set():
@@ -235,12 +255,14 @@ def run_postprocessor_chain(
             _run_av_step(states, opts, job_id=job_id, emit=emit)
         elif step == "extract":
             _run_extract_step(
-                states,
+                own_states,
                 opts,
                 result=result,
                 output_dir=output_dir,
                 job_id=job_id,
                 emit=emit,
+                conn=conn,
+                written=written,
             )
         elif step == "nfo":
             arts = _run_artifact_step(
@@ -255,9 +277,10 @@ def run_postprocessor_chain(
                 overrides=_states_to_overrides(states, overrides),
                 kind_hint=kind_hint,
                 only="nfo",
-                failed_indexes={s.index for s in states if not s.ok},
+                failed_indexes=skip_indexes | {s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
+            written.update(_path_key(a.path) for a in arts)
             _attach_artifacts(states, arts)
         elif step == "cover":
             arts = _run_artifact_step(
@@ -272,21 +295,26 @@ def run_postprocessor_chain(
                 overrides=_states_to_overrides(states, overrides),
                 kind_hint=kind_hint,
                 only="cover",
-                failed_indexes={s.index for s in states if not s.ok},
+                failed_indexes=skip_indexes | {s.index for s in states if not s.ok},
             )
             all_artifacts.extend(arts)
+            written.update(_path_key(a.path) for a in arts)
             _attach_artifacts(states, arts)
         elif step == "move":
             _run_move_step(
-                states,
+                own_states,
                 opts,
                 output_dir=output_dir,
                 job_id=job_id,
                 emit=emit,
                 source_url=result.url,
+                written=written,
+                deletes_archives=delete_after is not None,
             )
         elif step == "exec":
             _run_exec_step(states, opts, job_id=job_id, emit=emit)
+        if step == delete_after:
+            _delete_extracted_archives(states)
 
     failures: dict[int, dict[str, Any]] = {}
     path_overrides: dict[int, Path] = dict(overrides)
@@ -450,6 +478,46 @@ def _run_av_step(
                 )
 
 
+def _placement(opts: chain_options) -> str:
+    """a short hash of the settings that choose where unpacked files go."""
+    rules = [r.to_dict() for r in opts.rules]
+    for rule in rules:
+        # a rule without an id gets a new one in every run
+        del rule["id"], rule["name"]
+    chosen = [opts.extract.destination, opts.move_template, rules]
+    return hashlib.sha256(json.dumps(chosen, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _earlier_extraction(
+    conn: sqlite3.Connection, job_id: str, state: chain_file_state, placement: str
+) -> zip_extract_result | None:
+    """what an earlier run of this job unpacked from the same archive.
+
+    A new download of the archive has replaced this entry.
+    """
+    if state.extracted.metadata is None:
+        return None  # the entry may be about another file of the job
+    row = conn.execute(
+        "select size, metadata_json from history_files where job_id = ? and file_id = ?",
+        (job_id, state.file_id),
+    ).fetchone()
+    if row is None or row["size"] != state.path.stat().st_size:
+        return None
+    try:
+        stored = json.loads(row["metadata_json"] or "{}").get("extra", {}).get("extract") or {}
+        known = {f.name for f in fields(zip_extract_result)}
+        result = zip_extract_result(**{k: v for k, v in stored.items() if k in known})
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if result.placement != placement:
+        return None  # the user wants the files in another place now
+    paths = result.extracted_paths
+    if not result.ok or not paths or not all(Path(p).exists() for p in paths):
+        return None
+    result.path = str(state.path)
+    return result
+
+
 def _run_extract_step(
     states: list[chain_file_state],
     opts: chain_options,
@@ -458,10 +526,22 @@ def _run_extract_step(
     output_dir: Path,
     job_id: str,
     emit: emitter | None,
+    conn: sqlite3.Connection | None,
+    written: set[str],
 ) -> None:
+    placement = _placement(opts)
     for state in states:
         if not state.ok:
             continue
+        if conn is not None and opts.extract.resolved_enabled():
+            earlier = _earlier_extraction(conn, job_id, state, placement)
+            if earlier is not None:
+                state.extract = earlier
+                written.update(_path_key(Path(p)) for p in earlier.extracted_paths)
+                state.metadata.extra["extract"] = earlier.to_dict()
+                if opts.extract.delete_zip:
+                    _delete_extracted_archives([state])
+                continue
         meta_dict = state.metadata.to_dict(omit_empty=True)
         extract_res = extract_zip(
             state.path,
@@ -476,10 +556,12 @@ def _run_extract_step(
             move_template=opts.move_template or None,
             name_conflict=opts.name_conflict,
             na_placeholder=opts.outtmpl_na_placeholder,
+            written=written,
         )
         state.extract = extract_res
         if extract_res is None:
             continue
+        extract_res.placement = placement
         if not extract_res.ok:
             _mark_failure(
                 state,
@@ -489,6 +571,7 @@ def _run_extract_step(
                 },
             )
             continue
+        written.update(_path_key(Path(p)) for p in extract_res.extracted_paths)
         state.metadata.extra["extract"] = extract_res.to_dict()
 
 
@@ -559,6 +642,47 @@ def _attach_artifacts(
         state.artifacts.extend(by_media.get(state.file_id, []))
 
 
+def _path_key(path: Path) -> str:
+    # macOS takes both ways to encode an accent for the same name
+    return unicodedata.normalize("NFC", str(path.resolve())).casefold()
+
+
+def move_file(source: Path, target: Path, name_conflict: str, written: set[str]) -> Path:
+    """move source to target or, when that is taken, to what name_conflict allows.
+
+    written: files of the running job; "overwrite" replaces only older ones.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # the same file: the new name differs only in case
+    if target.exists() and not target.samefile(source):
+        if name_conflict == "error":
+            raise FileExistsError(str(target))
+        if name_conflict == "rename" or _path_key(target) in written:
+            target = unique_path(target)
+        else:
+            target.unlink()
+    shutil.move(str(source), str(target))
+    written.add(_path_key(target))
+    return target
+
+
+def _archive_is_gone(state: chain_file_state) -> bool:
+    """true after "delete ZIP"; extract_zip has already placed what was in it."""
+    return state.extract is not None and state.extract.deleted_archive
+
+
+def _delete_extracted_archives(states: list[chain_file_state]) -> None:
+    for state in states:
+        if not state.ok or state.extract is None or not state.extract.extracted_paths:
+            continue
+        try:
+            state.path.unlink()
+        except OSError:
+            continue
+        state.extract.deleted_archive = True
+        state.metadata.extra["extract"] = state.extract.to_dict()
+
+
 def _run_move_step(
     states: list[chain_file_state],
     opts: chain_options,
@@ -567,9 +691,14 @@ def _run_move_step(
     job_id: str,
     emit: emitter | None,
     source_url: str | None = None,
+    written: set[str],
+    deletes_archives: bool,
 ) -> None:
     for state in states:
-        if not state.ok:
+        if not state.ok or _archive_is_gone(state):
+            continue
+        if deletes_archives and state.extract is not None and state.extract.extracted_paths:
+            # the archive waits for its checks: they need the checksum file beside it
             continue
         target = _resolve_move_target(
             state,
@@ -580,22 +709,12 @@ def _run_move_step(
         if target is None or _already_at(state.path, target):
             continue
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                if opts.name_conflict == "error":
-                    raise FileExistsError(str(target))
-                if opts.name_conflict == "rename":
-                    from udl.naming import unique_path
-
-                    target = unique_path(target)
-                else:
-                    target.unlink()
             old = state.path
-            shutil.move(str(old), str(target))
+            target = move_file(old, target, opts.name_conflict, written)
             state.moved_from = str(old)
             state.path = target
             # move sidecar artifacts that share the old stem in the same dir
-            _move_sidecars(old, target)
+            _move_sidecars(old, target, {a.path.name for a in state.artifacts})
             if emit is not None:
                 emit.postprocess(
                     job=job_id,
@@ -683,8 +802,8 @@ def _resolve_move_target(
     return rendered.absolute
 
 
-def _move_sidecars(old: Path, new: Path) -> None:
-    """move common sidecars that sat next to the media file."""
+def _move_sidecars(old: Path, new: Path, written: set[str]) -> None:
+    """move the sidecars this job has `written` next to the media file."""
     stem = old.stem
     parent = old.parent
     new_parent = new.parent
@@ -695,7 +814,7 @@ def _move_sidecars(old: Path, new: Path) -> None:
         parent / f"{stem}-poster.webp",
     ]
     for src in candidates:
-        if not src.is_file():
+        if src.name not in written or not src.is_file():
             continue
         dest = new_parent / src.name
         try:
@@ -725,6 +844,17 @@ def _run_exec_step(
     )
     for state in states:
         if not state.ok:
+            continue
+        if _archive_is_gone(state):
+            if emit is not None:
+                emit.postprocess(
+                    job=job_id,
+                    step="exec",
+                    file=state.file_id,
+                    path=str(state.path),
+                    role="exec",
+                    message="exec skipped: ZIP already deleted after extraction",
+                )
             continue
         if emit is not None:
             emit.postprocess(
@@ -795,11 +925,15 @@ def classify_and_move_paths(
     name_conflict: str = "rename",
     na_placeholder: str = "",
     source_url: str | None = None,
+    written: set[str] | None = None,
 ) -> list[tuple[Path, Path]]:
     """apply classification / move_template to a list of paths.
 
+    written: see ``move_file``; the paths themselves are added to it.
     returns list of (old, new) for files that moved.
     """
+    written = set() if written is None else written
+    written.update(_path_key(p) for p in paths)
     if not paths:
         return []
     if not rules and not (move_template or "").strip():
@@ -845,17 +979,7 @@ def classify_and_move_paths(
         if _already_at(path, target):
             continue
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() and name_conflict == "overwrite":
-                target.unlink()
-            elif target.exists() and name_conflict == "rename":
-                from udl.naming import unique_path
-
-                target = unique_path(target)
-            elif target.exists():
-                continue
-            shutil.move(str(path), str(target))
-            moved.append((path, target))
+            moved.append((path, move_file(path, target, name_conflict, written)))
         except OSError:
             continue
     return moved

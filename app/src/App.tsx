@@ -9,7 +9,14 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import { humanizeError, statusLabel } from "./errors";
-import { formatBytes, formatUtcTime, parseSegments, siteTone } from "./format";
+import {
+  formatBytes,
+  formatUtcTime,
+  keptFilesNote,
+  parseSegments,
+  requeueNote,
+  siteTone,
+} from "./format";
 import {
   binding_from_event,
   default_audio_binding,
@@ -18,8 +25,17 @@ import {
   site_supports_audio_only,
   type HotkeyRegisterResult,
 } from "./hotkeys";
-import { type JobRow, type QueueFilter, newJobId, skippedVideos } from "./jobTypes";
-import { jobToQueueRow, mergeQueueRows, queueRowToJob } from "./queueSync";
+import {
+  type JobRow,
+  type QueueFilter,
+  completesRun,
+  finishedJob,
+  newJobId,
+  skippedVideos,
+  stoppedFile,
+  unlistedProgress,
+} from "./jobTypes";
+import { jobToQueueRow, mergeQueueRows, restoredJob } from "./queueSync";
 import { QueueDashboard } from "./QueueDashboard";
 import {
   type AppSettings,
@@ -67,6 +83,13 @@ import {
 import { applyTheme, setSystemAccent, type ThemeMode } from "./theme";
 import BilibiliAccount from "./BilibiliAccount";
 import BilibiliParse from "./BilibiliParse";
+import {
+  type Selection,
+  choiceFor,
+  expandFirst,
+  partFor,
+  preselectedPart,
+} from "./biliSelection";
 import MegaAccount from "./MegaAccount";
 import MegaParse from "./MegaParse";
 import { GallerydlSitesPanel } from "./GallerydlSitesPanel";
@@ -87,6 +110,8 @@ import {
   type PendingPowerAction,
   type SchedulerStatus,
   after_completion_labels,
+  blocksPower,
+  finishedQueues,
   statusReader,
 } from "./scheduler";
 import "./App.css";
@@ -118,6 +143,8 @@ type ProbeQuality = {
 };
 
 type ProbeResult = {
+  /** the URL that was asked about; `url` may be normalized */
+  requested?: string;
   site: string | null;
   kind: string | null;
   title: string | null;
@@ -350,6 +377,8 @@ export default function App() {
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyCovers, setHistoryCovers] = useState<Record<string, string>>({});
   const [selectedHistory, setSelectedHistory] = useState<Set<string>>(new Set());
+  const [historyNote, setHistoryNote] = useState("");
+  const [repairNote, setRepairNote] = useState("");
   const [namingPreview, setNamingPreview] = useState<string>("");
   const [namingPreviewBusy, setNamingPreviewBusy] = useState(false);
   const [rulesTestUrl, setRulesTestUrl] = useState("");
@@ -380,6 +409,8 @@ export default function App() {
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(
     null,
   );
+  // false until the first answer, or failure, about schedules and quota
+  const [schedulerAsked, setSchedulerAsked] = useState(false);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const [pendingPower, setPendingPower] = useState<PendingPowerAction | null>(
     null,
@@ -387,7 +418,11 @@ export default function App() {
   const startingRef = useRef(false);
   const resumedRef = useRef(false);
   const restoredRef = useRef(false);
+  /** jobs whose process ended before the queue was restored */
+  const exitedRef = useRef<Set<string>>(new Set());
   const jobsRef = useRef<JobRow[]>([]);
+  const queuesRef = useRef<SchedulerStatus["queues"]>([]);
+  queuesRef.current = schedulerStatus?.queues ?? [];
   const settingsRef = useRef(settings);
   const [iwaraSyncing, setIwaraSyncing] = useState(false);
   const [iwaraSyncer] = useState(() =>
@@ -408,7 +443,13 @@ export default function App() {
     }),
   );
   const notifiedRef = useRef<Set<string>>(new Set());
-  const afterFiredRef = useRef<Set<string>>(new Set());
+  // queues that had unfinished jobs and have not run their after-action yet
+  const busyQueuesRef = useRef<Set<string>>(new Set());
+  // queues that completed at least one job since they last finished
+  const ranQueuesRef = useRef<Set<string>>(new Set());
+  // limit being written to the default queue, and how many writes have ended
+  const wantedLimitRef = useRef<number | null>(null);
+  const limitWritesRef = useRef(0);
   const powerTimerRef = useRef<number | null>(null);
   // when the user last changed a job; older DB snapshots must not undo it
   const touchedRef = useRef<Map<string, number>>(new Map());
@@ -688,12 +729,8 @@ export default function App() {
         qn: Number((q as ProbeQuality).qn),
         label: String((q as ProbeQuality).label ?? `qn${(q as ProbeQuality).qn}`),
       }));
-      setProbeInfo({ ...result, parts, qualities });
-      if (result.kind === "bangumi" || parts.length <= 1) {
-        setSelectedPart(String(result.default_part ?? parts[0]?.page ?? 1));
-      } else {
-        setSelectedPart(settings.bilibiliPart || "all");
-      }
+      setProbeInfo({ ...result, parts, qualities, requested: trimmed });
+      setSelectedPart(preselectedPart(result, settings.bilibiliPart));
       setSelectedQuality(
         settings.bilibiliQuality ||
           (result.default_quality != null ? String(result.default_quality) : ""),
@@ -731,6 +768,10 @@ export default function App() {
       // a queue snapshot taken before this must not requeue a finished job
       if (ev === "done" || ev === "error") {
         touchedRef.current.set(job_id, Date.now());
+      }
+      const target = jobsRef.current.find((j) => j.id === job_id);
+      if (target && completesRun(target, line)) {
+        ranQueuesRef.current.add(target.queueName || "default");
       }
       setJobs((prev) =>
         prev.map((job) => {
@@ -774,6 +815,9 @@ export default function App() {
           }
           if (ev === "progress") {
             const fid = String(line.file);
+            if (!job.files.some((f) => f.id === fid || fid.startsWith(`${f.id}:`))) {
+              return unlistedProgress(job, line);
+            }
             const segments = parseSegments(line.segments);
             return {
               ...job,
@@ -791,6 +835,8 @@ export default function App() {
                           ? line.connections
                           : f.connections,
                       status: "active",
+                      // why nothing is moving, e.g. the host asked to wait
+                      message: line.message ? String(line.message) : undefined,
                     }
                   : f,
               ),
@@ -801,7 +847,7 @@ export default function App() {
             return {
               ...job,
               files: job.files.map((f) =>
-                fid && (f.id === fid || fid.startsWith(`${f.id}`))
+                fid && (f.id === fid || fid.startsWith(`${f.id}:`))
                   ? {
                       ...f,
                       status: "merging",
@@ -819,7 +865,7 @@ export default function App() {
               ...job,
               message: line.message ? String(line.message) : "解壓 ZIP 中…",
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "extracting",
@@ -845,7 +891,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "done",
@@ -871,7 +917,7 @@ export default function App() {
               ...job,
               message,
               files: job.files.map((f) =>
-                !fid || f.id === fid || fid.startsWith(`${f.id}`)
+                !fid || f.id === fid || fid.startsWith(`${f.id}:`)
                   ? {
                       ...f,
                       status: "error",
@@ -882,6 +928,9 @@ export default function App() {
                   : f,
               ),
             };
+          }
+          if (ev === "warning") {
+            return { ...job, skipped: String(line.message ?? "") };
           }
           if (ev === "duplicate") {
             const fid = line.file ? String(line.file) : null;
@@ -931,16 +980,7 @@ export default function App() {
                 ),
               };
             }
-            return {
-              ...job,
-              status: "done",
-              ok: typeof line.ok === "number" ? line.ok : job.ok,
-              failed: typeof line.failed === "number" ? line.failed : job.failed,
-              message:
-                line.already_downloaded === true
-                  ? "已下載（略過）"
-                  : job.message,
-            };
+            return finishedJob(job, line);
           }
           if (ev === "error") {
             const code = line.code ? String(line.code) : null;
@@ -980,11 +1020,7 @@ export default function App() {
             return {
               ...job,
               status,
-              files: job.files.map((f) =>
-                f.status === "done" || f.status === "error"
-                  ? f
-                  : { ...f, status, bps: 0, connections: undefined },
-              ),
+              files: job.files.map((f) => stoppedFile(f, status)),
             };
           }
           return job;
@@ -994,6 +1030,7 @@ export default function App() {
 
     void listen<{ job_id: string; code: number | null }>("udl-exit", (event) => {
       const { job_id, code } = event.payload;
+      if (!restoredRef.current) exitedRef.current.add(job_id);
       touchedRef.current.set(job_id, Date.now());
       // 0 / 1 / 130 were recorded by the core; anything else died before that
       if (
@@ -1033,12 +1070,17 @@ export default function App() {
   }, []);
 
   const refreshScheduler = useCallback(async () => {
+    const writes = limitWritesRef.current;
     try {
       const { status, startedAt } = await readSchedulerStatus(
         settings.speedLimit || null,
       );
       // copied, so a reused answer still re-runs the effect that starts jobs
-      setSchedulerStatus({ ...status });
+      // an answer from before the end of a write may have the old limit
+      if (wantedLimitRef.current == null && writes === limitWritesRef.current) {
+        setSchedulerStatus({ ...status });
+        setSchedulerAsked(true);
+      }
       if (status.jobs && restoredRef.current) {
         const rows = status.jobs;
         setJobs((prev) =>
@@ -1051,8 +1093,12 @@ export default function App() {
       }
     } catch {
       /* schedule optional when sidecar missing */
+      setSchedulerAsked(true);
     }
   }, [settings.speedLimit]);
+  // for work that outlives a render: asks with the settings of that moment
+  const refreshSchedulerRef = useRef(refreshScheduler);
+  refreshSchedulerRef.current = refreshScheduler;
 
   useEffect(() => {
     void refreshScheduler();
@@ -1061,6 +1107,20 @@ export default function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [refreshScheduler]);
+
+  // the default queue decides how many jobs run; settings only show its limit
+  useEffect(() => {
+    const queueLimit = schedulerStatus?.queues.find(
+      (q) => q.name === "default",
+    )?.max_concurrent;
+    const shown = settings.maxConcurrent;
+    if (queueLimit == null || queueLimit === shown) return;
+    if (wantedLimitRef.current != null) return;
+    setSettings((s) => ({ ...s, maxConcurrent: queueLimit }));
+    setSettingsDraft((s) =>
+      s.maxConcurrent === shown ? { ...s, maxConcurrent: queueLimit } : s,
+    );
+  }, [schedulerStatus, settings.maxConcurrent]);
 
   // the first check comes 30 seconds after the start, once the app has settled
   useEffect(() => {
@@ -1098,14 +1158,9 @@ export default function App() {
               powerTimerRef.current = null;
             }
             void (async () => {
+              const queues = queuesRef.current;
+              if (blocksPower(jobsRef.current, prev.queueName, queues)) return;
               try {
-                if (prev.action === "quit") {
-                  const { getCurrentWindow } = await import(
-                    "@tauri-apps/api/window"
-                  );
-                  await getCurrentWindow().close();
-                  return;
-                }
                 await invoke("system_power_action", { action: prev.action });
               } catch (e) {
                 setError(humanizeError(String(e)));
@@ -1159,6 +1214,9 @@ export default function App() {
           embedSubtitle: job.embedSubtitle ?? false,
           filterTitle: job.filterTitle ?? null,
           partRange: job.partRange ?? null,
+          checkedPages: job.checkedPages ?? null,
+          checkedItems: job.checkedItems ?? null,
+          listPage: job.listPage ?? null,
           expandAll: job.expandAll ?? false,
           nodeNames: job.nodeNames ?? null,
           megaSelect: job.megaSelect ?? null,
@@ -1217,16 +1275,14 @@ export default function App() {
           unfinished: true,
         });
         if (!Array.isArray(rows) || rows.length === 0) return;
+        const alive = await invoke<string[]>("running_jobs").catch(() => []);
+        // one that has ended meanwhile sends no further event
+        const running = new Set(alive.filter((id) => !exitedRef.current.has(id)));
         setJobs((prev) => {
           const existing = new Set(prev.map((j) => j.id));
           const restored = rows
             .filter((r) => r.url && r.output_dir && !existing.has(r.id))
-            .map((r) =>
-              queueRowToJob(
-                r,
-                r.status === "paused" ? "可繼續" : "應用重啟後自動恢復",
-              ),
-            );
+            .map((r) => restoredJob(r, running));
           return restored.length ? [...restored, ...prev] : prev;
         });
       } catch {
@@ -1237,7 +1293,18 @@ export default function App() {
     })();
   }, []);
 
+  const historyKey = JSON.stringify([
+    historySite,
+    historyStatus,
+    historyTag,
+    historyQuery,
+  ]);
+  const historyKeyRef = useRef(historyKey);
+  historyKeyRef.current = historyKey;
+
   const refreshHistory = useCallback(async () => {
+    // answers can arrive out of order; only the one for the current filters counts
+    const isCurrent = () => historyKeyRef.current === historyKey;
     setHistoryBusy(true);
     setError(null);
     try {
@@ -1250,18 +1317,20 @@ export default function App() {
         order: "desc",
         limit: 200,
       });
+      if (!isCurrent()) return;
       setHistoryRows(Array.isArray(rows) ? rows : []);
       setSelectedHistory(new Set());
     } catch (e) {
-      setError(humanizeError(String(e)));
+      if (isCurrent()) setError(humanizeError(String(e)));
     } finally {
-      setHistoryBusy(false);
+      if (isCurrent()) setHistoryBusy(false);
     }
-  }, [historyQuery, historySite, historyStatus, historyTag]);
+  }, [historyKey, historyQuery, historySite, historyStatus, historyTag]);
 
   useEffect(() => {
     if (page !== "history") return;
-    void refreshHistory();
+    const handle = window.setTimeout(() => void refreshHistory(), 300);
+    return () => window.clearTimeout(handle);
   }, [page, refreshHistory]);
 
   useEffect(() => {
@@ -1286,7 +1355,7 @@ export default function App() {
   }, [historyRows]);
 
   useEffect(() => {
-    if (schedulerStatus?.quota?.exceeded) return;
+    if (!schedulerAsked || schedulerStatus?.quota?.exceeded) return;
     const queued = jobs.filter((j) => j.status === "queued");
     if (queued.length === 0 || startingRef.current) return;
 
@@ -1319,29 +1388,22 @@ export default function App() {
       }
       startingRef.current = false;
     })();
-  }, [jobs, settings.maxConcurrent, launchJob, schedulerStatus]);
+  }, [jobs, settings.maxConcurrent, launchJob, schedulerAsked, schedulerStatus]);
 
   useEffect(() => {
-    if (!schedulerStatus) return;
-    for (const runtime of schedulerStatus.queues) {
-      if (runtime.after_completion === "none") continue;
+    const queues = schedulerStatus?.queues ?? [];
+    const pending = pendingPower?.queueName;
+    if (pending != null && blocksPower(jobs, pending, queues)) {
+      cancelPendingPower();
+      // counts down again once that work has finished
+      busyQueuesRef.current.add(pending);
+    }
+    for (const runtime of finishedQueues(busyQueuesRef.current, jobs, queues)) {
       const name = runtime.name;
-      const related = jobs.filter((j) => (j.queueName || "default") === name);
-      if (related.length === 0) continue;
-      const unfinished = related.some(
-        (j) => j.status === "queued" || j.status === "running" || j.status === "paused",
-      );
-      if (unfinished) {
-        afterFiredRef.current.delete(name);
-        continue;
-      }
-      const allTerminal = related.every((j) =>
-        ["done", "error", "cancelled"].includes(j.status),
-      );
-      if (!allTerminal || afterFiredRef.current.has(name)) continue;
-      afterFiredRef.current.add(name);
       beginAfterAction(runtime.after_completion, name);
-      if (runtime.queue.repeat_mode === "once") {
+      // cancelled and failed jobs do not use up the single run
+      const ran = ranQueuesRef.current.delete(name);
+      if (ran && runtime.queue.repeat_mode === "once") {
         void invoke("schedule_complete_once", { name })
           .then(() => refreshScheduler())
           .catch(() => {
@@ -1349,7 +1411,14 @@ export default function App() {
           });
       }
     }
-  }, [jobs, schedulerStatus, beginAfterAction, refreshScheduler]);
+  }, [
+    jobs,
+    schedulerStatus,
+    pendingPower?.queueName,
+    cancelPendingPower,
+    beginAfterAction,
+    refreshScheduler,
+  ]);
 
   useEffect(() => {
     for (const job of jobs) {
@@ -1501,6 +1570,14 @@ export default function App() {
       setError("請先在設定中指定下載目錄");
       return false;
     }
+    const folders =
+      !overrides?.expandAll && probeInfo?.requested === targetUrl
+        ? expandFirst(probeInfo)
+        : null;
+    if (folders) {
+      setError(folders);
+      return false;
+    }
     const id = newJobId();
     const job: JobRow = {
       id,
@@ -1509,7 +1586,7 @@ export default function App() {
       site,
       title:
         overrides?.title ??
-        (resolvedInfo ? probeInfo?.title : null) ??
+        (probeInfo?.requested === targetUrl ? probeInfo.title : null) ??
         resolvedInfo?.label ??
         detected?.label ??
         "下載中",
@@ -1517,13 +1594,15 @@ export default function App() {
       quality:
         overrides?.quality ??
         (site === "bilibili"
-          ? selectedQuality || settings.bilibiliQuality || null
+          ? choiceFor(targetUrl, probeInfo, selectedQuality, settings.bilibiliQuality)
           : site === "iwara"
             ? settings.iwaraQuality || "Source"
             : null),
       part:
         overrides?.part ??
-        (site === "bilibili" ? selectedPart || settings.bilibiliPart : null),
+        (site === "bilibili"
+          ? partFor(targetUrl, probeInfo, selectedPart, settings.bilibiliPart)
+          : null),
       cloudflareBypass:
         overrides?.cloudflareBypass ??
         (site === "iwara" ? settings.iwaraCloudflareBypass : null),
@@ -1537,6 +1616,9 @@ export default function App() {
       embedSubtitle: overrides?.embedSubtitle ?? false,
       filterTitle: overrides?.filterTitle ?? null,
       partRange: overrides?.partRange ?? null,
+      checkedPages: overrides?.checkedPages ?? null,
+      checkedItems: overrides?.checkedItems ?? null,
+      listPage: overrides?.listPage ?? null,
       expandAll: overrides?.expandAll ?? false,
       nodeNames: overrides?.nodeNames ?? null,
       megaSelect: overrides?.megaSelect ?? null,
@@ -1700,16 +1782,64 @@ export default function App() {
     });
   }
 
+  /**
+   * Gives the default queue its limit; quick changes are written in order.
+   * `atOnce` lets jobs start with it before the write has ended.
+   */
+  async function setQueueLimit(value: number, atOnce: boolean) {
+    if (atOnce) {
+      setSchedulerStatus(
+        (s) =>
+          s && {
+            ...s,
+            queues: s.queues.map((q) =>
+              q.name === "default" ? { ...q, max_concurrent: value } : q,
+            ),
+          },
+      );
+    }
+    const writing = wantedLimitRef.current != null;
+    wantedLimitRef.current = value;
+    if (writing) return;
+    try {
+      let written: number | null = null;
+      while (written !== wantedLimitRef.current) {
+        written = wantedLimitRef.current;
+        await invoke("schedule_set", { name: "default", maxConcurrent: written });
+      }
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
+    wantedLimitRef.current = null;
+    limitWritesRef.current += 1;
+    await refreshSchedulerRef.current();
+  }
+
+  async function writeSettingsDraft() {
+    const saved = await invoke<AppSettings>("save_settings", {
+      settings: settingsDraft,
+    });
+    setSettings(saved);
+    if (settingsDraft.maxConcurrent !== settings.maxConcurrent) {
+      // the status still holds the old speed limit, which a new job would keep
+      const sameSpeed = saved.speedLimit === settings.speedLimit;
+      void setQueueLimit(saved.maxConcurrent, sameSpeed);
+    }
+    return saved;
+  }
+
   async function persistConcurrency(n: number) {
     const value = Math.min(8, Math.max(1, n || 1));
     setSettings((s) => ({ ...s, maxConcurrent: value }));
     setSettingsDraft((s) => ({ ...s, maxConcurrent: value }));
+    void setQueueLimit(value, true);
     try {
       const saved = await invoke<AppSettings>("save_settings", {
         settings: { ...settings, maxConcurrent: value },
       });
       setSettings(saved);
-      setSettingsDraft(saved);
+      // only this field: the settings page may hold other unsaved changes
+      setSettingsDraft((s) => ({ ...s, maxConcurrent: saved.maxConcurrent }));
     } catch (e) {
       setError(humanizeError(String(e)));
     }
@@ -1731,10 +1861,9 @@ export default function App() {
     setPage("download");
   }
 
-  function enqueueFromBilibiliParse(opts: {
+  function enqueueFromBilibiliParse(opts: Selection & {
     url: string;
     quality: string | null;
-    part: string | null;
     codec: string | null;
     audioQuality: string | null;
     container: string;
@@ -1743,22 +1872,14 @@ export default function App() {
     subtitleLang: string | null;
     embedDanmaku: boolean;
     embedSubtitle: boolean;
-    filterTitle: string | null;
-    partRange: string | null;
-    checkedPages: number[];
-    expandAll?: boolean;
     nodeNames?: string | null;
   }) {
-    const part =
-      opts.expandAll || (opts.partRange && opts.checkedPages.length > 1)
-        ? "all"
-        : opts.part;
     enqueueDownload({
       url: opts.url,
       site: "bilibili",
       title: "Bilibili",
       quality: opts.quality,
-      part,
+      part: opts.part,
       codec: opts.codec,
       audioQuality: opts.audioQuality,
       container: opts.container,
@@ -1767,9 +1888,10 @@ export default function App() {
       subtitleLang: opts.subtitleLang,
       embedDanmaku: opts.embedDanmaku,
       embedSubtitle: opts.embedSubtitle,
-      filterTitle: opts.filterTitle,
-      partRange: opts.partRange,
-      expandAll: opts.expandAll ?? false,
+      checkedPages: opts.checkedPages,
+      checkedItems: opts.checkedItems,
+      listPage: opts.listPage,
+      expandAll: opts.expandAll,
       nodeNames: opts.nodeNames ?? null,
     });
     setPage("download");
@@ -1839,6 +1961,17 @@ export default function App() {
       setError(humanizeError(String(e)));
       return;
     }
+    // a finished run-once queue would never start them again; the mark may be
+    // newer than the status, so it is cleared without looking at it
+    const names = new Set(targets.map((j) => j.queueName || "default"));
+    const once = (schedulerStatus?.queues ?? []).filter(
+      (q) => q.queue.repeat_mode === "once" && names.has(q.name),
+    );
+    try {
+      for (const { name } of once) await invoke("schedule_reset_once", { name });
+    } catch (e) {
+      setError(humanizeError(String(e)));
+    }
     for (const id of ids) {
       touchedRef.current.set(id, Date.now());
       notifiedRef.current.delete(`${id}:done`);
@@ -1858,6 +1991,7 @@ export default function App() {
           : j,
       ),
     );
+    if (once.length > 0) void refreshSchedulerRef.current();
   }
 
   async function openFolder(path: string) {
@@ -1887,10 +2021,7 @@ export default function App() {
       } else if (proxyPassword.trim()) {
         await invoke("set_proxy_password", { password: proxyPassword });
       }
-      const saved = await invoke<AppSettings>("save_settings", {
-        settings: settingsDraft,
-      });
-      setSettings(saved);
+      const saved = await writeSettingsDraft();
       setSettingsDraft(saved);
       setSettingsDirty(false);
       setProxyPassword("");
@@ -1928,11 +2059,13 @@ export default function App() {
   async function deleteSelectedHistory(deleteFiles: boolean) {
     if (selectedHistory.size === 0) return;
     setHistoryBusy(true);
+    setHistoryNote("");
     try {
-      await invoke("history_delete", {
+      const result = await invoke<{ kept_files?: string[] }>("history_delete", {
         ids: Array.from(selectedHistory),
         deleteFiles,
       });
+      setHistoryNote(keptFilesNote(result.kept_files));
       await refreshHistory();
     } catch (e) {
       setError(humanizeError(String(e)));
@@ -1969,7 +2102,7 @@ export default function App() {
     setRulesTestBusy(true);
     try {
       // persist draft rules first so core config matches editor
-      await invoke("save_settings", { settings: settingsDraft });
+      await writeSettingsDraft();
       const result = await invoke<{
         decision?: {
           matched?: boolean;
@@ -2145,8 +2278,9 @@ export default function App() {
     }
     setRepairBusy(true);
     setError(null);
+    setRepairNote("");
     try {
-      await invoke("repair_fix", {
+      const result = await invoke<{ skipped?: { reason: string; paths: string[] }[] }>("repair_fix", {
         action,
         issues: selected,
         jobIds: selected.map((i) => i.job_id).filter(Boolean),
@@ -2165,6 +2299,7 @@ export default function App() {
             ? extractPasswordLabel.trim()
             : undefined,
       });
+      setRepairNote(requeueNote(result.skipped));
       if (action === "retry-extract") {
         await refreshZipPasswords();
       }
@@ -2591,6 +2726,7 @@ export default function App() {
             </button>
           </div>
           {error && <p className="error">{error}</p>}
+          {historyNote && <p className="hint warn">{historyNote}</p>}
           {historyRows.length === 0 ? (
             <div className="empty">
               <p>尚無歷史紀錄，完成下載後會出現在這裡。</p>
@@ -2781,6 +2917,7 @@ export default function App() {
             </div>
           </label>
           {error && <p className="error">{error}</p>}
+          {repairNote && <p className="hint warn">{repairNote}</p>}
           {repairResult ? (
             <>
               <p className="hint">
@@ -4812,7 +4949,8 @@ export default function App() {
 
             <h3>自動解壓 ZIP</h3>
             <p className="hint">
-              下載完成且校驗／掃毒通過後，可自動解壓 .zip（或 ZIP magic）。預設關閉；含
+              下載完成且校驗／掃毒通過後，可自動解壓 .zip，以及檔名看不出類型（沒有副檔名、.bin、
+              .php 等）但內容是 ZIP 的檔案（.docx、.epub、.apk、.cbz 等不會解壓）。預設關閉；含
               zip-slip／symlink／zip bomb 防護。加密 ZIP 依有序密碼表嘗試（僅
               stdlib zipfile 支援的 ZipCrypto／AES）；全部失敗標記 needs_password。
             </p>
@@ -5630,6 +5768,9 @@ export default function App() {
                     onChange={(e) => setSelectedPart(e.target.value)}
                     disabled={probing || !probeInfo}
                   >
+                    {probeInfo?.default_part === null && (
+                      <option value="">請選擇集數</option>
+                    )}
                     {probeInfo && probeInfo.parts.length > 1 && (
                       <option value="all">全部（{probeInfo.parts.length}）</option>
                     )}

@@ -9,6 +9,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import time
 import uuid
 from pathlib import Path
 from threading import Event, Thread
@@ -27,7 +28,7 @@ from udl.metadata import item_metadata
 from udl.naming import preview_template
 from udl.network import configure_network, settings_from_cli_args
 from udl.page import page_filter, parse_extensions, parse_size_bound, parse_types, scan_page
-from udl.paths import udl_db_env
+from udl.paths import default_db_path, udl_db_env
 from udl.postprocess.chain import exec_options, normalize_pp_order, parse_pp_order
 from udl.postprocess.hook import hook_options
 from udl.postprocess.options import parse_site_toggle_list, postprocess_options
@@ -44,6 +45,7 @@ from udl.rules import (
 from udl.scheduler import note_traffic
 from udl.secrets import delete_secret, get_secret, set_secret
 from udl.session import (
+    file_recorder,
     finalize_download,
     metadata_payload,
     open_store,
@@ -51,6 +53,7 @@ from udl.session import (
     post_download_verify,
     prepare_download,
 )
+from udl.store.claims import live_claims, path_key
 from udl.store.duplicates import duplicate_mode
 from udl.store.history import delete_history, get_history, list_history
 from udl.store.queue import (
@@ -60,6 +63,7 @@ from udl.store.queue import (
     list_queue,
     load_queue_job,
     requested_stop,
+    status_after_stop,
     update_queue_status,
 )
 
@@ -325,8 +329,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emit a JSON-lines resolve event (default: pretty JSON object)",
     )
     _add_network_args(p_resolve)
-    _add_gallerydl_args(p_resolve)
-    _add_ytdlp_args(p_resolve)
+    _add_gallerydl_args(p_resolve, download=True)
+    _add_ytdlp_args(p_resolve, download=True)
 
     p_probe = sub.add_parser(
         "probe",
@@ -384,8 +388,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="bilibili filter during expand-all: page range e.g. 1-5",
     )
     _add_network_args(p_probe)
-    _add_gallerydl_args(p_probe)
-    _add_ytdlp_args(p_probe)
+    _add_gallerydl_args(p_probe, download=True)
+    _add_ytdlp_args(p_probe, download=True)
 
     p_get = sub.add_parser("get", help="download a URL")
     p_get.add_argument("url", help="content URL")
@@ -519,6 +523,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "--part-range",
         default=None,
         help="bilibili auto-select: page range e.g. 1-5",
+    )
+    p_get.add_argument(
+        "--pages",
+        default=None,
+        help="bilibili: exact part numbers e.g. 1,3,7",
+    )
+    p_get.add_argument(
+        "--items",
+        default=None,
+        help=(
+            "bilibili: exact list entries e.g. BV1xx,ep12,au34 "
+            '(the "item" of each part in `udl probe`)'
+        ),
+    )
+    p_get.add_argument(
+        "--page",
+        type=int,
+        default=1,
+        help="bilibili list page number (ignored with --expand-all)",
     )
     p_get.add_argument(
         "--expand-all",
@@ -1072,7 +1095,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_repair_fix.add_argument(
         "--issues",
         default=None,
-        help="JSON array of issue objects from repair scan",
+        help="JSON array of issue objects from repair scan; - reads one line from stdin",
     )
     p_repair_fix.add_argument(
         "--extract-password",
@@ -1157,7 +1180,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     for p_iwara in add_iwara_parser(sub).choices.values():
         _add_network_args(p_iwara)
-    add_mega_parser(sub)
+    for p_mega in add_mega_parser(sub).choices.values():
+        _add_network_args(p_mega, download=True)
 
     p_bili = sub.add_parser("bili", help="Bilibili account login / session")
     bili_sub = p_bili.add_subparsers(dest="bili_command", required=True)
@@ -1464,6 +1488,10 @@ def _cmd_probe_batch(urls: list[str], args: argparse.Namespace) -> int:
     return 0
 
 
+def _split_list(value: str | None) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
 def _bilibili_from_args(args: argparse.Namespace):
     from udl.extractors.bilibili import bili_options, bilibili_extractor, select_filter
     from udl.extractors.bilibili.filter import parse_part_range
@@ -1490,8 +1518,12 @@ def _bilibili_from_args(args: argparse.Namespace):
         page_from=page_from,
         page_to=page_to,
     )
-    langs_raw = getattr(args, "subtitle_lang", None) or ""
-    langs = [x.strip() for x in langs_raw.split(",") if x.strip()]
+    pages = _split_list(getattr(args, "pages", None))
+    items = _split_list(getattr(args, "items", None))
+    if not all(p.isdecimal() and int(p) > 0 for p in pages):
+        raise ValueError(f"invalid --pages value: {args.pages}")
+    select.checked_only = bool(pages)
+    langs = _split_list(getattr(args, "subtitle_lang", None))
     cookies = None
     sessdata = getattr(args, "sessdata", None)
     if sessdata:
@@ -1509,7 +1541,10 @@ def _bilibili_from_args(args: argparse.Namespace):
         quality=quality,
         codecid=codecid,
         audio_quality=audio_quality,
-        part=args.part,
+        part=args.part or ("all" if pages or items else None),
+        checked_pages=[int(p) for p in pages] or None,
+        checked_items=items or None,
+        page_num=int(getattr(args, "page", 1) or 1),
         container=getattr(args, "container", None) or "mp4",
         audio_only=bool(getattr(args, "audio_only", False)),
         danmaku_format=danmaku,
@@ -1565,8 +1600,35 @@ def cmd_get(args: argparse.Namespace) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_sigterm)
 
+    with live_claims() as claims:
+        return _get_once(args, cancel, interrupted, claims)
+
+
+# after a restart the app's old process may still be stopping
+job_wait_seconds = 5.0
+
+
+def _take_job(claims: live_claims, args: argparse.Namespace, cancel: Event) -> bool:
+    """False when another process runs this job."""
+    name = f"job|{path_key(default_db_path(args.db))}|{args.job_id}"
+    deadline = time.monotonic() + job_wait_seconds
+    while not claims.take(name):
+        if time.monotonic() >= deadline or cancel.wait(0.2):
+            return False
+    return True
+
+
+def _get_once(
+    args: argparse.Namespace, cancel: Event, interrupted: Event, claims: live_claims
+) -> int:
     if args.no_history:
-        return _run_get(args, cancel, interrupted)
+        return _run_get(args, cancel, interrupted, claims)
+
+    if not _take_job(claims, args, cancel):
+        # the other process owns the queue row; leave it alone
+        emitter(enabled=args.json).cancel(job=args.job_id, status="running")
+        print("job is already running in another process", file=sys.stderr)
+        return 130
 
     conn = open_store(args.db)
     finished = Event()
@@ -1586,7 +1648,7 @@ def cmd_get(args: argparse.Namespace) -> int:
             args=(args.job_id, cancel, finished, args.db),
             daemon=True,
         ).start()
-        code = _run_get(args, cancel, interrupted)
+        code = _run_get(args, cancel, interrupted, claims)
         return code
     finally:
         finished.set()
@@ -1616,7 +1678,9 @@ def _drop_partial_streams(
         shutil.rmtree(work_dir(dest, f"{job_id}:{idx}"), ignore_errors=True)
 
 
-def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int:
+def _run_get(
+    args: argparse.Namespace, cancel: Event, interrupted: Event, claims: live_claims
+) -> int:
     try:
         _apply_network(args)
     except ValueError as exc:
@@ -1690,7 +1754,6 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             conn.close()
         return 1
 
-    meta_dict = metadata_payload(result)
     already_all = False
     name_tpl = getattr(args, "name_template", None)
     if conn is not None:
@@ -1710,6 +1773,7 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 ffmpeg=args.ffmpeg,
                 config=cfg,
                 name_template=name_tpl,
+                claims=claims,
             )
         except InterruptedError:
             emit.cancel(job=job_id, status=requested_stop(conn, job_id) or "cancelled")
@@ -1722,8 +1786,10 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             config=cfg,
             name_template=name_tpl,
             on_duplicate=on_dup,
+            claims=claims,
         )
 
+    meta_dict = metadata_payload(result)  # prepare_download can correct its notice
     emit.job(
         id=job_id,
         site=result.site,
@@ -1745,6 +1811,17 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
     failed = 0
     file_failures: dict[int, dict[str, Any]] = {}
 
+    def _failed_downloads() -> set[int]:
+        for i, f in enumerate(result.files):
+            if f.meta.get("fetched_again"):
+                skip_indexes.discard(i)  # its old copy was gone; this one is new
+        return {
+            i for i in range(len(result.files)) if f"{job_id}:{i}" in emit.failed_files
+        }
+
+    failed_indexes: set[int] = set()
+    processed: set[int] = set()
+
     def _finish_cancelled() -> int:
         stop = "cancelled"
         if conn is not None:
@@ -1763,8 +1840,9 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 file_failures={
                     i: f for i, f in file_failures.items() if f.get("checksum")
                 },
+                failed_indexes=failed_indexes,
             )
-            stop = requested_stop(conn, job_id) or stop
+            stop = status_after_stop(conn, job_id) or stop
             conn.close()
         if stop == "cancelled" and not interrupted.is_set():
             _drop_partial_streams(result, out, job_id, overrides)
@@ -1773,6 +1851,9 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
 
     try:
         if already_all:
+            if announce := getattr(ext, "announce_notices", None):
+                every = set(range(len(result.files)))
+                announce(result, every, emit=emit if args.json else None, job_id=job_id)
             ok = len(result.files)
             for idx, f in enumerate(result.files):
                 dest_dir = out / f.relative_dir if f.relative_dir else out
@@ -1796,18 +1877,25 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                     already_downloaded=True,
                 )
         else:
+            if conn is not None:
+                db_file = Path(conn.execute("pragma database_list").fetchone()[2])
+                emit.on_file_done = file_recorder(db_file, job_id, result, skip_indexes)
             ok, failed = ext.download(
                 result,
                 out,
-                emit=emit if args.json else None,
+                # also when nothing is printed: it remembers which files failed
+                emit=emit,
                 cancel=cancel,
                 workers=args.workers,
                 retries=args.retries,
                 job_id=job_id,
-                file_dest_overrides=overrides or None,
+                # external tools write the real paths back
+                file_dest_overrides=overrides,
                 skip_indexes=(skip_indexes | fetched) or None,
             )
+            failed_indexes = _failed_downloads()
     except InterruptedError:
+        failed_indexes = _failed_downloads()
         return _finish_cancelled()
     except Exception as exc:  # noqa: BLE001
         if cancel.is_set():
@@ -1828,15 +1916,19 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                 error_message=str(exc),
                 skip_indexes=skip_indexes,
                 file_dest_overrides=overrides,
+                failed_indexes=_failed_downloads(),
+                unprocessed=True,
             )
             conn.close()
         return 1
     finally:
+        emit.on_file_done = None
         close = getattr(ext, "close", None)
         if callable(close):
             close()
 
-    if not cancel.is_set() and failed == 0 and not already_all:
+    # files that failed to download do not keep the others from being processed
+    if not cancel.is_set() and not already_all:
         try:
             cli_checksum = expected_from_cli(
                 checksum=getattr(args, "checksum", None),
@@ -1860,6 +1952,8 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
                     error_message=str(exc),
                     skip_indexes=skip_indexes,
                     file_dest_overrides=overrides,
+                    failed_indexes=failed_indexes,
+                    unprocessed=True,
                 )
                 conn.close()
             return 1
@@ -1875,11 +1969,17 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             cfg.move_template = str(args.move_template)
         if getattr(args, "outtmpl_na", None) is not None:
             cfg.outtmpl_na_placeholder = str(args.outtmpl_na)
+        processed = {
+            i
+            for i, f in enumerate(result.files)
+            if i not in skip_indexes | failed_indexes
+            and overrides.get(i, out / (f.relative_dir or "") / f.name).is_file()
+        }
         file_failures, _checked = post_download_verify(
             result,
             out,
             job_id=job_id,
-            skip_indexes=skip_indexes,
+            skip_indexes=skip_indexes | failed_indexes,
             file_dest_overrides=overrides,
             cli_checksum=cli_checksum,
             checksum_auto=checksum_auto,
@@ -1921,6 +2021,8 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
             skip_indexes=skip_indexes,
             file_dest_overrides=overrides,
             file_failures=file_failures or None,
+            failed_indexes=failed_indexes,
+            processed=processed,
         )
 
     flush_traffic_accounting()
@@ -1948,15 +2050,15 @@ def _run_get(args: argparse.Namespace, cancel: Event, interrupted: Event) -> int
 
 
 def _hook_from_args(args: argparse.Namespace, cfg: udl_config) -> hook_options:
-    preset = getattr(args, "post_cmd_preset", None) or cfg.post_cmd_preset or None
+    preset = getattr(args, "post_cmd_preset", None)
     command = getattr(args, "post_cmd", None)
     if command is None:
         command = cfg.post_cmd
+        preset = preset or cfg.post_cmd_preset
     timeout = getattr(args, "post_cmd_timeout", None)
     if timeout is None:
         timeout = cfg.post_cmd_timeout
-    cfg_on = bool(cfg.post_cmd_enabled and (cfg.post_cmd or cfg.post_cmd_preset))
-    enabled = bool(command or preset) or cfg_on
+    enabled = bool(cfg.post_cmd_enabled and (cfg.post_cmd or cfg.post_cmd_preset))
     if getattr(args, "post_cmd", None) is not None or getattr(args, "post_cmd_preset", None):
         enabled = True
     return hook_options(
@@ -2893,8 +2995,11 @@ def cmd_repair(args: argparse.Namespace) -> int:
             issues = None
             if args.issues:
                 try:
-                    issues = json.loads(args.issues)
-                except json.JSONDecodeError as exc:
+                    # stdin, not argv: many issues exceed the Windows command line limit
+                    issues = json.loads(
+                        sys.stdin.buffer.readline() if args.issues == "-" else args.issues
+                    )
+                except ValueError as exc:
                     print(json.dumps({"error": f"invalid --issues JSON: {exc}"}))
                     return 1
                 if not isinstance(issues, list):

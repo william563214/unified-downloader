@@ -296,6 +296,13 @@ def requested_stop(conn: sqlite3.Connection, job_id: str) -> str | None:
     return row["status"] if row and row["status"] in stop_statuses else None
 
 
+def status_after_stop(conn: sqlite3.Connection, job_id: str) -> str | None:
+    """what a stopped job becomes: "queued" when it was resumed in the meantime."""
+    row = conn.execute("select status from queue_jobs where id = ?", (job_id,)).fetchone()
+    kept = (*stop_statuses, "queued")
+    return row["status"] if row and row["status"] in kept else None
+
+
 def load_queue_job(conn: sqlite3.Connection, job_id: str) -> queue_job | None:
     row = conn.execute(
         "select * from queue_jobs where id = ?",
@@ -309,6 +316,7 @@ def list_queue(
     *,
     status: str | None = None,
     unfinished_only: bool = False,
+    unfinished_first: bool = False,
     queue_name: str | None = None,
     limit: int = 200,
     db_path: str | Path | None = None,
@@ -329,11 +337,16 @@ def list_queue(
             clauses.append("queue_name = ?")
             params.append(queue_name)
         where = f"where {' and '.join(clauses)}" if clauses else ""
+        order = "updated_at desc"
+        if unfinished_first:
+            placeholders = ",".join("?" for _ in unfinished_statuses)
+            order = f"status in ({placeholders}) desc, {order}"
+            params.extend(sorted(unfinished_statuses))
         rows = conn.execute(
             f"""
             select * from queue_jobs
             {where}
-            order by updated_at desc
+            order by {order}
             limit ?
             """,
             [*params, max(1, min(limit, 1000))],

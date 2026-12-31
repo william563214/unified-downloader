@@ -196,6 +196,13 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "download.bin"
 
 
+def _failure_reason(exc: Exception) -> str:
+    response = getattr(exc, "response", None)
+    if response is not None and response.status_code >= 400:
+        return f"HTTP {response.status_code}"
+    return type(exc).__name__
+
+
 class bunkr_extractor(extractor):
     site = "bunkr"
     label = "Bunkr"
@@ -213,6 +220,8 @@ class bunkr_extractor(extractor):
         self._session = Session()
         self._session.headers.update(default_headers)
         apply_to_session(self._session)
+        # why the last page or signing request failed
+        self._last_failure = ""
 
     def resolve(
         self,
@@ -243,7 +252,8 @@ class bunkr_extractor(extractor):
                     continue
                 resp.raise_for_status()
                 return BeautifulSoup(resp.content, "html.parser")
-            except requests.RequestException:
+            except requests.RequestException as exc:
+                self._last_failure = _failure_reason(exc)
                 time.sleep(base_delay)
         return None
 
@@ -268,7 +278,8 @@ class bunkr_extractor(extractor):
                 )
                 resp.raise_for_status()
                 return resp.json()
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError) as exc:
+                self._last_failure = _failure_reason(exc)
                 if attempt < max_retries:
                     time.sleep(base_delay * (2 ** (attempt - 1)))
         return None
@@ -354,13 +365,24 @@ class bunkr_extractor(extractor):
 
         folder = sanitize_filename(f"{album_name} ({album_id})")
         files: list[extracted_file] = []
+        skipped: list[dict[str, str]] = []
         reserved: set[str] = set()
+
+        def skip(page_id: str, title: str) -> None:
+            reason = self._last_failure or "no download link"
+            skipped.append({"id": page_id, "title": title, "reason": reason})
+
         for page in item_pages:
+            page_id = get_album_id(page)
+            self._last_failure = ""
             item_soup = self._fetch_page(page)
             if item_soup is None:
+                skip(page_id, page_id)
                 continue
+            self._last_failure = ""
             link = self._sign_url(page, item_soup)
             if not link:
+                skip(page_id, sanitize_filename(get_item_filename(item_soup)))
                 continue
             raw_name = sanitize_filename(get_item_filename(item_soup))
             name = raw_name
@@ -371,7 +393,6 @@ class bunkr_extractor(extractor):
                 name = f"{stem}_{n}{suffix}"
                 n += 1
             reserved.add(name.lower())
-            page_id = get_album_id(page)
             files.append(
                 extracted_file(
                     url=link,
@@ -391,7 +412,9 @@ class bunkr_extractor(extractor):
             )
 
         if not files:
-            raise RuntimeError(f"could not resolve any files in album {url}")
+            raise RuntimeError(
+                f"could not resolve any files in album {url}: {skipped[0]['reason']}"
+            )
 
         return extract_result(
             site=self.site,
@@ -406,7 +429,7 @@ class bunkr_extractor(extractor):
                 title=album_name,
                 collection=album_name,
                 collection_id=album_id,
-                extra={"items": len(item_pages)},
+                extra={"items": len(item_pages), "skipped": skipped},
             ),
         )
 

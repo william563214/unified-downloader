@@ -16,7 +16,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import IO, Any
@@ -24,7 +26,12 @@ from urllib.parse import urlparse
 
 from udl.events import emitter
 from udl.extractors.base import extract_result, extracted_file
-from udl.extractors.external.base import external_extractor
+from udl.extractors.external.base import (
+    external_extractor,
+    is_inside,
+    place_file,
+    wait_for_reader,
+)
 from udl.metadata import item_metadata
 from udl.network import (
     active_network,
@@ -519,7 +526,11 @@ def _safe_name(name: str) -> str:
 
 def _meta_from_gdl(data: dict[str, Any], *, canonical_url: str) -> item_metadata:
     category = str(data.get("category") or data.get("basecategory") or "gallerydl")
-    item_id_raw = data.get("id") or data.get("token") or data.get("filename")
+    item_id_raw = data.get("id") or data.get("token")
+    if not item_id_raw and data.get("filename") is not None:
+        # names like "1" are the same in every gallery
+        place = data.get("gallery_id") or data.get("chapter_id") or canonical_url
+        item_id_raw = f"{place}:{data['filename']}"
     item_id = f"{category}:{item_id_raw}" if item_id_raw is not None else None
     title = (
         data.get("title")
@@ -653,6 +664,9 @@ def _file_from_gdl(data: dict[str, Any], *, canonical_url: str) -> extracted_fil
         meta={
             "category": category,
             "gdl_id": data.get("id"),
+            "gdl_num": data.get("num"),
+            "gdl_count": data.get("count"),
+            "gdl_name": name,
             "file_url": file_url,
         },
         metadata=meta,
@@ -696,11 +710,13 @@ def _extract_meta_dicts(payload: Any) -> list[dict[str, Any]]:
             # gallery-dl message: [type, data]
             data = entry[1]
             if isinstance(data, dict):
-                out.append(data)
+                # a directory message describes the post, not a file
+                out.append({**data, "_directory": True} if entry[0] == 2 else data)
             elif isinstance(data, str) and len(entry) >= 3 and isinstance(entry[2], dict):
                 # [Url, url, metadata] style
                 meta = dict(entry[2])
                 meta.setdefault("file_url", data)
+                meta["_url"] = data
                 out.append(meta)
     return out
 
@@ -729,7 +745,10 @@ def _reader(stream: IO[str], sink: list[str], on_chunk) -> None:
     try:
         for line in stream:
             sink.append(line.rstrip("\n"))
-            on_chunk(line.rstrip("\n"))
+            try:
+                on_chunk(line.rstrip("\n"))
+            except Exception as exc:  # noqa: BLE001 — unread output blocks the tool
+                print(f"warning: tool output not handled: {exc}", file=sys.stderr)
     except OSError:
         return
 
@@ -821,7 +840,7 @@ class gallerydl_extractor(external_extractor):
 
         metas = _parse_dump_json(proc.stdout or "")
         files: list[extracted_file] = []
-        seen: set[str] = set()
+        seen: set[tuple[str | None, str]] = set()
         for data in metas:
             if data.get("error") and not any(
                 k in data for k in ("file_url", "filename", "id", "md5")
@@ -829,7 +848,7 @@ class gallerydl_extractor(external_extractor):
                 msg = data.get("message") or data.get("error")
                 raise gallerydl_download_error(f"gallery-dl resolve error: {msg}")
             # skip pure directory markers without file target
-            if not any(
+            if data.get("_directory") or not any(
                 k in data
                 for k in ("file_url", "filename", "extension", "url", "id", "md5")
             ):
@@ -837,15 +856,16 @@ class gallerydl_extractor(external_extractor):
             f = _file_from_gdl(data, canonical_url=url)
             if f is None:
                 continue
+            # one post can hold many files, all with its id
             dedupe_key = (
-                f.metadata.item_id
-                if f.metadata and f.metadata.item_id
-                else f.url or f.name
+                f.metadata.item_id if f.metadata else None,
+                data.get("_url") or f.meta.get("file_url") or f.name,
             )
             if dedupe_key in seen:
                 continue
-            seen.add(str(dedupe_key))
+            seen.add(dedupe_key)
             files.append(f)
+        _split_shared_ids(files)
         if not files:
             # still recognized — placeholder so download() can run the tool
             category = "gallerydl"
@@ -976,14 +996,18 @@ class gallerydl_extractor(external_extractor):
             str(max(0, int(retries))),
             # emit machine-readable lines for completed files
             "--Print",
-            "file:{category}\t{id}\t{_path}\t{filename}.{extension}\t{file_size!s}",
+            f"file:{_print_format('file')}",
             "--Print",
-            "after:{_path}",
+            f"after:{_print_format('after')}",
             url,
         ]
 
         file_ids: dict[str, str] = {}
-        completed: set[str] = set()
+        # files the tool brings along that resolve() did not list
+        extra_idx = count(len(result.files))
+        finished: set[str] = set()
+        filled: set[int] = set()
+        refetched: set[str] = set()
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         last_emit = 0.0
@@ -995,9 +1019,6 @@ class gallerydl_extractor(external_extractor):
             if skip_indexes and idx in skip_indexes:
                 continue
             fid = f"{job}:{idx}"
-            file_ids[f.name] = fid
-            if f.meta.get("gdl_id") is not None:
-                file_ids[f"{f.meta.get('category')}:{f.meta.get('gdl_id')}"] = fid
             if file_dest_overrides and idx in file_dest_overrides:
                 dest = file_dest_overrides[idx]
             elif f.relative_dir:
@@ -1027,9 +1048,9 @@ class gallerydl_extractor(external_extractor):
 
         def ensure_file(name: str, path: str | None = None, total: int | None = None) -> str:
             nonlocal active_fid
-            key = name
+            key = path or name
             if key not in file_ids:
-                idx = len(file_ids)
+                idx = next(extra_idx)
                 fid = f"{job}:{idx}"
                 file_ids[key] = fid
                 if emit:
@@ -1049,49 +1070,89 @@ class gallerydl_extractor(external_extractor):
             active_fid = file_ids[key]
             return file_ids[key]
 
-        def handle_line(line: str) -> None:
+        # announced by the tool, but maybe still under a temporary name
+        pending: dict[str, tuple[int | None, str]] = {}
+        # path a page was announced with; its extension may be corrected later
+        announced: dict[tuple[str, ...], str] = {}
+
+        # versions before 1.32 do not know the path when they announce a file
+        unnamed: tuple[str, str, str, int | None] | None = None
+
+        def finish(path: str, *, fetched: bool | None = True) -> None:
+            """one file is complete: put it where it was planned and report it."""
+            if path in finished:
+                return
+            finished.add(path)
+            idx, fid = pending.pop(path, (None, ""))
+            final = Path(path)
+            if idx is not None:
+                final = place_file(
+                    final,
+                    idx,
+                    result,
+                    output_dir,
+                    file_dest_overrides,
+                    skip_indexes,
+                    fetched=fetched,
+                    job=job,
+                    emit=emit,
+                )
+            again = idx is not None and result.files[idx].meta.get("fetched_again")
+            if skip_indexes and idx in skip_indexes:
+                refetched.add(path)  # counted as skipped already
+                if not again:
+                    return
+            if emit:
+                emit.done(job=job, file=fid, path=str(final))
+
+        def announce(path: str, name: str, *, gid: str, num: str, size: int | None) -> None:
+            if path in pending or path in finished or not is_inside(path, output_dir):
+                return
+            before = announced.get((gid, num, Path(name).stem))
+            announced[(gid, num, Path(name).stem)] = path
+            if before in pending:
+                pending[path] = pending.pop(before)
+                return
+            idx = _planned_index(result, filled, gid=gid, num=num, name=name, path=path)
+            if idx is None:
+                pending[path] = (None, ensure_file(name, path=path, total=size))
+                return
+            filled.add(idx)
+            pending[path] = (idx, f"{job}:{idx}")
+
+        def handle_output(line: str) -> None:
+            """only our own lines name files; everything else may quote the site."""
+            nonlocal unnamed
+            event = _parse_print_line(line)
+            if event is None:
+                with state_lock:
+                    # the tool prints the plain path as soon as a file is complete
+                    if line not in pending and unnamed and Path(line).is_file():
+                        name, gid, num, size = unnamed
+                        announce(line, name, gid=gid, num=num, size=size)
+                    if line in pending:
+                        unnamed = None
+                        finish(line)
+                        return
+                handle_log(line)
+                return
+            kind, path, name, gid, num, size = event
+            with state_lock:
+                if not path:
+                    if kind == "file":
+                        unnamed = (name, gid, num, size)
+                    return
+                announce(path, name, gid=gid, num=num, size=size)
+                if kind == "after" and path in pending:
+                    finish(path)
+
+        def handle_log(line: str) -> None:
             nonlocal last_emit
             if cancel is not None and cancel.is_set():
                 return
             stripped = line.strip()
-            if not stripped:
-                return
             with state_lock:
-                if "\t" in stripped and not stripped.startswith("["):
-                    parts = stripped.split("\t")
-                    if len(parts) >= 3:
-                        cat, gid, path = parts[0], parts[1], parts[2]
-                        name = parts[3] if len(parts) > 3 else Path(path).name
-                        size = _int_or_none(parts[4]) if len(parts) > 4 else None
-                        fid = ensure_file(name, path=path, total=size)
-                        file_ids[f"{cat}:{gid}"] = fid
-                        if path and path not in completed:
-                            final_path = _maybe_relocate(
-                                Path(path),
-                                result,
-                                file_dest_overrides,
-                                name=name,
-                            )
-                            completed.add(path)
-                            completed.add(str(final_path))
-                            if emit:
-                                emit.done(job=job, file=fid, path=str(final_path))
-                        return
-                # after:path
-                if stripped.startswith("/") or (len(stripped) > 2 and stripped[1] == ":"):
-                    path = stripped
-                    if path in completed:
-                        return
-                    name = Path(path).name
-                    fid = ensure_file(name, path=path)
-                    final_path = _maybe_relocate(
-                        Path(path), result, file_dest_overrides, name=name
-                    )
-                    completed.add(path)
-                    if emit:
-                        emit.done(job=job, file=fid, path=str(final_path))
-                    return
-                # rough progress from stderr
+                # rough progress
                 if emit and active_fid and re_progress.search(stripped):
                     now = time.monotonic()
                     if now - last_emit >= 0.5:
@@ -1118,12 +1179,12 @@ class gallerydl_extractor(external_extractor):
         assert proc.stderr is not None
         t_out = Thread(
             target=_reader,
-            args=(proc.stdout, stdout_lines, handle_line),
+            args=(proc.stdout, stdout_lines, handle_output),
             daemon=True,
         )
         t_err = Thread(
             target=_reader,
-            args=(proc.stderr, stderr_lines, handle_line),
+            args=(proc.stderr, stderr_lines, handle_log),
             daemon=True,
         )
         t_out.start()
@@ -1138,14 +1199,19 @@ class gallerydl_extractor(external_extractor):
                     raise InterruptedError("cancelled")
                 time.sleep(0.05)
         finally:
-            t_out.join(timeout=5)
+            wait_for_reader(t_out, stdout_lines, state_lock)
             t_err.join(timeout=5)
+            with state_lock:
+                # stopped before the tool said that these are complete
+                for path in [p for p in pending if Path(p).is_file()]:
+                    finish(path, fetched=None)
 
         if cancel is not None and cancel.is_set():
             raise InterruptedError("cancelled")
 
         if proc.returncode != 0:
-            detail = "\n".join(stderr_lines[-20:] + stdout_lines[-10:]).strip()
+            # stdout only has our own lines and paths, which hide the reason
+            detail = "\n".join(stderr_lines[-20:] or stdout_lines[-10:]).strip()
             # redact password-looking fragments
             detail = re.sub(r"(--password\s+)\S+", r"\1***", detail, flags=re.I)
             if len(detail) > 1200:
@@ -1154,10 +1220,7 @@ class gallerydl_extractor(external_extractor):
                 f"gallery-dl failed (exit {proc.returncode}): {detail or 'no output'}"
             )
 
-        ok = skipped + len({p for p in completed if Path(p).name})
-        # count unique done file ids
-        done_paths = [p for p in completed if Path(p).suffix or Path(p).is_file()]
-        ok = skipped + max(len(done_paths), 1 if proc.returncode == 0 else 0)
+        ok = skipped + max(len(finished - refetched), 1 if proc.returncode == 0 else 0)
         if ok == skipped and proc.returncode == 0:
             found = [p for p in output_dir.rglob("*") if p.is_file()]
             for path in found:
@@ -1169,31 +1232,76 @@ class gallerydl_extractor(external_extractor):
         return max(ok, skipped), failed
 
 
-def _maybe_relocate(
-    path: Path,
+def _print_format(event: str) -> str:
+    """one JSON list per file: names from the site can hold tabs and line breaks."""
+    fields = ("_path", "filename", "extension", "id", "num", "file_size")
+    return f'["{event}",' + ",".join(f"{{{name}!j}}" for name in fields) + "]"
+
+
+def _parse_print_line(line: str) -> tuple[str, str, str, str, str, int | None] | None:
+    """(event, path, name, id, num, size) of a line `_print_format` asked for.
+
+    The path is empty for versions of the tool that do not tell it.
+    """
+    if not line.startswith(('["file",', '["after",')):
+        return None
+    try:
+        event, path, name, ext, gid, num, size = json.loads(line)
+    except ValueError:
+        return None
+    path = path if isinstance(path, str) else ""
+    name = f"{name}.{ext}" if name is not None and ext else str(name or Path(path).name)
+    gid, num = ("" if v is None else str(v) for v in (gid, num))
+    return event, path, name, gid, num, _int_or_none(size)
+
+
+def _split_shared_ids(files: list[extracted_file]) -> None:
+    """give pages of one post ids of their own, or history takes them for one file.
+
+    The file name is used because, unlike the page number, it stays the same when a
+    gallery grows. Single files keep the plain id that older history has.
+    """
+    shared = Counter(f.metadata.item_id for f in files if f.metadata)
+    used: set[str] = set()
+    for f in files:
+        plain = f.metadata.item_id if f.metadata else None
+        if not plain or (shared[plain] == 1 and (_int_or_none(f.meta["gdl_count"]) or 0) < 2):
+            continue
+        item_id = f"{plain}:{f.name}"
+        if item_id in used:
+            item_id = f"{item_id}:{f.meta['gdl_num']}"
+        used.add(item_id)
+        f.metadata.item_id = item_id
+
+
+def _planned_index(
     result: extract_result,
-    overrides: dict[int, Path] | None,
+    filled: set[int],
     *,
+    gid: str,
+    num: str,
     name: str,
-) -> Path:
-    if not overrides:
-        return path
-    for idx, f in enumerate(result.files):
-        if idx not in overrides:
-            continue
-        match = f.name == name or (
-            f.meta.get("gdl_id") is not None and name.startswith(str(f.meta.get("gdl_id")))
-        )
-        if not match and path.name != f.name:
-            continue
-        dest = overrides[idx]
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if path.resolve() != dest.resolve() and path.is_file():
-                if dest.exists():
-                    dest.unlink()
-                shutil.move(str(path), str(dest))
-                return dest
-        except OSError:
-            return path
-    return path
+    path: str,
+) -> int | None:
+    """which resolved file the tool is writing; `filled` ones are taken.
+
+    `gid` / `num` are empty when only the path is known.
+    """
+    names = {_safe_name(name), Path(path).name}
+    open_files = [(i, f) for i, f in enumerate(result.files) if i not in filled]
+    same_post = [
+        (i, f) for i, f in open_files if gid and str(f.meta.get("gdl_id")) == gid
+    ]
+    # pages of one post, then files whose id is unknown on either side
+    unknown = [(i, f) for i, f in open_files if not gid or f.meta.get("gdl_id") is None]
+    for group in (same_post, unknown):
+        by_name = [(i, f) for i, f in group if f.meta.get("gdl_name") in names]
+        exact = [i for i, f in by_name if num and str(f.meta.get("gdl_num")) == num]
+        if exact or by_name:
+            return exact[0] if exact else by_name[0][0]
+    # the tool corrected the extension
+    by_num = [i for i, f in same_post if str(f.meta.get("gdl_num")) == num]
+    if len(by_num) == 1:
+        return by_num[0]
+    # resolve() found no file list, or just this one
+    return 0 if len(result.files) == 1 and not filled else None

@@ -27,6 +27,8 @@ class bili_options:
     ass_style: ass_style = field(default_factory=ass_style)
     select: select_filter = field(default_factory=select_filter)
     checked_pages: list[int] | None = None
+    # exact list entries, as named by "item" in the probed parts
+    checked_items: list[str] | None = None
     page_num: int = 1  # for paginated lists
     expand_all: bool = False  # paginate + expand nested lists
     # optional interactive node title overrides: edge_id or page -> name
@@ -52,6 +54,7 @@ class bili_options:
             "ass_style": self.ass_style.to_dict(),
             "select": self.select.to_dict(),
             "checked_pages": list(self.checked_pages or []),
+            "checked_items": list(self.checked_items or []),
             "page_num": self.page_num,
             "expand_all": self.expand_all,
             "node_names": dict(self.node_names),

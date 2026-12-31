@@ -352,7 +352,9 @@ class mega_client:
             attrs: dict[str, Any] = {}
             k_field = str(raw.get("k") or "")
             if ":" in k_field:
-                _owner, enc = k_field.split(":", 1)
+                # "user:key", or "user:key/share:key" inside a folder the user shares
+                keys = dict(p.split(":", 1) for p in k_field.split("/") if ":" in p)
+                enc = keys.get(str(raw.get("u") or "")) or next(iter(keys.values()))
                 try:
                     dec = decrypt_key(base64_to_a32(enc), master)
                     if kind == 0 and len(dec) >= 8:

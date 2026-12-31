@@ -10,6 +10,7 @@ from threading import Event, Lock
 import requests
 from requests import Session
 
+from udl.download.partial import finish_partial
 from udl.download.rate import make_job_limiter, throttle
 from udl.download.segment import (
     plan_mega_transfer_chunks,
@@ -54,6 +55,9 @@ def download_mega_file(
         if emit:
             emit.done(job=job_id, file=file_id, path=str(dest))
         return dest
+    if dest.is_file() and dest.stat().st_size > 0:
+        # finish_partial would refuse it after the whole transfer
+        raise FileExistsError(f"another file already exists: {dest}")
 
     part = dest.with_name(dest.name + ".part")
     state = segment_state.load_or_create(
@@ -64,7 +68,13 @@ def download_mega_file(
     plan = plan_mega_transfer_chunks(info.size, size_multi=20)
     job_limiter = make_job_limiter(speed_limit_bps)
 
-    if not part.is_file() or part.stat().st_size != info.size:
+    fresh = not part.is_file() or part.stat().st_size != info.size
+    if fresh or state.meta.get("handle") != info.handle:
+        # the saved progress describes bytes that are not in this .part
+        state.completed.clear()
+        state.meta = {"handle": info.handle, "name": info.name}
+        state.save()
+    if fresh:
         with open(part, "wb") as fh:
             if info.size > 0:
                 fh.truncate(info.size)
@@ -165,13 +175,18 @@ def download_mega_file(
                     continue
 
                 buf = bytearray()
-                for chunk in resp.iter_content(chunk_size=256 * 1024):
-                    if cancel is not None and cancel.is_set():
-                        raise InterruptedError("cancelled")
-                    if not chunk:
-                        continue
-                    throttle(len(chunk), job_limiter)
-                    buf.extend(chunk)
+                try:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if cancel is not None and cancel.is_set():
+                            raise InterruptedError("cancelled")
+                        if not chunk:
+                            continue
+                        throttle(len(chunk), job_limiter)
+                        buf.extend(chunk)
+                except requests.RequestException as exc:
+                    last_error = exc
+                    time.sleep(min(2**attempt, 20))
+                    continue
 
                 if len(buf) != size:
                     last_error = mega_download_error(
@@ -229,14 +244,17 @@ def download_mega_file(
             key_a32=info.key_a32,
             iv_a32=info.iv_a32,
             meta_mac=info.meta_mac,
+            cancel=cancel,
         )
         if not ok:
+            # nothing tells which chunk is bad, so the next try starts over
+            state.clear()
+            part.unlink(missing_ok=True)
             raise mega_integrity_error(
                 f"CBC-MAC integrity check failed for {info.name}"
             )
 
-    part.replace(dest)
-    state.clear()
+    finish_partial(part, dest)
     if emit:
         emit.progress(
             job=job_id,

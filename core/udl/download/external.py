@@ -26,7 +26,13 @@ from udl.download.fragment import (
     reject_encrypted_markers,
 )
 from udl.events import emitter
-from udl.network import active_network, build_proxy_url, external_env
+from udl.network import (
+    active_network,
+    aria2_proxy_message,
+    aria2_supports_proxy,
+    build_proxy_url,
+    external_env,
+)
 from udl.postprocess.ffmpeg import ffmpeg_missing_error, find_ffmpeg
 
 # lowercase constants
@@ -137,6 +143,10 @@ class aria2c_downloader(external_downloader):
                 emit.done(job=job_id, file=file_id, path=str(dest))
             return dest
 
+        net = active_network()
+        if not aria2_supports_proxy(net):
+            raise external_downloader_error(aria2_proxy_message)
+
         tmp = dest.with_name(dest.name + ".part")
         if tmp.exists():
             tmp.unlink()
@@ -144,7 +154,6 @@ class aria2c_downloader(external_downloader):
         headers: dict[str, str] = {}
         if opts.headers:
             headers.update(opts.headers)
-        net = active_network()
         if net.user_agent and "User-Agent" not in headers and "user-agent" not in {
             k.lower() for k in headers
         }:

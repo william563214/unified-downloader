@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from udl.metadata import item_metadata
+from udl.store.claims import path_key
 from udl.store.db import connect
 from udl.store.hashutil import (
     hash_file_background,
@@ -234,7 +235,13 @@ def record_file_done(
     role: str | None = None,
     compute_hash: bool = True,
     hash_mode: str | None = None,
+    clear_path: bool = False,
 ) -> None:
+    """add or update one file of a job.
+
+    `clear_path`: the entry has no file, also when an earlier attempt named one: an
+    archive deleted after extraction, or a file a rule skipped.
+    """
     path_str = str(path) if path is not None else None
     file_size = size
     digest = sha256
@@ -279,7 +286,7 @@ def record_file_done(
           item_id=coalesce(excluded.item_id, history_files.item_id),
           canonical_url=coalesce(excluded.canonical_url, history_files.canonical_url),
           name=coalesce(excluded.name, history_files.name),
-          path=coalesce(excluded.path, history_files.path),
+          path=case when ? then null else coalesce(excluded.path, history_files.path) end,
           size=coalesce(excluded.size, history_files.size),
           sha256=coalesce(excluded.sha256, history_files.sha256),
           status=excluded.status,
@@ -300,6 +307,7 @@ def record_file_done(
             status,
             role,
             json.dumps(meta_dict, ensure_ascii=False),
+            1 if clear_path else 0,
         ),
     )
     conn.commit()
@@ -528,6 +536,43 @@ def get_history(
     return _row_to_entry(row, files=files)
 
 
+def _deletable_paths(
+    conn: sqlite3.Connection, job_ids: set[str]
+) -> tuple[list[str], list[str]]:
+    """split the files of these jobs into (their own, someone else's)."""
+    rows = conn.execute(
+        "select job_id, path, status, size, sha256 from history_files"
+        " where path is not null"
+    ).fetchall()
+
+    def key(row: sqlite3.Row) -> str:
+        return path_key(row["path"])
+
+    def unchanged(row: sqlite3.Row) -> bool:
+        # another size: someone put another file there
+        return row["size"] is None or Path(row["path"]).stat().st_size == row["size"]
+
+    def owned(row: sqlite3.Row) -> bool:
+        # a skip points at a file found on disk or in another entry; only a file
+        # the job downloaded itself (skipped on a later retry) has a hash
+        if row["status"] == "skipped":
+            return bool(row["sha256"])
+        # a failed download only has the path it was meant for
+        return row["status"] != "error" or bool(row["size"] is not None or row["sha256"])
+
+    used_elsewhere = {key(r) for r in rows if r["job_id"] not in job_ids and owned(r)}
+    own: dict[str, str] = {}
+    kept: dict[str, str] = {}
+    for row in rows:
+        if row["job_id"] not in job_ids or not row["path"]:
+            continue
+        ours = owned(row) and key(row) not in used_elsewhere
+        gone = not Path(row["path"]).is_file()
+        target = own if gone or (ours and unchanged(row)) else kept
+        target.setdefault(key(row), row["path"])
+    return list(own.values()), [p for k, p in kept.items() if k not in own]
+
+
 def delete_history(
     conn: sqlite3.Connection,
     job_ids: list[str],
@@ -537,25 +582,20 @@ def delete_history(
     removed_entries = 0
     removed_paths: list[str] = []
     missing_paths: list[str] = []
-    for job_id in job_ids:
-        if delete_files:
-            paths = conn.execute(
-                "select path from history_files where job_id = ?",
-                (job_id,),
-            ).fetchall()
-            for row in paths:
-                path = row["path"]
-                if not path:
-                    continue
-                target = Path(path)
-                if target.is_file():
-                    try:
-                        target.unlink()
-                        removed_paths.append(path)
-                    except OSError:
-                        missing_paths.append(path)
-                else:
+    kept_paths: list[str] = []
+    if delete_files:
+        own, kept_paths = _deletable_paths(conn, set(job_ids))
+        for path in own:
+            target = Path(path)
+            if target.is_file():
+                try:
+                    target.unlink()
+                    removed_paths.append(path)
+                except OSError:
                     missing_paths.append(path)
+            else:
+                missing_paths.append(path)
+    for job_id in job_ids:
         cur = conn.execute("delete from history_jobs where id = ?", (job_id,))
         removed_entries += cur.rowcount
     conn.commit()
@@ -563,4 +603,5 @@ def delete_history(
         "removed_entries": removed_entries,
         "removed_files": removed_paths,
         "missing_files": missing_paths,
+        "kept_files": kept_paths,
     }

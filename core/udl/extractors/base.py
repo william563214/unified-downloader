@@ -45,6 +45,8 @@ class extract_result:
     metadata: item_metadata | None = None
     # the URL this was resolved from; set by the caller, used by post-processing
     url: str | None = None
+    # set_aside_files of the running job, in overwrite mode
+    set_aside: Any = field(default=None, repr=False, compare=False)
 
 
 def _as_url_patterns(value: Any) -> tuple[str, ...]:

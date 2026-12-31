@@ -6,7 +6,7 @@ import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -74,7 +74,11 @@ class mega_stream_server:
                     self.send_header(
                         "Content-Range", f"bytes {start}-{end}/{info.size}"
                     )
-                self.send_header("Content-Disposition", f'inline; filename="{info.name}"')
+                # header values are latin-1 only
+                self.send_header(
+                    "Content-Disposition",
+                    f"inline; filename*=UTF-8''{quote(info.name, safe='')}",
+                )
                 self.end_headers()
 
                 session = requests.Session()
@@ -137,7 +141,7 @@ class mega_stream_server:
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self._httpd = httpd
         port = httpd.server_address[1]
-        self.url = f"http://127.0.0.1:{port}/{self.token}/{info.name}"
+        self.url = f"http://127.0.0.1:{port}/{self.token}/{quote(info.name, safe='')}"
         self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         self._thread.start()
         return self.url

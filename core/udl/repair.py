@@ -25,6 +25,9 @@ issue_kind = Literal[
     "stale_record",
 ]
 
+# the file is there with the right size, but its content is bad
+damaged_content_kinds = {"hash_mismatch", "checksum_mismatch", "extract_failed"}
+
 # only flag orphans that look like udl media / sidecar outputs
 orphan_known_extensions = {
     ".mp4",
@@ -58,6 +61,8 @@ orphan_known_extensions = {
     ".json",
     ".part",
 }
+# unfinished downloads: built-in engines, aria2 (see udl.download.partial)
+partial_suffixes = (".part", ".aria2part")
 orphan_ignore_names = {
     ".ds_store",
     "thumbs.db",
@@ -82,9 +87,9 @@ def _is_candidate_orphan(
         return False
     if lower.startswith("~$"):
         return False
-    if lower.startswith(".") and not name.endswith(".part"):
+    if lower.startswith(".") and not name.endswith(partial_suffixes):
         return False
-    if name.endswith(".part"):
+    if name.endswith(partial_suffixes):
         return True
     return path.suffix.lower() in allowed_exts
 
@@ -177,6 +182,8 @@ def scan_repair(
             path_obj = Path(path_str)
             tracked = str(path_obj.resolve()) if path_obj.exists() else path_str
             tracked_paths.add(tracked)
+        if not path_str and row["status"] in ("done", "skipped"):
+            continue  # an archive deleted after extraction, or skipped by a rule
         if not path_str:
             result.issues.append(
                 repair_issue(
@@ -195,8 +202,10 @@ def scan_repair(
             continue
 
         path = Path(path_str)
-        part_path = Path(str(path) + ".part")
-        if part_path.is_file():
+        for suffix in partial_suffixes:
+            part_path = Path(str(path) + suffix)
+            if not part_path.is_file():
+                continue
             result.issues.append(
                 repair_issue(
                     id=_issue_id("partial", job_id, row["id"], part_path),
@@ -209,12 +218,19 @@ def scan_repair(
                     site=row["site"] or job_sites.get(job_id),
                     source_url=job_urls.get(job_id),
                     title=job_titles.get(job_id),
-                    message="leftover .part file",
+                    message=f"leftover {suffix} file",
                     suggested_actions=["cleanup_partials", "requeue"],
                 )
             )
 
+        # downloaded again since then; the old file is only a leftover
+        replaced = _is_replaced(conn, row)
+        # re-queueing a job downloads its media, not the NFO or cover beside it
+        again = [] if row["role"] else ["requeue"]
+
         if not path.is_file():
+            if replaced:
+                continue
             # also look for sibling .part only path
             result.issues.append(
                 repair_issue(
@@ -230,14 +246,18 @@ def scan_repair(
                     source_url=job_urls.get(job_id),
                     title=job_titles.get(job_id),
                     message="file missing on disk",
-                    suggested_actions=["requeue", "relink", "remove_stale"],
+                    suggested_actions=[*again, "relink", "remove_stale"],
                 )
             )
             continue
 
         actual_size = path.stat().st_size
         expected_size = row["size"]
-        if expected_size is not None and int(expected_size) != actual_size:
+        if (
+            not replaced
+            and expected_size is not None
+            and int(expected_size) != actual_size
+        ):
             result.issues.append(
                 repair_issue(
                     id=_issue_id("size", job_id, row["id"], path_str),
@@ -253,12 +273,12 @@ def scan_repair(
                     source_url=job_urls.get(job_id),
                     title=job_titles.get(job_id),
                     message="size differs from history",
-                    suggested_actions=["requeue", "remove_stale"],
+                    suggested_actions=[*again, "remove_stale"],
                 )
             )
 
         expected_hash = row["sha256"]
-        if verify_hash and expected_hash:
+        if verify_hash and expected_hash and not replaced:
             actual_hash = sha256_file(path)
             if actual_hash and actual_hash.lower() != str(expected_hash).lower():
                 result.issues.append(
@@ -277,7 +297,7 @@ def scan_repair(
                         source_url=job_urls.get(job_id),
                         title=job_titles.get(job_id),
                         message="sha256 differs from history",
-                        suggested_actions=["requeue", "remove_stale"],
+                        suggested_actions=[*again, "remove_stale"],
                     )
                 )
 
@@ -288,7 +308,7 @@ def scan_repair(
             meta = {}
         extra = meta.get("extra") if isinstance(meta, dict) else None
         checksum = extra.get("checksum") if isinstance(extra, dict) else None
-        if isinstance(checksum, dict) and checksum.get("ok") is False:
+        if isinstance(checksum, dict) and checksum.get("ok") is False and not replaced:
             algo = str(checksum.get("algo") or "sha256")
             expected = checksum.get("expected")
             actual = checksum.get("actual")
@@ -314,7 +334,7 @@ def scan_repair(
                 )
             )
         extract = extra.get("extract") if isinstance(extra, dict) else None
-        if isinstance(extract, dict) and extract.get("ok") is False:
+        if isinstance(extract, dict) and extract.get("ok") is False and not replaced:
             code = str(extract.get("code") or "extract_failed")
             kind = "needs_password" if code == "needs_password" else "extract_failed"
             archive_path = str(extract.get("path") or path_str or "")
@@ -381,7 +401,7 @@ def scan_repair(
                 ):
                     continue
                 name = found.name
-                if name.endswith(".part"):
+                if name.endswith(partial_suffixes):
                     # partials already handled when matching history still report orphans
                     resolved = str(found.resolve())
                     if resolved not in tracked_paths and str(found) not in tracked_paths:
@@ -391,7 +411,7 @@ def scan_repair(
                                 kind="partial",
                                 path=str(found),
                                 actual_size=found.stat().st_size,
-                                message="orphan .part file not linked to history",
+                                message=f"orphan {found.suffix} file not linked to history",
                                 suggested_actions=["cleanup_partials"],
                             )
                         )
@@ -455,33 +475,186 @@ def update_file_path(
 
 
 def remove_file_record(conn: sqlite3.Connection, file_row_id: int) -> bool:
-    cur = conn.execute("delete from history_files where id = ?", (file_row_id,))
+    row = conn.execute(
+        "select job_id, file_id, role from history_files where id = ?", (file_row_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    # its NFO and cover ("<file id>:nfo") have the item id of the file itself
+    conn.execute(
+        "delete from history_files where id = ?"
+        " or (job_id = ? and substr(file_id, 1, length(?)) = ?)",
+        (file_row_id, row["job_id"], f"{row['file_id']}:", f"{row['file_id']}:"),
+    )
+    if row["role"] is None:
+        # a job still marked done would make a new download of this file a duplicate
+        conn.execute(
+            "update history_jobs set status = 'error', updated_at = datetime('now')"
+            " where id = ? and status in ('done', 'skipped')",
+            (row["job_id"],),
+        )
+    conn.execute(
+        "delete from history_jobs where id = ?"
+        " and id not in (select job_id from history_files)",
+        (row["job_id"],),
+    )
     conn.commit()
-    return cur.rowcount > 0
+    return True
 
 
 def cleanup_partial_files(paths: list[str | Path]) -> dict[str, Any]:
+    # udl.download imports the store package
+    from udl.download.partial import discard_partial_of_one_engine
+
     removed: list[str] = []
     missing: list[str] = []
     errors: list[dict[str, str]] = []
     for raw in paths:
         path = Path(raw)
         targets = [path]
-        if not str(path).endswith(".part"):
-            targets.append(Path(str(path) + ".part"))
+        if not str(path).endswith(partial_suffixes):
+            targets += [Path(str(path) + suffix) for suffix in partial_suffixes]
         for target in targets:
             if not target.is_file():
                 if target == path:
                     missing.append(str(target))
                 continue
-            if not target.name.endswith(".part"):
+            if not target.name.endswith(partial_suffixes):
                 continue
             try:
-                target.unlink()
+                # the state files would describe a .part that is gone
+                discard_partial_of_one_engine(target)
                 removed.append(str(target))
             except OSError as exc:
                 errors.append({"path": str(target), "error": str(exc)})
     return {"removed": removed, "missing": missing, "errors": errors}
+
+
+def _has_role(conn: sqlite3.Connection, file_row_id: Any) -> bool:
+    """true for files made by post-processing (NFO, cover)."""
+    row = conn.execute(
+        "select role from history_files where id = ?", (file_row_id,)
+    ).fetchone()
+    return bool(row and row["role"])
+
+
+def _is_damaged(row: sqlite3.Row) -> bool:
+    """the file is gone or has another size than history says."""
+    path = Path(row["path"])
+    return not path.is_file() or (
+        row["size"] is not None and int(row["size"]) != path.stat().st_size
+    )
+
+
+def _same_file_rows(conn: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Row]:
+    """finished entries that make duplicate detection take `row` for downloaded."""
+    return conn.execute(
+        """
+        select * from history_files
+        where id != :id and status in ('done', 'skipped') and (
+            path = :path
+            or (site = :site and item_id = :item_id)
+            or (:item_id is null and item_id is null and canonical_url = :url)
+        )
+        order by updated_at desc, id desc
+        """,
+        {
+            "id": row["id"],
+            "path": row["path"],
+            "site": row["site"],
+            "item_id": row["item_id"],
+            "url": row["canonical_url"],
+        },
+    ).fetchall()
+
+
+def _is_copy(row: sqlite3.Row, other: sqlite3.Row, damaged_ids: set[int]) -> bool:
+    """true when `other` is an intact copy of the file `row` names."""
+    if other["role"] or not other["path"] or other["path"] == row["path"]:
+        return False
+    if other["id"] in damaged_ids:
+        return False
+    if row["item_id"] is None and other["name"] != row["name"]:
+        return False  # files without an id share the URL of their folder
+    # the sound alone, or another quality, has the same id
+    if row["size"] is not None and other["size"] is not None and row["size"] != other["size"]:
+        return False
+    return _same_type(row, other) and not _is_damaged(other)
+
+
+def _same_type(row: sqlite3.Row, other: sqlite3.Row) -> bool:
+    return Path(row["path"]).suffix.lower() == Path(other["path"]).suffix.lower()
+
+
+def _forget_damaged_files(
+    conn: sqlite3.Connection, job_id: str, file_row_ids: set[int]
+) -> list[str]:
+    """stop counting lost or damaged files of a job as downloaded.
+
+    Duplicate detection looks at every job, so each entry for the same file has
+    to go, or the new job is skipped because of one of them. A file with an intact
+    copy elsewhere is not lost; the paths of those copies are returned.
+    """
+    rows = conn.execute(
+        "select * from history_files"
+        " where job_id = ? and role is null and path is not null",
+        (job_id,),
+    ).fetchall()
+    copies: list[str] = []
+    for row in rows:
+        if row["id"] not in file_row_ids and not _is_damaged(row):
+            continue
+        same = _same_file_rows(conn, row)
+        copy = next((o["path"] for o in same if _is_copy(row, o, file_row_ids)), None)
+        if copy:
+            copies.append(copy)
+        # with a copy left, only what points at the damaged file is wrong
+        wrong = [o for o in same if not copy or o["path"] == row["path"]]
+        for entry in [row, *wrong]:
+            conn.execute(
+                "update history_files set status = 'error', updated_at = datetime('now')"
+                " where id = ?",
+                (entry["id"],),
+            )
+            if not copy:
+                conn.execute(
+                    "update history_jobs set status = 'error', updated_at = datetime('now')"
+                    " where id = ? and status in ('done', 'skipped')",
+                    (entry["job_id"],),
+                )
+    conn.commit()
+    return copies
+
+
+def _is_deleted_archive(row: sqlite3.Row, other: sqlite3.Row) -> bool:
+    """`other` is a good copy of `row` that was deleted after extraction."""
+    return (
+        other["status"] == "done"
+        and not other["path"]
+        and not other["role"]
+        # files without an id share the URL of their folder
+        and (row["item_id"] is not None or other["name"] == row["name"])
+    )
+
+
+def _is_replaced(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """an entry that failed or was re-queued, with an intact copy by now."""
+    if row["status"] != "error" or row["role"] or not row["path"]:
+        return False
+    return any(
+        _is_copy(row, other, set())
+        # fetched after that, so any size is what the site has now
+        or (
+            other["id"] > row["id"]
+            and other["updated_at"] >= row["updated_at"]
+            and (
+                (other["path"] == row["path"] and not _is_damaged(other))
+                or _is_copy({**dict(row), "size": None}, other, set())
+                or _is_deleted_archive(row, other)
+            )
+        )
+        for other in _same_file_rows(conn, row)
+    )
 
 
 def requeue_job(
@@ -489,13 +662,27 @@ def requeue_job(
     *,
     job_id: str,
     output_dir: str | None = None,
+    file_row_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
+    """queue the job again; `file_row_ids` are files known to be damaged.
+
+    Returns {"copies": [paths]} instead when intact copies of all its files exist.
+    """
     entry = get_history(conn, job_id)
     if entry is None:
         return None
     url = entry.source_url or entry.canonical_url
     if not url:
         return None
+    copies = _forget_damaged_files(conn, job_id, file_row_ids or set())
+    if copies and not any(
+        not _is_replaced(conn, row)
+        for row in conn.execute(
+            "select * from history_files where job_id = ? and status not in ('done', 'skipped')",
+            (job_id,),
+        )
+    ):
+        return {"copies": copies}
     new_id = str(uuid.uuid4())
     out = output_dir or entry.output_dir or "."
     job = queue_job(
@@ -653,16 +840,47 @@ def apply_repair_actions(
 
     if action == "requeue":
         ids = list(job_ids or [])
+        # the app sends the rows of its issues too; there the kind of issue decides
+        named = {int(i["file_row_id"]) for i in issues if i.get("file_row_id")}
+        damaged = {int(rid) for rid in file_row_ids or []} - named
+        skipped = results["skipped"] = []
+        helpers: set[str] = set()
+        others: set[str] = set()
         for issue in issues:
-            if issue.get("job_id"):
-                ids.append(str(issue["job_id"]))
-        seen: set[str] = set()
+            job_id = str(issue.get("job_id") or "")
+            if _has_role(conn, issue.get("file_row_id")):
+                helpers.add(job_id)
+                skipped.append(
+                    {
+                        "job_id": job_id,
+                        "reason": "NFO and cover files are not downloaded again",
+                        "paths": [issue.get("path")],
+                    }
+                )
+                continue
+            if job_id:
+                others.add(job_id)
+                ids.append(job_id)
+            # missing files and wrong sizes are found again from the disk
+            if issue.get("kind") in damaged_content_kinds and issue.get("file_row_id"):
+                damaged.add(int(issue["file_row_id"]))
+        seen = helpers - others
         for jid in ids:
             if jid in seen:
                 continue
             seen.add(jid)
-            queued = requeue_job(conn, job_id=jid, output_dir=output_dir)
-            if queued:
+            queued = requeue_job(
+                conn, job_id=jid, output_dir=output_dir, file_row_ids=damaged
+            )
+            if queued and queued.get("copies"):
+                skipped.append(
+                    {
+                        "job_id": jid,
+                        "reason": "intact copy exists",
+                        "paths": queued["copies"],
+                    }
+                )
+            elif queued:
                 results["ok"].append({"job_id": jid, "queue": queued})
             else:
                 results["errors"].append({"job_id": jid, "error": "not found or no url"})
@@ -694,8 +912,10 @@ def apply_repair_actions(
                 row_ids.append(int(issue["file_row_id"]))
             elif issue.get("job_id") and issue.get("kind") == "stale_record":
                 job_delete.append(str(issue["job_id"]))
+        # a ticked NFO or cover may already be gone together with its video
+        known = {row["id"] for row in conn.execute("select id from history_files")}
         for rid in row_ids:
-            if remove_file_record(conn, rid):
+            if remove_file_record(conn, rid) or rid in known:
                 results["ok"].append({"file_row_id": rid, "removed": True})
             else:
                 results["errors"].append({"file_row_id": rid, "error": "not found"})

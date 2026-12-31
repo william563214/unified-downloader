@@ -67,13 +67,13 @@ export default function BilibiliAccount({ onStatus }: Props) {
   const [smsSeccode, setSmsSeccode] = useState("");
   const [smsCaptchaKey, setSmsCaptchaKey] = useState("");
   const [smsStep, setSmsStep] = useState<string>("");
-  const pollRef = useRef<number | null>(null);
+  const pollRef = useRef<number | undefined>(undefined);
+  // goes up when polling stops, so an answer still on its way is ignored
+  const pollRunRef = useRef(0);
 
   const stopPoll = useCallback(() => {
-    if (pollRef.current != null) {
-      window.clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
+    window.clearTimeout(pollRef.current);
+    pollRunRef.current += 1;
   }, []);
 
   const refreshStatus = useCallback(async () => {
@@ -119,16 +119,16 @@ export default function BilibiliAccount({ onStatus }: Props) {
 
   async function startQr() {
     stopPoll();
+    const run = pollRunRef.current;
     setBusy(true);
     setError(null);
     setQrStatus("產生 QR 中…");
     try {
       const payload = await invoke<QrPayload>("bili_login_qr");
+      if (run !== pollRunRef.current) return;
       setQr(payload);
       setQrStatus("請用手機 B 站 App 掃描");
-      pollRef.current = window.setInterval(() => {
-        void pollQr(payload.qrcode_key);
-      }, 1500);
+      scheduleQrPoll(payload.qrcode_key);
     } catch (e) {
       setError(String(e));
       setQrStatus("");
@@ -137,11 +137,23 @@ export default function BilibiliAccount({ onStatus }: Props) {
     }
   }
 
+  // one at a time: every poll starts a core process
+  function scheduleQrPoll(key: string) {
+    pollRef.current = window.setTimeout(() => void pollQr(key), 1500);
+  }
+
   async function pollQr(key: string) {
+    const run = pollRunRef.current;
     try {
       const result = await invoke<QrPollPayload>("bili_login_qr_poll", {
         key,
       });
+      if (run !== pollRunRef.current) return;
+      if (result.code === 86038) {
+        stopPoll();
+        setQrStatus("QR 碼已過期，請重新產生");
+        return;
+      }
       setQrStatus(result.message || result.status || "");
       if (result.code === 0 || result.logged_in) {
         stopPoll();
@@ -151,10 +163,13 @@ export default function BilibiliAccount({ onStatus }: Props) {
         } else {
           await refreshStatus();
         }
+        return;
       }
     } catch (e) {
+      if (run !== pollRunRef.current) return;
       setError(String(e));
     }
+    scheduleQrPoll(key);
   }
 
   async function submitCookie() {

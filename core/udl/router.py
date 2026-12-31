@@ -12,11 +12,15 @@ Set `UDL_NO_LAZY_EXTRACTORS=1` to force eager imports (used by
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from udl.extractors.base import extractor
+
+# files in the logged-in MEGA cloud drive have no web address
+_mega_node_re = re.compile(r"mega:(?://node/|node:)", re.I)
 
 Matcher = Callable[[str], bool]
 Factory = Callable[[], extractor]
@@ -83,6 +87,8 @@ def normalize_url(url: str) -> str:
     url = url.strip()
     if not url:
         raise ValueError("empty URL")
+    if _mega_node_re.match(url):
+        return url
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         if "." in url:

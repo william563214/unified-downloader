@@ -67,6 +67,8 @@ uv run udl get URL -o ./out --impersonate chrome131 --request-handler curl_cffi
 uv run udl secrets set proxy.custom 'your-password'
 ```
 
+keychain 的密碼只會送給設定頁儲存的那個代理（scheme、主機、埠、使用者名稱都相同）。`--proxy` 指向其他代理，或從未在設定頁儲存代理時，請改用 `--proxy-password`。
+
 ## 限速
 
 人類可讀單位（大小寫不拘）：`512K`、`1M`、`1.5M`，或純位元組數字。  
@@ -83,8 +85,15 @@ uv run udl secrets set proxy.custom 'your-password'
 1. 依連線數把檔案切成初始區段並並行下載
 2. 任一連線完成後，將**最大未完成區段**對半切開，空出的連線接手後半
 3. 區段狀態寫在 `.part.udl-seg.json`（與 `.part` 同目錄），重啟後可續傳
-4. 續傳前以 ETag／Last-Modified（及大小）驗證；遠端變更則刪除 partial 重下
-5. 伺服器不支援 Range → 自動回退單連線（既有 `.part` Range 續傳）
+4. 版本只在**續傳開始時**判斷一次。每個回答的 ETag（忽略 `W/`）與 Last-Modified 都記在狀態檔（最多 32 個；最後才出現、之後沒有別的標籤的那一個先不記）。兩邊都有 ETag 時只比 ETag，否則有一個標籤相同就算同一版：
+   - 大小相同，且現在的標籤記過、或本來就沒有標籤：直接繼續
+   - 標籤沒記過：問最多 16 次，隔 1.1 秒再問最多 16 次。問到記過的標籤就繼續；第二輪出現第一輪的標籤、或大小不同，就是換了版本，從頭下載；標籤都不重複（跟著時鐘或每次都變）就不再採用標籤，只比對大小
+   - 伺服器拒絕回答、無法判斷：保留 partial 並失敗
+
+   下載途中（包含斷線重試）只看大小與起始位置，不看標籤；大小確定不同才從頭下載；第二次再不同（例如檔案一直變大）就改用單一連線，一次拿完。伺服器回錯誤狀態、HTML、JSON 或明顯過小的內容時會重試，仍失敗則保留 partial
+5. 伺服器不支援 Range → 刪除分段的 `.part`，自動回退單連線
+6. 單連線的來源資訊（大小、標籤）寫在 `.part.udl-part.json`；續傳時確定換了版本、或沒有這個檔案，就從頭下載。有這個檔案的 `.part` 由單連線續傳完成
+7. `Retry-After` 在 300 秒內會等待並顯示原因（可暫停／取消）；更長則直接失敗並說明需等多久
 
 優先順序：
 
@@ -161,6 +170,8 @@ uv run udl get 'https://example.com/files/a.zip' -o ./out --json
 - Secret：CLI `--aria2-secret`、設定欄位，或 keychain 鍵 `aria2.rpc_secret`
 - 會把 `User-Agent`、Referer、Cookie 等 headers 傳給 `aria2.addUri`
 - 輪詢 `tellStatus` → 標準 `progress`／`done` JSON-lines
+- 下載中的檔名是 `檔名.aria2part`，完成才改成正式檔名；沒有 `.aria2` 控制檔的殘檔會從頭下載
+- HTTP 代理會經 `all-proxy` 傳給 aria2（含帳密）；aria2 不支援 SOCKS／HTTPS 代理，此時改用內建引擎並顯示訊息
 - 取消：`forceRemove`；暫停：`aria2.pause`（GUI 目前仍以結束 sidecar 行程為主）
 - **連不上或未啟用 → 自動使用內建 HTTP 引擎**，不中斷任務
 
@@ -179,8 +190,7 @@ uv run udl get URL -o ./out --speed-limit 1M --user-agent "MyUA/1.0"
 # 系統代理
 uv run udl get URL -o ./out --proxy-mode system
 
-# 自訂 SOCKS5（密碼已進 keychain）
-uv run udl secrets set proxy.custom 'secret'
+# 自訂 SOCKS5（與設定頁相同的代理會自動帶入 keychain 密碼，其他代理加 --proxy-password）
 uv run udl get URL -o ./out --proxy-mode custom --proxy socks5://127.0.0.1:1080 --proxy-user alice
 
 # aria2

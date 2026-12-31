@@ -13,6 +13,9 @@ const requestKeys = [
   "embedSubtitle",
   "filterTitle",
   "partRange",
+  "checkedPages",
+  "checkedItems",
+  "listPage",
   "expandAll",
   "nodeNames",
   "megaSelect",
@@ -65,6 +68,16 @@ export function queueRowToJob(row: QueueEntry, message: string): JobRow {
     status: row.status === "paused" ? "paused" : "queued",
     message,
   };
+}
+
+/**
+ * A row as shown after the page has loaded. `running` has the jobs whose process
+ * this app still has; "running" in the DB can also be left over from a crash.
+ */
+export function restoredJob(row: QueueEntry, running: Set<string>): JobRow {
+  if (row.status === "paused") return queueRowToJob(row, "可繼續");
+  const job = queueRowToJob(row, "應用重啟後自動恢復");
+  return running.has(row.id) ? { ...job, status: "running", message: undefined } : job;
 }
 
 /**

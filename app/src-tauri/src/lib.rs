@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -788,6 +789,13 @@ fn spawn_udl(
     let shell = app.shell();
     let settings = load_settings_file(app);
     let mut env_pairs: Vec<(String, String)> = Vec::new();
+    // the core checks which proxy the stored password belongs to
+    if let Ok(path) = settings_path(app) {
+        env_pairs.push((
+            "UDL_APP_SETTINGS".into(),
+            path.to_string_lossy().into_owned(),
+        ));
+    }
     let tool_setting = settings.gallerydl_tool_path.trim();
     if !tool_setting.is_empty() {
         env_pairs.push(("UDL_GALLERY_DL".into(), tool_setting.to_string()));
@@ -1999,6 +2007,25 @@ async fn ytdlp_update_check(app: AppHandle) -> Result<YtdlpStatus, String> {
     })
 }
 
+/// the exact parts / list entries ticked on the Bilibili page
+fn append_bilibili_selection(
+    args: &mut Vec<String>,
+    checked_pages: Option<String>,
+    checked_items: Option<String>,
+    list_page: Option<u32>,
+) {
+    for (flag, value) in [
+        ("--pages", checked_pages),
+        ("--items", checked_items),
+        ("--page", list_page.map(|p| p.to_string())),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            args.push(flag.into());
+            args.push(value);
+        }
+    }
+}
+
 #[tauri::command]
 async fn start_download(
     app: AppHandle,
@@ -2022,6 +2049,9 @@ async fn start_download(
     embed_subtitle: Option<bool>,
     filter_title: Option<String>,
     part_range: Option<String>,
+    checked_pages: Option<String>,
+    checked_items: Option<String>,
+    list_page: Option<u32>,
     expand_all: Option<bool>,
     node_names: Option<String>,
     mega_select: Option<String>,
@@ -2035,6 +2065,10 @@ async fn start_download(
     let job_id = job_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // a reloaded page starts its jobs again; the events of the first process reach it
+    if job_is_running(&app, &job_id) {
+        return Ok(job_id);
+    }
     let mut args = vec![
         "get".into(),
         url,
@@ -2136,6 +2170,7 @@ async fn start_download(
             args.push(pr.to_string());
         }
     }
+    append_bilibili_selection(&mut args, checked_pages, checked_items, list_page);
     if expand_all.unwrap_or(false) {
         args.push("--expand-all".into());
     }
@@ -2356,6 +2391,12 @@ async fn start_download(
                     );
                 }
                 CommandEvent::Terminated(payload) => {
+                    // first, so a retry on this event does not find it still running
+                    if let Some(jobs) = app_handle.try_state::<JobState>() {
+                        if let Ok(mut map) = jobs.children.lock() {
+                            map.remove(&jid);
+                        }
+                    }
                     let _ = app_handle.emit(
                         "udl-exit",
                         serde_json::json!({
@@ -2363,11 +2404,6 @@ async fn start_download(
                             "code": payload.code,
                         }),
                     );
-                    if let Some(jobs) = app_handle.try_state::<JobState>() {
-                        if let Ok(mut map) = jobs.children.lock() {
-                            map.remove(&jid);
-                        }
-                    }
                     break;
                 }
                 CommandEvent::Error(err) => {
@@ -2397,6 +2433,17 @@ fn job_is_running(app: &AppHandle, job_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The jobs whose process this app has: a reloaded page shows them as running.
+#[tauri::command]
+fn running_jobs(state: State<'_, JobState>) -> Result<Vec<String>, String> {
+    let map = state.children.lock().map_err(|e| e.to_string())?;
+    Ok(map
+        .keys()
+        .filter(|id| !id.starts_with(STREAM_JOB_PREFIX))
+        .cloned()
+        .collect())
+}
+
 /// Wait up to STOP_GRACE; true when every job has exited.
 async fn wait_for_jobs(app: &AppHandle, job_ids: &[String]) -> bool {
     let deadline = Instant::now() + STOP_GRACE;
@@ -2412,22 +2459,27 @@ async fn wait_for_jobs(app: &AppHandle, job_ids: &[String]) -> bool {
     true
 }
 
+/// One command per 200 jobs: Windows limits a command line to 32,767 characters.
+fn set_status_commands(job_ids: &[String], status: &str) -> Vec<Vec<String>> {
+    job_ids
+        .chunks(200)
+        .map(|ids| {
+            vec![
+                "queue".into(),
+                "set-status".into(),
+                ids.join(","),
+                status.into(),
+                "--json".into(),
+            ]
+        })
+        .collect()
+}
+
 async fn set_queue_status(app: &AppHandle, job_ids: &[String], status: &str) -> Result<(), String> {
-    if job_ids.is_empty() {
-        return Ok(());
+    for args in set_status_commands(job_ids, status) {
+        run_udl_json(app, args).await?;
     }
-    run_udl_json(
-        app,
-        vec![
-            "queue".into(),
-            "set-status".into(),
-            job_ids.join(","),
-            status.into(),
-            "--json".into(),
-        ],
-    )
-    .await
-    .map(|_| ())
+    Ok(())
 }
 
 /// A failed status update does not mean the jobs still run, so report both.
@@ -2519,6 +2571,33 @@ async fn queue_add(app: AppHandle, jobs: Vec<serde_json::Value>) -> Result<(), S
     Ok(())
 }
 
+#[cfg(unix)]
+fn terminate_group(pid: u32) {
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-TERM", "--", &format!("-{pid}")])
+        .status();
+}
+
+/// Only one MEGA preview is on screen, so the servers of earlier ones can go.
+/// SIGTERM lets the packaged core delete the files it has unpacked.
+fn stop_streams(app: &AppHandle) {
+    let mut streams = Vec::new();
+    if let Ok(mut map) = app.state::<JobState>().children.lock() {
+        let ids: Vec<String> = map
+            .keys()
+            .filter(|id| id.starts_with(STREAM_JOB_PREFIX))
+            .cloned()
+            .collect();
+        streams.extend(ids.iter().filter_map(|id| map.remove(id)));
+    }
+    for child in streams {
+        #[cfg(unix)]
+        terminate_group(child.pid());
+        #[cfg(not(unix))]
+        let _ = child.kill();
+    }
+}
+
 /// On quit: SIGTERM lets the core stop external tools and requeue the job for
 /// the next start. Windows has no SIGTERM; its job object kills the whole tree.
 fn stop_children_on_exit(app: &AppHandle) {
@@ -2529,10 +2608,8 @@ fn stop_children_on_exit(app: &AppHandle) {
             Ok(map) => map.values().map(|child| child.pid()).collect(),
             Err(_) => return,
         };
-        for pid in &groups {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-TERM", "--", &format!("-{pid}")])
-                .status();
+        for pid in groups {
+            terminate_group(pid);
         }
         let deadline = Instant::now() + EXIT_GRACE;
         while Instant::now() < deadline {
@@ -3031,7 +3108,7 @@ async fn schedule_quota(
 }
 
 #[tauri::command]
-fn system_power_action(action: String) -> Result<serde_json::Value, String> {
+fn system_power_action(app: AppHandle, action: String) -> Result<serde_json::Value, String> {
     // macOS + Windows primary; Linux best-effort for local/dev
     let action = action.trim().to_lowercase();
     let os = std::env::consts::OS;
@@ -3041,11 +3118,11 @@ fn system_power_action(action: String) -> Result<serde_json::Value, String> {
             "action": "notify",
             "message": "排程佇列已完成"
         })),
-        "quit" => Ok(serde_json::json!({
-            "ok": true,
-            "action": "quit",
-            "needs_frontend": true
-        })),
+        // closing the window would only hide it while minimize-to-tray is on
+        "quit" => {
+            app.exit(0);
+            Ok(serde_json::json!({ "ok": true, "action": "quit" }))
+        }
         "sleep" => {
             let status = match os {
                 "macos" => std::process::Command::new("pmset")
@@ -3191,6 +3268,23 @@ async fn repair_scan(
         .map_err(|e| format!("parse repair scan: {e}; raw={stdout}; err={stderr}"))
 }
 
+/// What to repair: arguments, and a line for stdin. A list of issues goes to
+/// stdin (Windows limits the command line) and already carries the ids.
+fn repair_selection(
+    job_ids: Vec<String>,
+    file_row_ids: Vec<i64>,
+    issues: Option<serde_json::Value>,
+) -> (Vec<String>, Option<String>) {
+    if let Some(issues) = issues {
+        return (vec!["--issues".into(), "-".into()], Some(format!("{issues}\n")));
+    }
+    let jobs = job_ids.into_iter().flat_map(|id| ["--job-id".into(), id]);
+    let files = file_row_ids
+        .into_iter()
+        .flat_map(|id| ["--file-row-id".into(), id.to_string()]);
+    (jobs.chain(files).collect(), None)
+}
+
 #[tauri::command]
 async fn repair_fix(
     app: AppHandle,
@@ -3210,18 +3304,12 @@ async fn repair_fix(
         action,
         "--json".into(),
     ];
-    if let Some(ids) = job_ids {
-        for id in ids {
-            args.push("--job-id".into());
-            args.push(id);
-        }
-    }
-    if let Some(ids) = file_row_ids {
-        for id in ids {
-            args.push("--file-row-id".into());
-            args.push(id.to_string());
-        }
-    }
+    let (selection, input) = repair_selection(
+        job_ids.unwrap_or_default(),
+        file_row_ids.unwrap_or_default(),
+        issues,
+    );
+    args.extend(selection);
     if let Some(path) = relink_path.filter(|s| !s.trim().is_empty()) {
         args.push("--relink-path".into());
         args.push(path);
@@ -3229,10 +3317,6 @@ async fn repair_fix(
     if let Some(out) = output.filter(|s| !s.trim().is_empty()) {
         args.push("--output".into());
         args.push(out);
-    }
-    if let Some(iss) = issues {
-        args.push("--issues".into());
-        args.push(iss.to_string());
     }
     if let Some(pw) = extract_password.filter(|s| !s.trim().is_empty()) {
         args.push("--extract-password".into());
@@ -3245,7 +3329,12 @@ async fn repair_fix(
         args.push("--password-label".into());
         args.push(label);
     }
-    let (mut rx, _child) = spawn_udl(&app, args)?;
+    let (mut rx, mut child) = spawn_udl(&app, args)?;
+    if let Some(input) = input {
+        child
+            .write(input.as_bytes())
+            .map_err(|e| format!("send repair issues: {e}"))?;
+    }
     let (stdout, stderr, code) = collect_stdout_json(&mut rx).await?;
     if code.unwrap_or(1) != 0 {
         return Err(format!("udl repair fix exited {:?}: {stderr}", code));
@@ -3777,12 +3866,40 @@ async fn mega_whoami(app: AppHandle) -> Result<serde_json::Value, String> {
     .await
 }
 
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What `udl mega stream --json` said in this output, if it said anything yet.
+fn parse_stream_reply(output: &[u8]) -> Option<Result<serde_json::Value, String>> {
+    let text = String::from_utf8_lossy(output);
+    let reply = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|value| value.is_object())?;
+    Some(match reply.get("error") {
+        Some(error) => Err(error.as_str().map_or_else(|| error.to_string(), str::to_string)),
+        None => Ok(reply),
+    })
+}
+
+fn kill_child(app: &AppHandle, id: &str) {
+    let child = app
+        .state::<JobState>()
+        .children
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(id));
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+}
+
 #[tauri::command]
 async fn mega_stream(
     app: AppHandle,
     state: State<'_, JobState>,
     url: String,
 ) -> Result<serde_json::Value, String> {
+    stop_streams(&app);
     // keep sidecar alive after returning URL so localhost decrypt stream stays up
     let mut args = vec![
         "mega".into(),
@@ -3794,36 +3911,63 @@ async fn mega_stream(
     append_network_args(&mut args, &load_settings_file(&app), None);
     let (mut rx, child) = spawn_udl(&app, args)?;
     let stream_job = format!("{STREAM_JOB_PREFIX}{}", Uuid::new_v4());
+    // registered before the first output, so quitting the app always stops it
+    state
+        .children
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(stream_job.clone(), child);
+
+    // killing the process ends the wait below
+    let answered = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (app, job) = (app.clone(), stream_job.clone());
+        let (answered, timed_out) = (answered.clone(), timed_out.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + STREAM_START_TIMEOUT;
+            while Instant::now() < deadline {
+                if answered.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !answered.load(Ordering::SeqCst) {
+                timed_out.store(true, Ordering::SeqCst);
+                kill_child(&app, &job);
+            }
+        });
+    }
+
+    let mut reply = None;
     while let Some(event) = rx.recv().await {
         match event {
-            CommandEvent::Stdout(line_bytes) => {
-                let text = String::from_utf8_lossy(&line_bytes);
-                for raw in text.split('\n') {
-                    let raw = raw.trim();
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-                        state
-                            .children
-                            .lock()
-                            .map_err(|e| e.to_string())?
-                            .insert(stream_job.clone(), child);
-                        let mut out = value;
-                        if let Some(obj) = out.as_object_mut() {
-                            obj.insert("job_id".into(), serde_json::json!(stream_job));
-                        }
-                        return Ok(out);
-                    }
+            CommandEvent::Stdout(output) => {
+                reply = parse_stream_reply(&output);
+                if reply.is_some() {
+                    break;
                 }
             }
-            CommandEvent::Terminated(_) => {
-                return Err("MEGA stream process exited early".into());
-            }
+            CommandEvent::Terminated(_) => break,
             _ => {}
         }
     }
-    Err("MEGA stream produced no output".into())
+    answered.store(true, Ordering::SeqCst);
+    let result = if timed_out.load(Ordering::SeqCst) {
+        Err("MEGA stream did not start in time".into())
+    } else {
+        reply.unwrap_or_else(|| Err("MEGA stream process exited early".into()))
+    };
+    match result {
+        Ok(mut out) => {
+            out["job_id"] = serde_json::json!(stream_job);
+            Ok(out)
+        }
+        Err(error) => {
+            kill_child(&app, &stream_job);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -4045,6 +4189,13 @@ pub fn run() {
     };
 
     let mut builder = tauri::Builder::default()
+        // must stay first: a second start hands over here and exits before it does anything
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+            }
+            let _ = show_main_window(app.clone());
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -4081,6 +4232,11 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+            }
+            // left alone it keeps the app running without a main window, and a
+            // new start only hands over to this process
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                let _ = close_geetest_window(window.app_handle().clone());
             }
         })
         .invoke_handler(main_window_only(tauri::generate_handler![
@@ -4123,6 +4279,7 @@ pub fn run() {
             gallerydl_sites,
             start_download,
             stop_downloads,
+            running_jobs,
             queue_set_status,
             queue_add,
             open_path,
@@ -4194,6 +4351,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("udl-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stream_reply_is_the_first_json_object() {
+        assert_eq!(parse_stream_reply(b"\n"), None);
+        assert_eq!(parse_stream_reply(b"{\n"), None);
+        let ok = parse_stream_reply(b"note\n{\"url\":\"http://127.0.0.1:1/t\"}\n");
+        assert_eq!(ok.unwrap().unwrap()["url"], "http://127.0.0.1:1/t");
+        let failed = parse_stream_reply(b"{\"ok\":false,\"error\":\"ENOENT\"}");
+        assert_eq!(failed, Some(Err("ENOENT".into())));
+    }
+
+    #[test]
+    fn bilibili_selection_reaches_the_core() {
+        let mut args = Vec::new();
+        append_bilibili_selection(&mut args, None, Some(String::new()), None);
+        assert!(args.is_empty());
+        append_bilibili_selection(&mut args, Some("2,9".into()), Some("BV1".into()), Some(3));
+        assert_eq!(args, ["--pages", "2,9", "--items", "BV1", "--page", "3"]);
     }
 
     #[test]
@@ -4319,6 +4495,34 @@ mod tests {
         store.set(&missing, &state);
         assert_eq!(store.get(&missing), state);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_jobs_are_split_into_short_commands() {
+        let ids: Vec<String> = (0..1000).map(|_| Uuid::new_v4().to_string()).collect();
+        let commands = set_status_commands(&ids, "cancelled");
+        for args in &commands {
+            assert!(args.join(" ").len() < 32_767 / 2);
+        }
+        let sent: Vec<&str> = commands.iter().flat_map(|args| args[2].split(',')).collect();
+        assert_eq!(sent, ids);
+        assert!(set_status_commands(&[], "cancelled").is_empty());
+    }
+
+    #[test]
+    fn repair_issues_are_not_on_the_command_line() {
+        let issue = serde_json::json!({"job_id": "a", "file_row_id": 1, "title": "x\ny"});
+        let issues = serde_json::Value::Array(vec![issue; 500]);
+        let (args, input) = repair_selection(vec!["a".into()], vec![1], Some(issues.clone()));
+        assert_eq!(args, ["--issues", "-"]);
+        let line = input.unwrap();
+        // the core reads a single line
+        assert_eq!(line.matches('\n').count(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), issues);
+
+        let (args, input) = repair_selection(vec!["a".into()], vec![1], None);
+        assert_eq!(args, ["--job-id", "a", "--file-row-id", "1"]);
+        assert_eq!(input, None);
     }
 
     #[test]

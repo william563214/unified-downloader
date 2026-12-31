@@ -20,13 +20,16 @@ _windows_reserved = frozenset(
         "PRN",
         "AUX",
         "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in "123456789¹²³"),
+        *(f"LPT{i}" for i in "123456789¹²³"),
     }
 )
 
 # illegal on windows + macOS (colon is illegal on both for path components)
-_illegal_chars_re = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# plus lone halves of a surrogate pair, which no file system can store
+_illegal_chars_re = re.compile(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]')
 _whitespace_collapse_re = re.compile(r"\s+")
 # legacy simple form kept for reference; render_template uses _brace_field_re
 _placeholder_re = re.compile(
@@ -138,8 +141,8 @@ def sanitize_component(value: str | None, *, replacement: str = "_") -> str:
         if len(parts[1]) <= 12 and parts[1].isalnum():
             stem, suffix = parts[0], parts[1]
     stem = stem.rstrip(" .") or "unnamed"
-    # windows reserved names (with or without extension)
-    check = stem.upper()
+    # windows reserved names, also in front of any extension: NUL.tar.gz
+    check = stem.split(".", 1)[0].rstrip().upper()
     if check in _windows_reserved:
         stem = f"_{stem}"
     if suffix:
@@ -432,6 +435,12 @@ def unique_path(path: Path) -> Path:
         if not candidate.exists():
             return candidate
     raise OSError(f"could not find unique name for {path}")
+
+
+def is_numbered_copy(path: Path, base: Path) -> bool:
+    """true for `base` itself and for the names unique_path makes from it."""
+    name = re.escape(base.stem) + r"( \(\d+\))?" + re.escape(base.suffix)
+    return path.parent == base.parent and re.fullmatch(name, path.name) is not None
 
 
 def truncate_path(path: Path, *, root: Path) -> Path:
