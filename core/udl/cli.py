@@ -832,6 +832,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print schema as JSON (default)",
     )
 
+    # for scripts/build-sidecar.sh
+    sub.add_parser("check-bundle", help="check that a packaged build is complete")
+
     p_sites = sub.add_parser("sites", help="list registered sites")
     p_sites.add_argument("--json", action="store_true")
 
@@ -3050,6 +3053,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_page(args)
     if args.command == "schema":
         return cmd_schema(args)
+    if args.command == "check-bundle":
+        from udl.bundle_check import run
+
+        return run()
     if args.command == "sites":
         return cmd_sites(args)
     if args.command == "gallerydl":

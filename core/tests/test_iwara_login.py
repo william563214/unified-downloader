@@ -16,6 +16,7 @@ from udl.cli import main
 from udl.extractors import iwara, iwara_auth
 from udl.extractors.iwara_browse import iwara_browser
 from udl.network import configure_network, network_settings
+from udl.network.curl_session import curl_session
 
 CHALLENGE = "<!DOCTYPE html><html><head><title>Just a moment...</title>"
 BLOCK = "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title>"
@@ -98,7 +99,7 @@ def signed_in(secrets, *, access_expires=3600, user_expires=86400, password=None
 
 def test_api_session_connects_like_a_browser():
     session = iwara._make_session(use_cloudflare_bypass=False)
-    assert type(session).__module__.startswith("curl_cffi")
+    assert isinstance(session, curl_session)
     assert session.impersonate == "chrome"
     # the one matching the handshake is added by curl_cffi
     assert "User-Agent" not in session.headers
@@ -503,7 +504,7 @@ def real_session(request, monkeypatch, secrets):
     if request.param == "requests":
         monkeypatch.setattr(iwara, "_curl_session", lambda: None)
     ext = iwara.iwara_extractor()
-    assert type(ext._session).__module__.split(".")[0] == request.param
+    assert isinstance(ext._session, curl_session) == (request.param == "curl_cffi")
     yield ext
     ext._session.close()
 

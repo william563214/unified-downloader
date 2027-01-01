@@ -150,16 +150,17 @@ def _curl_session() -> Any | None:
     """a curl_cffi session that connects like Chrome, or None when it cannot load."""
     try:
         from curl_cffi import CurlOpt
-        from curl_cffi import requests as curl_requests
 
-        session = curl_requests.Session(
+        from udl.network.curl_session import curl_session
+
+        session = curl_session(
             impersonate="chrome",
             curl_options={
                 CurlOpt.LOW_SPEED_LIMIT: 1,
                 CurlOpt.LOW_SPEED_TIME: iwara_stall_seconds,
             },
         )
-    except Exception:  # noqa: BLE001 — not installed, or its library does not load
+    except Exception:  # noqa: BLE001 — not installed, or something it needs does not load
         return None
     # curl_cffi sends the User-Agent that matches its handshake
     session.headers.update({k: v for k, v in default_api_headers.items() if k != "User-Agent"})
