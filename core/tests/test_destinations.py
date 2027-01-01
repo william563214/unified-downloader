@@ -914,6 +914,47 @@ def test_a_failed_file_does_not_unpack_the_other_archives_again(fake_site):
     assert fake_site.run(*args)[0] == 0 and fake_site.gets == gets + 2
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("why", ["download", "command"])
+def test_a_retry_in_overwrite_mode_sees_a_new_version_of_an_archive(fake_site, why, shared):
+    """the listed sizes are rounded, and so differ from those of the files."""
+    text = "v1"
+
+    def result():
+        found = archives("a.zip", "b.zip")
+        for f, listed in zip(found.files, (len(text) * 1000, 5000), strict=True):
+            f.size = listed
+        found.files[0].meta["data"] = zipped(text)
+        if shared:
+            found.files[1].metadata = found.files[0].metadata
+        return found
+
+    fake_site.result = result
+    args = ["--auto-extract", "--on-duplicate", "overwrite"]
+    if why == "download":
+        fake_site.fail = {1}
+        again = 1  # b.zip
+    else:
+        args += ["--exec-cmd", "exit 3"]
+        again = 0
+    assert fake_site.run(*args)[0] == 1
+    for _ in range(3):
+        gets = fake_site.gets
+        assert fake_site.run(*args)[0] == 1
+        assert fake_site.gets == gets + again
+    unpacked = {"a/in.txt"} if why == "download" else {"a/in.txt", "b/in.txt"}
+    assert {p for p in tree(fake_site.out) if p.endswith(".txt")} == unpacked
+
+    text = "version two"
+    gets = fake_site.gets
+    assert fake_site.run(*args)[0] == 1
+    assert fake_site.gets == gets + again + 1
+    assert "version two" in {p.read_text() for p in fake_site.out.glob("a*/in.txt")}
+    # and that one is kept
+    assert fake_site.run(*args)[0] == 1
+    assert fake_site.gets == gets + 2 * again + 1
+
+
 def moved_to(folder):
     return {"extension_rules": [{"extension": "txt", "target_folder": folder}]}
 
