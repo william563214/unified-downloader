@@ -69,13 +69,14 @@ Router 優先級：原生站點 → gallery-dl（圖站）→ yt-dlp（影音長
 - GUI「Bilibili」解析頁＋「帳號」頁（QR／狀態／登出）。
 - 需要 FFmpeg（PATH、`UDL_FFMPEG`、`--ffmpeg`，或 GUI 首次下載）。
 
-### MEGA 備註（v0.4）
+### MEGA 備註
 
 - 公開連結：`mega.nz/file/…`、`/folder/…`、舊格式 `#!`／`#F!`（亦接受 `mega.co.nz`／`mega.io`）。
-- **工具選擇：** 優先 `megatools`（`megatools dl`／`megadl`）— 單一無頭二進位、進度可解析、macOS／Windows／Linux 皆可；找不到再試 MEGAcmd 的 `mega-get`（可能需要背景 `mega-cmd-server`）。
+- **預設用內建客戶端**，不必安裝其他工具：多連線分段下載、續傳、完整性檢查、資料夾勾選、單檔預覽，以及登入後瀏覽雲端硬碟。詳見 `docs/mega.md`。
+- **外部工具（可選）：** 在設定頁「工具 · MEGA」把後端改為「外部工具」，或用 `--mega-backend external`。優先 `megatools`（`megatools dl`／`megadl`），找不到再試 MEGAcmd 的 `mega-get`（可能需要背景 `mega-cmd-server`）。
 - 授權：megatools 為 GPL-2.0（含 OpenSSL 例外）→ **只以子行程呼叫，絕不 import／連結**；MEGAcmd 多為 BSD-2。詳見 `NOTICE`。
-- 缺少工具時發出 `mega_tool_missing` 與安裝指引（brew／scoop／apt／[mega.io/cmd](https://mega.io/cmd)）。可用 `--mega-tool` 或 `UDL_MEGA_TOOL` 指定路徑。
-- 取消會結束子行程（行程組 SIGTERM→SIGKILL）。
+- 選用外部工具但找不到時，發出 `mega_tool_missing` 與安裝指引（brew／scoop／apt／[mega.io/cmd](https://mega.io/cmd)）。可用 `--mega-tool` 或 `UDL_MEGA_TOOL` 指定路徑。
+- 使用外部工具時，取消會結束子行程（行程組 SIGTERM→SIGKILL）。
 - **不**實作 SmartProxy／Quota Recovery／換 IP 等配額繞過；遇到 509 只回報清楚錯誤。
 
 ### GUI 設定與佇列（v0.8 殼層）
@@ -197,7 +198,7 @@ Tauri `externalBin` 使用 `binaries/udl`，建置腳本必須把 PyInstaller �
 - Python ≥ 3.11、[uv](https://docs.astral.sh/uv/)
 - Node.js ≥ 20、Rust（stable）
 - FFmpeg（Bilibili DASH 合併）
-- megatools 或 MEGAcmd（MEGA；建議 megatools）
+- megatools 或 MEGAcmd（可選；只有 MEGA 改用外部工具時才需要）
 - 桌面開發另需 [Tauri 前置](https://tauri.app/start/prerequisites/)（Linux：webkit2gtk 等）
 
 ### Python 核心
